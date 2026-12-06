@@ -31555,6 +31555,25 @@ this.HUD = new TerminalHUD({
               let i = 0;
               const hintRow0 = (stdout.rows || 24) - 1;
 
+              // ------------------------------------------------------------------
+              // PAGE DOWN → same action as Ctrl+C / clicking the hint row.
+              // Strips every Page Down sequence (ESC [ 6 ~) from the input and
+              // triggers exactly one layer pop per press. The sequence is never
+              // forwarded to the remote, so it works at any nesting depth of
+              // this.Emb() / this.Connection().
+              // ------------------------------------------------------------------
+              {
+                const pgDnSeq = Buffer.from([0x1b, 0x5b, 0x36, 0x7e]);
+                let pgDnIdx;
+                while ((pgDnIdx = inputBuffer.indexOf(pgDnSeq)) !== -1) {
+                  inputBuffer = Buffer.concat([
+                    inputBuffer.slice(0, pgDnIdx),
+                    inputBuffer.slice(pgDnIdx + pgDnSeq.length)
+                  ]);
+                  triggerCtrlC();
+                }
+              }
+
               while (i < inputBuffer.length) {
                 if (inputBuffer[i] === 0x1b &&
                     i + 2 < inputBuffer.length &&
