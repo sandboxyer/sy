@@ -2274,6 +2274,36 @@ class JS_SyDB {
             return this.createErrorResponse('Invalid collection name');
         }
 
+        // Report a corrupted data file (bad magic number or truncated header) instead of an empty list
+        if (await this.databaseSecureExists(databaseName) &&
+            await this.collectionSecureExists(databaseName, collectionName)) {
+            const dataFilePath = path.join(
+                this.getSecureSydbBaseDirectoryPath(), databaseName, collectionName,
+                `data${JS_SyDB.DATA_FILE_EXTENSION}`
+            );
+            let dataFileCorrupted = false;
+            try {
+                const headerFd = fs.openSync(dataFilePath, 'r');
+                try {
+                    const headerProbe = Buffer.alloc(JS_SyDB.FILE_HEADER_SIZE);
+                    const headerBytesRead = fs.readSync(headerFd, headerProbe, 0, JS_SyDB.FILE_HEADER_SIZE, 0);
+                    if (headerBytesRead > 0 &&
+                        (headerBytesRead < JS_SyDB.FILE_HEADER_SIZE ||
+                         headerProbe.readUInt32LE(0) !== JS_SyDB.FILE_MAGIC_NUMBER)) {
+                        dataFileCorrupted = true;
+                    }
+                } finally {
+                    fs.closeSync(headerFd);
+                }
+            } catch (error) {
+                // Missing or unreadable data file: keep the previous behavior
+            }
+
+            if (dataFileCorrupted) {
+                return this.createErrorResponse('Data file is corrupted');
+            }
+        }
+
         let instances;
         if (query && query.length > 0) {
             const decodedQuery = this.urlDecode(query);
@@ -2350,6 +2380,53 @@ class JS_SyDB {
             }
 
             await this.createSecureCollection(databaseName, collectionName, defaultFields, defaultFields.length);
+        }
+
+        // Enforce the collection schema (required fields and field types) on insert.
+        // Documents that share no field with the schema are kept as free-form documents.
+        {
+            const schemaFields = [];
+            const schemaFieldCount = [0];
+            if (await this.loadSecureSchemaFromFile(databaseName, collectionName, schemaFields, schemaFieldCount) === 0 &&
+                schemaFieldCount[0] > 0) {
+                let parsedInstance = null;
+                try {
+                    parsedInstance = JSON.parse(instanceJson);
+                } catch (error) {
+                    parsedInstance = null;
+                }
+
+                if (parsedInstance && typeof parsedInstance === 'object' && !Array.isArray(parsedInstance)) {
+                    const sharesFields = schemaFields.some((field) =>
+                        Object.prototype.hasOwnProperty.call(parsedInstance, field.name));
+
+                    if (sharesFields) {
+                        for (const field of schemaFields) {
+                            const safeName = String(field.name).replace(/[^A-Za-z0-9_]/g, '');
+                            const rawValue = Object.prototype.hasOwnProperty.call(parsedInstance, field.name)
+                                ? parsedInstance[field.name]
+                                : undefined;
+
+                            if (rawValue === undefined || rawValue === null) {
+                                if (field.required) {
+                                    return this.createErrorResponse(`Required field '${safeName}' is missing`);
+                                }
+                                continue;
+                            }
+
+                            if ((field.type === JS_SyDB.FIELD_TYPE.INTEGER ||
+                                 field.type === JS_SyDB.FIELD_TYPE.FLOAT ||
+                                 field.type === JS_SyDB.FIELD_TYPE.BOOLEAN) &&
+                                this.validateFieldName(field.name)) {
+                                const valueText = typeof rawValue === 'object' ? JSON.stringify(rawValue) : String(rawValue);
+                                if (!this.validateSecureFieldValueAgainstSchema(field.name, valueText, field.type)) {
+                                    return this.createErrorResponse(`Invalid value for field '${safeName}'`);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let uuid = this.jsonGetStringValue(instanceJson, "_id");
