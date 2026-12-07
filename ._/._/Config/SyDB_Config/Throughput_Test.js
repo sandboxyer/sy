@@ -21,13 +21,18 @@ const SyAPP_Func = SyAPP.Func();
 //   Each worker runs `concurrency` parallel lanes of requests against its own
 //   private collection (so workers never collide with each other).
 //
-// POWER REGULATION (% of power)
-//   Mode "duty"  : power = duty cycle. In every 100ms window the lanes are
-//                  allowed to fire requests for `power`% of the window and
-//                  are paused for the rest. 100% = flat out.
-//   Mode "cpu"   : power = TARGET CPU % of each worker process. A small
-//                  closed-loop controller adjusts the duty cycle until the
-//                  measured CPU of the worker matches the target.
+// CONTROL "power" (% of CPU) - closed loop, the load is paced at a smooth rate
+//   Mode "server": power = TARGET CPU % of the SyDB server (read from
+//                  /api/metrics). The offered req/s is adjusted every ~1.1s
+//                  until the measured server CPU matches the target.
+//   Mode "cpu"   : power = TARGET CPU % of each load worker process (local loop).
+//   100% = flat out (no pacing at all).
+//
+// CONTROL "rate" (req/s) - COMPLETELY DIFFERENT, open loop, NO limit
+//   The workers fire exactly N requests per second no matter if the previous
+//   ones were answered (no lanes, no concurrency limit, no CPU feedback).
+//   If N is more than the server / this machine can take, it WILL overload
+//   and may crash the process.
 //   Power can be changed live (Field, -10/+10/MAX buttons) and an automatic
 //   RAMP can step the power up until 100% to map where the server saturates.
 //
@@ -242,7 +247,10 @@ class SyDBThroughputTester extends SyAPP_Func {
                 host: '127.0.0.1',
                 port: 8080,
                 power: 100,
-                mode: 'duty',
+                mode: 'server',
+                control: 'power',
+                rate: 1000,
+                ctlRate: 100,
                 workers: Math.max(1, os.cpus().length),
                 concurrency: 16,
                 maxRecords: 1000,
@@ -320,9 +328,24 @@ class SyDBThroughputTester extends SyAPP_Func {
 
         if (actualProps.__tp_mode === '1') {
             delete actualProps.__tp_mode;
-            P.mode = P.mode === 'duty' ? 'cpu' : 'duty';
-            this._broadcast(id, { type: 'config', mode: P.mode, power: P.power });
+            P.mode = P.mode === 'server' ? 'cpu' : 'server';
+            this._broadcast(id, this._cfgMsg(P));
             this._resetStepAcc(P);
+        }
+
+        if (actualProps.__tp_ctl === '1') {
+            delete actualProps.__tp_ctl;
+            P.control = P.control === 'power' ? 'rate' : 'power';
+            this._broadcast(id, this._cfgMsg(P));
+            this._resetStepAcc(P);
+        }
+        if (actualProps.__tp_rate_down === '1') {
+            delete actualProps.__tp_rate_down;
+            this._setRate(id, P.rate / 2);
+        }
+        if (actualProps.__tp_rate_up === '1') {
+            delete actualProps.__tp_rate_up;
+            this._setRate(id, P.rate * 2);
         }
 
         if (actualProps.__tp_ramp === '1') {
@@ -368,15 +391,26 @@ class SyDBThroughputTester extends SyAPP_Func {
                     : this.TextColor.bgGreen(this.TextColor.black(' Start ')),
                 props: { __tp_toggle: '1' }
             },
-            { name: this.TextColor.brightYellow('Power -10'), props: { __tp_pow_down: '1' } },
-            { name: this.TextColor.brightYellow('Power +10'), props: { __tp_pow_up: '1' } },
-            { name: this.TextColor.brightRed('MAX 100%'), props: { __tp_pow_max: '1' } },
             {
-                name: P.mode === 'cpu'
-                    ? this.TextColor.bgMagenta(this.TextColor.black(' Mode: CPU target '))
-                    : this.TextColor.magenta('Mode: duty cycle'),
-                props: { __tp_mode: '1' }
+                name: P.control === 'rate'
+                    ? this.TextColor.bgRed(this.TextColor.black(' Control: RATE req/s '))
+                    : this.TextColor.bgCyan(this.TextColor.black(' Control: POWER CPU% ')),
+                props: { __tp_ctl: '1' }
             },
+            ...(P.control === 'rate' ? [
+                { name: this.TextColor.brightYellow('Rate ÷2'), props: { __tp_rate_down: '1' } },
+                { name: this.TextColor.brightYellow('Rate ×2'), props: { __tp_rate_up: '1' } }
+            ] : [
+                { name: this.TextColor.brightYellow('Power -10'), props: { __tp_pow_down: '1' } },
+                { name: this.TextColor.brightYellow('Power +10'), props: { __tp_pow_up: '1' } },
+                { name: this.TextColor.brightRed('MAX 100%'), props: { __tp_pow_max: '1' } },
+                {
+                    name: P.mode === 'cpu'
+                        ? this.TextColor.bgMagenta(this.TextColor.black(' Mode: worker CPU '))
+                        : this.TextColor.magenta('Mode: server CPU'),
+                    props: { __tp_mode: '1' }
+                }
+            ]),
             {
                 name: P.ramp.enabled
                     ? this.TextColor.bgYellow(this.TextColor.black(' Ramp ON '))
@@ -449,11 +483,27 @@ class SyDBThroughputTester extends SyAPP_Func {
         const barLen = 20;
         const filled = Math.round((P.power / 100) * barLen);
         const bar = '█'.repeat(filled) + '░'.repeat(barLen - filled);
-        this.Button(id, {
-            name: this.TextColor.bold('Power: ') +
-                this.TextColor.brightYellow(`[${bar}] ${P.power}%`) +
-                this.TextColor.dim(P.mode === 'cpu' ? ' (target CPU per worker)' : ' (duty cycle)')
-        });
+        if (P.control === 'rate') {
+            const achieved = a ? P.clientRpsEma : 0;
+            const pctOfTarget = P.rate > 0 ? (achieved / P.rate) * 100 : 0;
+            this.Button(id, {
+                name: this.TextColor.bold('Rate (open loop, NO limit): ') +
+                    this.TextColor.brightRed(`target ${_fmtN(P.rate)} req/s`) +
+                    this.TextColor.dim(` · achieved ${_fmtN(achieved)} req/s (${pctOfTarget.toFixed(0)}%)`)
+            });
+        } else {
+            const svr = P.server;
+            this.Button(id, {
+                name: this.TextColor.bold('Power: ') +
+                    this.TextColor.brightYellow(`[${bar}] ${P.power}%`) +
+                    this.TextColor.dim(P.mode === 'cpu' ? ' (target CPU of each load worker)' : ' (target CPU of the SyDB server)') +
+                    (P.power >= 100
+                        ? this.TextColor.dim(' · flat out (no pacing)')
+                        : (P.mode === 'server'
+                            ? this.TextColor.dim(` · measured server CPU ${svr && svr.ok ? svr.cpu.toFixed(0) + '%' : '?'} · offering ${_fmtN(P.ctlRate)} req/s`)
+                            : ''))
+            });
+        }
 
         if (P.ramp.enabled) {
             const left = Math.max(0, Math.ceil((P.ramp.everySec * 1000 - (now - P.ramp.stepStartAt)) / 1000));
@@ -561,6 +611,16 @@ class SyDBThroughputTester extends SyAPP_Func {
             onChange: (v) => {
                 const n = parseInt(String(v || '').trim(), 10);
                 if (!isNaN(n)) this._setPower(id, n);
+            }
+        });
+
+        this.Field(id, 'tp_rate', {
+            label: 'Target req/s (RATE control, live, NO limit)',
+            initialValue: String(P.rate),
+            maxWidth: 10,
+            onChange: (v) => {
+                const n = parseInt(String(v || '').trim(), 10);
+                if (!isNaN(n) && n >= 1) this._setRate(id, n);
             }
         });
 
@@ -714,10 +774,29 @@ class SyDBThroughputTester extends SyAPP_Func {
         const p = _clamp(Math.round(Number(value)), 1, 100);
         if (!Number.isFinite(p)) return;
         const changed = p !== st.power;
+        const prev = st.power;
         st.power = p;
         if (changed) this._resetStepAcc(st);
-        this._broadcast(id, { type: 'config', power: p, mode: st.mode });
+        // keep the commanded rate proportional to the new power, so the controller does not start over
+        if (changed && st.ctlRate > 0) st.ctlRate = st.ctlRate * p / prev;
+        this._broadcast(id, this._cfgMsg(st));
         this.Storages.Set(id, 'state', st);
+    }
+
+    _setRate(id, value) {
+        const st = this._stateFor(id);
+        const r = Math.round(Number(value));
+        if (!Number.isFinite(r) || r < 1) return;
+        st.rate = r;                      // no upper limit on purpose
+        this._broadcast(id, this._cfgMsg(st));
+        this.Storages.Set(id, 'state', st);
+    }
+
+    // Config message for the workers. `rate` is the share of ONE worker, in req/s.
+    _cfgMsg(st) {
+        const n = Math.max(1, st.workersAlive || st.workers || 1);
+        const total = st.control === 'rate' ? st.rate : st.ctlRate;
+        return { type: 'config', control: st.control, mode: st.mode, power: st.power, rate: total / n };
     }
 
     _broadcast(id, msg) {
@@ -753,6 +832,7 @@ class SyDBThroughputTester extends SyAPP_Func {
         st.errSeen = {};
         st.ramp.stepStartAt = Date.now();
         this._resetStepAcc(st);
+        st.ctlRate = 100;
         st.outFiles = _openOutputs(process.cwd());
         this.Storages.Set(id, 'state', st);
 
@@ -809,7 +889,7 @@ class SyDBThroughputTester extends SyAPP_Func {
         if (prev) clearInterval(prev);
         const timer = setInterval(() => {
             this._tick(id).catch(() => {});
-        }, 1000);
+        }, 1100); // a bit slower than 1s: the server refreshes its CPU sample at most once per second, so every poll sees a fresh value
         SyDBThroughputTester._timers.set(id, timer);
 
         this._refreshUi(id);
@@ -829,6 +909,8 @@ class SyDBThroughputTester extends SyAPP_Func {
                             port: st.port,
                             power: st.power,
                             mode: st.mode,
+                            control: st.control,
+                            rate: this._cfgMsg(st).rate,
                             concurrency: st.concurrency,
                             maxRecords: st.maxRecords,
                             cwd: process.cwd()
@@ -996,6 +1078,33 @@ class SyDBThroughputTester extends SyAPP_Func {
         if (sv.rps > st.peakServerRps) st.peakServerRps = sv.rps;
     }
 
+    // POWER control, server mode: closed loop on the CPU of the SyDB server.
+    // Every tick the offered rate is corrected by (target / measured CPU), damped.
+    _powerControl(id, st, agg) {
+        if (st.control === 'power' && st.mode === 'server') {
+            if (st.power >= 100) {
+                // flat out: just remember the real capacity so lowering the power starts from a good value
+                st.ctlRate = Math.max(100, agg.rps);
+            } else {
+                const target = st.power;
+                const sv = st.server;
+                let rate = st.ctlRate > 0 ? st.ctlRate : 100;
+                if (!sv || !sv.ok) {
+                    // server too busy to even answer the metrics: back off
+                    rate = rate * 0.85;
+                } else {
+                    // offering far more than what is really completed means the server is saturated
+                    const eff = Math.min(rate, Math.max(agg.rps, 1) * 1.5);
+                    const ratio = _clamp(target / Math.max(sv.cpu, 1), 0.4, 4);
+                    rate = eff * (1 + 0.5 * (ratio - 1));
+                }
+                st.ctlRate = _clamp(rate, 1, 5000000);
+            }
+        }
+        // always re-sent: keeps every worker on its share even if a worker died
+        this._broadcast(id, this._cfgMsg(st));
+    }
+
     async _tick(id) {
         const st = this._stateFor(id);
         if (st._ticking) return;
@@ -1019,6 +1128,8 @@ class SyDBThroughputTester extends SyAPP_Func {
                 phase: st.phase,
                 power: st.power,
                 mode: st.mode,
+                control: st.control,
+                target_rate: Math.round(st.control === 'rate' ? st.rate : st.ctlRate),
                 workers: st.workersAlive,
                 client_rps: Math.round(agg.rps),
                 sent: agg.sent,
@@ -1037,6 +1148,8 @@ class SyDBThroughputTester extends SyAPP_Func {
             }));
 
             if (st.phase === 'running') {
+                this._powerControl(id, st, agg);
+
                 // ---- step accumulator (used by Ramp, also reset on power change) ----
                 const acc = st.stepAcc;
                 acc.n++;
@@ -1047,7 +1160,7 @@ class SyDBThroughputTester extends SyAPP_Func {
                 acc.fail = agg.fail;
                 acc.sent = agg.sent;
 
-                if (st.ramp.enabled && (now - st.ramp.stepStartAt) >= st.ramp.everySec * 1000 && acc.n > 0) {
+                if (st.control === 'power' && st.ramp.enabled && (now - st.ramp.stepStartAt) >= st.ramp.everySec * 1000 && acc.n > 0) {
                     _appendLine(_stepsFd,
                         `power=${st.power}% mode=${st.mode} | client_rps_avg=${_fmtN(acc.rps / acc.n)} | ` +
                         `server_rps_avg=${_fmtN(acc.srps / acc.n)} | server_cpu_avg=${(acc.scpu / acc.n).toFixed(0)}% | ` +
@@ -1085,7 +1198,9 @@ async function _workerRunLoop(init) {
         host: init.host || '127.0.0.1',
         port: init.port || 8080,
         power: _clamp(Number(init.power) || 100, 1, 100),
-        mode: init.mode === 'cpu' ? 'cpu' : 'duty',
+        mode: init.mode === 'cpu' ? 'cpu' : 'server',
+        control: init.control === 'rate' ? 'rate' : 'power',
+        rate: Math.max(0, Number(init.rate) || 0),
         concurrency: Math.max(1, init.concurrency | 0 || 16),
         maxRecords: Math.max(10, init.maxRecords | 0 || 1000)
     };
@@ -1093,10 +1208,12 @@ async function _workerRunLoop(init) {
     const COLL = `__tp_coll_w${cfg.idx}__`;
     const base = `/api/databases/${encodeURIComponent(DB_NAME)}`;
     const collBase = `${base}/collections/${encodeURIComponent(COLL)}`;
-    const agent = new http.Agent({ keepAlive: true, maxSockets: Math.max(8, cfg.concurrency * 2) });
+    // no socket limit: in RATE control nothing may throttle the requests
+    // (in POWER control there are never more sockets than lanes anyway)
+    const agent = new http.Agent({ keepAlive: true, maxSockets: Infinity });
 
     let abort = false;
-    let effDuty = cfg.power;
+    let effRate = Math.max(5, cfg.rate || 20);   // rate used by the worker-CPU loop ("cpu" mode)
     let cpuPct = 0;
 
     process.on('message', (msg) => {
@@ -1105,14 +1222,22 @@ async function _workerRunLoop(init) {
             abort = true;
             openGate();
         } else if (msg.type === 'config') {
+            if (msg.control === 'power' || msg.control === 'rate') {
+                if (cfg.control !== msg.control) {
+                    cfg.control = msg.control;
+                    due = 0;
+                    tokens = 0;
+                    releaseParked();
+                }
+            }
             if (typeof msg.power === 'number') {
                 cfg.power = _clamp(msg.power, 1, 100);
-                if (cfg.mode === 'duty') effDuty = cfg.power;
             }
-            if (msg.mode === 'duty' || msg.mode === 'cpu') {
+            if (msg.mode === 'server' || msg.mode === 'cpu') {
                 cfg.mode = msg.mode;
-                effDuty = cfg.power;
             }
+            if (typeof msg.rate === 'number' && msg.rate >= 0) cfg.rate = msg.rate;
+            if (!paced()) releaseTokenWaiters();
             if (typeof msg.maxRecords === 'number' && msg.maxRecords >= 10) cfg.maxRecords = msg.maxRecords;
         }
     });
@@ -1305,24 +1430,98 @@ async function _workerRunLoop(init) {
         return kind;
     }
 
-    // ------------------------- POWER GATE (duty cycle) -------------------------
-    let gateOpen = true;
-    let waiters = [];
-    function openGate() {
-        gateOpen = true;
+    // ------------------------- PACING -------------------------
+    // POWER control : lanes (bounded by `concurrency`) take a token before every request.
+    //                 Tokens are produced at a smooth, steady rate (no bursts); the rate
+    //                 itself is regulated by a closed loop on CPU usage.
+    // RATE control  : completely different path. An OPEN LOOP scheduler fires `rate`
+    //                 requests per second whether or not the previous ones were answered.
+    //                 No lanes, no concurrency limit, no limit on in-flight requests.
+    let waiters = [];       // lanes waiting for a token (power control)
+    let parked = [];        // lanes parked while control = rate
+    let tokens = 0;
+    let due = 0;
+    let lastSentCount = 0;
+    let achEma = 0;
+
+    function nowMs() {
+        return Number(process.hrtime.bigint()) / 1e6;
+    }
+
+    let paceLast = nowMs();
+
+    function paced() {
+        return cfg.control === 'power' && cfg.power < 100;
+    }
+
+    function releaseTokenWaiters() {
         const w = waiters;
         waiters = [];
         for (const r of w) r();
     }
 
+    function releaseParked() {
+        const p = parked;
+        parked = [];
+        for (const r of p) r();
+    }
+
+    // used on stop / disconnect: wakes every lane so it can see `abort`
+    function openGate() {
+        releaseTokenWaiters();
+        releaseParked();
+    }
+
+    function acquire() {
+        if (!paced()) return Promise.resolve();
+        if (tokens >= 1 && waiters.length === 0) { tokens -= 1; return Promise.resolve(); }
+        return new Promise((r) => waiters.push(r));
+    }
+
+    function currentRate() {
+        return (cfg.control === 'power' && cfg.mode === 'cpu') ? effRate : cfg.rate;
+    }
+
+    function checkWipe() {
+        if (S.sinceWipe >= cfg.maxRecords && !wipeP) {
+            wipeP = doWipe().then(() => { wipeP = null; }, () => { wipeP = null; });
+        }
+    }
+
+    function fireOpen() {
+        doOne().then(checkWipe, () => {});
+    }
+
     let cycleTimer = null;
     function cycle() {
         if (abort) return;
-        openGate();
-        if (effDuty < 99.5) {
-            setTimeout(() => { if (!abort) gateOpen = false; }, Math.max(1, Math.round(WINDOW_MS * effDuty / 100)));
-        }
-        cycleTimer = setTimeout(cycle, WINDOW_MS);
+        paceLast = nowMs();
+        cycleTimer = setInterval(() => {
+            if (abort) return;
+            const t = nowMs();
+            const dt = Math.max(0, t - paceLast);
+            paceLast = t;
+            const rate = currentRate();
+
+            if (cfg.control === 'rate') {
+                // OPEN LOOP: exactly `rate` req/s, independent of the answers
+                due += rate * dt / 1000;
+                if (due > Math.max(1, rate)) due = Math.max(1, rate);   // catch-up after a stall / wipe: at most 1s of requests
+                if (wipeP) return;                                      // collection wipe in progress: hold, the debt is paid after it
+                const n = Math.floor(due);
+                due -= n;
+                for (let i = 0; i < n; i++) fireOpen();
+                return;
+            }
+
+            // POWER control: smooth token flow
+            if (!paced()) { releaseTokenWaiters(); return; }
+            tokens = Math.min(Math.max(2, rate * 0.05), tokens + rate * dt / 1000);
+            while (tokens >= 1 && waiters.length > 0) {
+                tokens -= 1;
+                waiters.shift()();
+            }
+        }, 2);
     }
 
     // CPU measurement + closed-loop controller ("cpu" mode)
@@ -1338,11 +1537,16 @@ async function _workerRunLoop(init) {
         lastCpu = process.cpuUsage();
         lastCpuAt = now;
 
-        if (cfg.mode === 'cpu') {
-            const err = cfg.power - cpuPct;
-            effDuty = _clamp(effDuty + err * 0.4, 1, 100);
+        if (cfg.control === 'power' && cfg.mode === 'cpu') {
+            // closed loop on THIS worker's CPU: the request rate follows the measured CPU
+            const ach = (S.sent - lastSentCount) / (dtMs / 1000);
+            lastSentCount = S.sent;
+            achEma = achEma === 0 ? ach : (achEma * 0.5 + ach * 0.5);
+            const base = Math.min(effRate, Math.max(achEma, 5) * 1.5);
+            const ratio = _clamp(cfg.power / Math.max(cpuPct, 1), 0.5, 2.5);
+            effRate = _clamp(base * (1 + 0.35 * (ratio - 1)), 1, 5000000);
         } else {
-            effDuty = cfg.power;
+            lastSentCount = S.sent;
         }
     }, 250);
 
@@ -1350,14 +1554,17 @@ async function _workerRunLoop(init) {
     async function lane() {
         while (!abort) {
             if (wipeP) { await wipeP; continue; }
-            if (!gateOpen) {
-                await new Promise((r) => waiters.push(r));
+            if (cfg.control === 'rate') {
+                // RATE control does not use lanes at all (open loop scheduler): park
+                await new Promise((r) => parked.push(r));
                 continue;
             }
+            await acquire();
+            if (abort) break;
+            if (cfg.control === 'rate') continue;   // control switched while waiting for the token
+            if (wipeP) continue;                    // wipe started while waiting: the token is simply dropped
             const kind = await doOne();
-            if (S.sinceWipe >= cfg.maxRecords && !wipeP) {
-                wipeP = doWipe().then(() => { wipeP = null; }, () => { wipeP = null; });
-            }
+            checkWipe();
             if (kind && kind.startsWith('net_')) await _sleep(100);
         }
     }
@@ -1384,7 +1591,7 @@ async function _workerRunLoop(init) {
             p99Ms: pct(0.99),
             maxMs: iv.max,
             cpuPct,
-            effDuty,
+            effRate,
             rssMb: process.memoryUsage().rss / 1048576,
             inflight
         };
