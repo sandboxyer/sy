@@ -23475,6 +23475,1225 @@ function levenshteinDistance(str1, str2) {
       return state;
     };
 
+    // --------------------------- ReadLine Method ---------------------------
+
+    /**
+     * Sanitize a widget name so it can be used inside identifiers / storage keys.
+     * @private
+     */
+    this._rlSafe = (s) => String(s == null ? 'default' : s).replace(/[^a-zA-Z0-9_]/g, '_') || 'default';
+
+    /**
+     * Generate the source of the SyAPP_Func that hosts an external readline
+     * process. This func is what this.Emb() runs in the background.
+     *
+     * It spawns the external process (a .js file or a global command line)
+     * with pipes and offers a TERMINAL MODE: a raw stdin takeover where every
+     * key goes straight to the process and its output is redrawn as a full
+     * screen (same technique as the built-in text editor). In a background
+     * (--server) process the terminal mode is entered automatically when a
+     * client connects, so "Enter Func" lands directly inside the readline.
+     * Ctrl+C (layer pop) leaves the terminal to a small control menu.
+     *
+     * The generated source contains no backticks and no interpolation, so it
+     * survives every Emb inline / Self Build escaping layer unchanged.
+     * @private
+     */
+    this._rlBuildHostCode = (o) => {
+      const safe = this._rlSafe(o.name);
+      const cls = `ReadLineHost_${safe}`;
+      const nameLit = JSON.stringify(`readlinehost_${safe}`);
+      const cfgJson = JSON.stringify({
+        key: safe,
+        file: o.file || null,
+        command: o.command || null,
+        args: Array.isArray(o.args) ? o.args.map(String) : [],
+        cwd: o.cwd || null,
+        maxLines: Number(o.maxLines) > 0 ? Math.floor(Number(o.maxLines)) : 500,
+        auto: o.autoTerminal !== false
+      });
+      return String.raw`import { spawn, spawnSync } from 'child_process'
+import { StringDecoder } from 'string_decoder'
+import fs from 'fs'
+import path from 'path'
+
+class ${cls} extends SyAPP.Func() {
+  constructor() {
+    super(${nameLit}, async (props) => {
+      const id = props.session.UniqueID
+      const self = this
+      const CFG = ${cfgJson}
+      const G = (globalThis.__syappReadLine = globalThis.__syappReadLine || {})
+      const H = (G[CFG.key] = G[CFG.key] || {
+        proc: null, lines: [], partial: '', exited: false, code: null, starts: 0,
+        inTerm: false, inputBuf: '', scroll: 0, id: null, lastN: 0, watch: null, drawT: null, draw: null,
+        col: 0, esc: '', pty: false, dec: null, below: [], org: 0, rows: 21, mouse: false
+      })
+      H.id = id
+      if (typeof H.col !== 'number') H.col = 0
+      if (typeof H.esc !== 'string') H.esc = ''
+      if (typeof H.pty !== 'boolean') H.pty = false
+      if (!Array.isArray(H.below)) H.below = []
+      if (typeof H.org !== 'number') H.org = 0
+      if (typeof H.rows !== 'number') H.rows = 21
+      if (typeof H.mouse !== 'boolean') H.mouse = false
+      const D = '\uE000'
+      if (!Array.isArray(H.stt)) { H.stt = ['']; H.stm = {} }
+      if (!H.stm || typeof H.stm !== 'object') H.stm = {}
+      if (typeof H.cur !== 'string' || !H.cur) H.cur = D
+      if (!H.sg || typeof H.sg !== 'object') H.sg = { b: 0, d: 0, i: 0, u: 0, v: 0, f: '', g: '' }
+      if (!Array.isArray(H.ls) || H.ls.length !== H.lines.length) H.ls = H.lines.map((l) => D.repeat(l.length))
+      if (!Array.isArray(H.bs) || H.bs.length !== H.below.length) H.bs = H.below.map((l) => D.repeat(l.length))
+      if (typeof H.ps !== 'string' || H.ps.length !== H.partial.length) H.ps = D.repeat(H.partial.length)
+
+      if (!G.__hooked) {
+        G.__hooked = true
+        process.on('exit', () => {
+          for (const k of Object.keys(G)) {
+            const h = G[k]
+            if (h && h.proc) {
+              try { process.kill(-h.proc.pid, 'SIGTERM') } catch (_) { try { h.proc.kill('SIGTERM') } catch (__) {} }
+            }
+          }
+        })
+      }
+
+      const clearAll = () => { H.lines = []; H.partial = ''; H.col = 0; H.below = []; H.org = 0; H.ls = []; H.ps = ''; H.bs = [] }
+      const sgr = (a) => {
+        const g = H.sg
+        for (let i = 0; i < a.length; i++) {
+          const c = a[i]
+          if (c === 0) { g.b = 0; g.d = 0; g.i = 0; g.u = 0; g.v = 0; g.f = ''; g.g = '' }
+          else if (c === 1) g.b = 1
+          else if (c === 2) g.d = 1
+          else if (c === 3) g.i = 1
+          else if (c === 4) g.u = 1
+          else if (c === 7) g.v = 1
+          else if (c === 22) { g.b = 0; g.d = 0 }
+          else if (c === 23) g.i = 0
+          else if (c === 24) g.u = 0
+          else if (c === 27) g.v = 0
+          else if ((c >= 30 && c <= 37) || (c >= 90 && c <= 97)) g.f = String(c)
+          else if (c === 39) g.f = ''
+          else if ((c >= 40 && c <= 47) || (c >= 100 && c <= 107)) g.g = String(c)
+          else if (c === 49) g.g = ''
+          else if (c === 38 || c === 48) {
+            let v = ''
+            if (a[i + 1] === 5) { v = c + ';5;' + (a[i + 2] || 0); i += 2 }
+            else if (a[i + 1] === 2) { v = c + ';2;' + (a[i + 2] || 0) + ';' + (a[i + 3] || 0) + ';' + (a[i + 4] || 0); i += 4 }
+            if (c === 38) g.f = v
+            else g.g = v
+          }
+        }
+        const parts = []
+        if (g.b) parts.push('1')
+        if (g.d) parts.push('2')
+        if (g.i) parts.push('3')
+        if (g.u) parts.push('4')
+        if (g.v) parts.push('7')
+        if (g.f) parts.push(g.f)
+        if (g.g) parts.push(g.g)
+        const code = parts.join(';')
+        if (!code) { H.cur = D; return }
+        let id = H.stm[code]
+        if (id === undefined) {
+          if (H.stt.length > 5000) { H.cur = D; return }
+          id = H.stt.length
+          H.stt.push(code)
+          H.stm[code] = id
+        }
+        H.cur = String.fromCharCode(0xE000 + id)
+      }
+      const curRow = () => H.lines.length - H.org
+      const lineDown = () => {
+        H.lines.push(H.partial)
+        H.ls.push(H.ps)
+        H.partial = H.below.length ? H.below.shift() : ''
+        H.ps = H.bs.length ? H.bs.shift() : ''
+        if (H.lines.length - H.org >= H.rows) H.org = H.lines.length - H.rows + 1
+      }
+      const lineUp = () => {
+        if (H.lines.length <= H.org) return
+        H.below.unshift(H.partial)
+        H.bs.unshift(H.ps)
+        H.partial = H.lines.pop()
+        H.ps = H.ls.pop() || ''
+      }
+      const moveRow = (r) => {
+        const t = H.org + Math.max(0, Math.min(r, H.rows - 1))
+        while (H.lines.length < t) lineDown()
+        while (H.lines.length > t && H.lines.length > H.org) lineUp()
+      }
+      const writeText = (t) => {
+        const p0 = H.partial
+        const s0 = H.ps
+        const sc = H.cur.repeat(t.length)
+        if (H.col >= p0.length) {
+          const pad = H.col > p0.length ? H.col - p0.length : 0
+          H.partial = p0 + ' '.repeat(pad) + t
+          H.ps = s0 + D.repeat(pad) + sc
+        } else {
+          H.partial = p0.slice(0, H.col) + t + p0.slice(H.col + t.length)
+          H.ps = s0.slice(0, H.col) + sc + s0.slice(H.col + t.length)
+        }
+        H.col += t.length
+      }
+      const csi = (par, f) => {
+        const lead = par.charAt(0)
+        if (lead === '?') {
+          if (f === 'h' || f === 'l') {
+            const pm = par.slice(1).split(';')
+            if (pm.indexOf('1000') >= 0 || pm.indexOf('1002') >= 0 || pm.indexOf('1003') >= 0) H.mouse = (f === 'h')
+          }
+          return
+        }
+        if (lead === '>' || lead === '=' || lead === '<') return
+        const a = par.replace(/[^0-9;]/g, '').split(';').map((x) => (x === '' ? 0 : parseInt(x, 10)))
+        const n = a[0] > 0 ? a[0] : 1
+        const m = a[0] || 0
+        if (f === 'm') { sgr(a); return }
+        if (f === 'K') {
+          if (m === 0) { H.partial = H.partial.slice(0, H.col); H.ps = H.ps.slice(0, H.col) }
+          else if (m === 1) {
+            const e1 = Math.min(H.col + 1, H.partial.length)
+            H.partial = ' '.repeat(e1) + H.partial.slice(H.col + 1)
+            H.ps = D.repeat(e1) + H.ps.slice(H.col + 1)
+          }
+          else { H.partial = ''; H.ps = '' }
+        } else if (f === 'J') {
+          if (m === 0) { H.partial = H.partial.slice(0, H.col); H.ps = H.ps.slice(0, H.col); H.below = []; H.bs = [] }
+          else if (m === 1) {
+            for (let k = H.org; k < H.lines.length; k++) { H.lines[k] = ''; H.ls[k] = '' }
+            const e2 = Math.min(H.col + 1, H.partial.length)
+            H.partial = ' '.repeat(e2) + H.partial.slice(H.col + 1)
+            H.ps = D.repeat(e2) + H.ps.slice(H.col + 1)
+          }
+          else if (m === 2 || m === 3) clearAll()
+        } else if (f === 'G') H.col = Math.max(0, n - 1)
+        else if (f === 'A') moveRow(curRow() - n)
+        else if (f === 'B') moveRow(curRow() + n)
+        else if (f === 'E') { moveRow(curRow() + n); H.col = 0 }
+        else if (f === 'F') { moveRow(curRow() - n); H.col = 0 }
+        else if (f === 'd') moveRow(n - 1)
+        else if (f === 'C') H.col += n
+        else if (f === 'D') H.col = Math.max(0, H.col - n)
+        else if (f === 'P') {
+          H.partial = H.partial.slice(0, H.col) + H.partial.slice(H.col + n)
+          H.ps = H.ps.slice(0, H.col) + H.ps.slice(H.col + n)
+        }
+        else if (f === '@') {
+          H.partial = H.partial.slice(0, H.col) + ' '.repeat(n) + H.partial.slice(H.col)
+          H.ps = H.ps.slice(0, H.col) + D.repeat(n) + H.ps.slice(H.col)
+        }
+        else if (f === 'X') {
+          const cnt = Math.min(n, Math.max(0, H.partial.length - H.col))
+          H.partial = H.partial.slice(0, H.col) + ' '.repeat(cnt) + H.partial.slice(H.col + n)
+          H.ps = H.ps.slice(0, H.col) + D.repeat(cnt) + H.ps.slice(H.col + n)
+        }
+        else if (f === 'H' || f === 'f') { moveRow((a[0] > 0 ? a[0] : 1) - 1); H.col = Math.max(0, (a[1] > 0 ? a[1] : 1) - 1) }
+      }
+      const feed = (input) => {
+        const s = H.esc + String(input)
+        H.esc = ''
+        const n = s.length
+        let i = 0
+        while (i < n) {
+          const c = s[i]
+          const cc = s.charCodeAt(i)
+          if (c === '\x1b') {
+            const rest = s.slice(i)
+            if (rest.length < 2) { H.esc = rest; break }
+            const k = rest[1]
+            if (k === '[') {
+              const m = /^\x1b\[([0-9:;<=>?]*)([ -\/]*)([@-~])/.exec(rest)
+              if (m) { csi(m[1], m[3]); i += m[0].length; continue }
+              if (rest.length < 64 && /^\x1b\[[0-9:;<=>? -\/]*$/.test(rest)) { H.esc = rest; break }
+              i += 2
+              continue
+            }
+            if (k === ']') {
+              const m = /^\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/.exec(rest)
+              if (m) { i += m[0].length; continue }
+              if (rest.length < 2048 && rest.indexOf('\x07') < 0 && rest.indexOf('\x1b\\') < 0) { H.esc = rest; break }
+              i += 2
+              continue
+            }
+            if (k === 'c') { clearAll(); i += 2; continue }
+            if (k === '(' || k === ')' || k === '*' || k === '+' || k === '#') {
+              if (rest.length < 3) { H.esc = rest; break }
+              i += 3
+              continue
+            }
+            i += 2
+            continue
+          }
+          if (c === '\r') { H.col = 0; i++; continue }
+          if (c === '\n') { lineDown(); H.col = 0; i++; continue }
+          if (c === '\b') { if (H.col > 0) H.col--; i++; continue }
+          if (c === '\t') { H.col = (Math.floor(H.col / 8) + 1) * 8; i++; continue }
+          if (cc < 32 || cc === 127) { i++; continue }
+          let j = i + 1
+          while (j < n) {
+            const c2 = s.charCodeAt(j)
+            if (c2 < 32 || c2 === 127) break
+            j++
+          }
+          writeText(s.slice(i, j))
+          i = j
+        }
+      }
+      const fit = (s, w) => (s.length > w ? s.slice(0, Math.max(1, w - 1)) + '…' : s)
+      const lastLine = () => {
+        const a = H.partial ? H.lines.concat([H.partial]) : H.lines
+        for (let i = a.length - 1; i >= 0; i--) { const t = a[i].trim(); if (t) return t }
+        return ''
+      }
+      const publish = () => {
+        try {
+          const st = H.proc ? ('● ' + fit(lastLine(), 28)) : (H.exited ? '○ exited' : '○ idle')
+          self.EmbOutput(H.id, st)
+        } catch (_) {}
+      }
+      const push = (chunk) => {
+        feed(chunk)
+        if (H.lines.length > CFG.maxLines) {
+          const cut = H.lines.length - CFG.maxLines
+          H.lines.splice(0, cut)
+          H.ls.splice(0, cut)
+          H.org = Math.max(0, H.org - cut)
+        }
+        publish()
+        if (H.draw) H.draw()
+      }
+      const interrupt = () => {
+        if (!H.proc) return
+        if (H.pty) send('\x03')
+        else killGroup(H.proc, 'SIGINT')
+      }
+      const killGroup = (pr, sig) => {
+        try { process.kill(-pr.pid, sig) } catch (_) { try { pr.kill(sig) } catch (__) {} }
+      }
+      const stop = () => {
+        const pr = H.proc
+        H.proc = null
+        if (pr) {
+          killGroup(pr, 'SIGTERM')
+          const t = setTimeout(() => { killGroup(pr, 'SIGKILL') }, 1500)
+          if (t.unref) t.unref()
+        }
+      }
+      const shq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'"
+      const ptyInfo = () => {
+        if (G.__pty !== undefined) return G.__pty
+        let info = null
+        try {
+          if (process.platform === 'linux') {
+            let bin = null
+            for (const d of String(process.env.PATH || '').split(path.delimiter)) {
+              if (!d) continue
+              const f = path.join(d, 'script')
+              try { fs.accessSync(f, fs.constants.X_OK); bin = f; break } catch (_) {}
+            }
+            if (bin) {
+              const penv0 = Object.assign({}, process.env)
+              if (fs.existsSync('/bin/sh')) penv0.SHELL = '/bin/sh'
+              const r = spawnSync(bin, ['-q', '-c', 'test -t 0 && echo SYAPPTTYOK', '/dev/null'], { input: '', encoding: 'utf8', timeout: 4000, env: penv0 })
+              if (r && String(r.stdout || '').indexOf('SYAPPTTYOK') >= 0) {
+                let ret = false
+                try {
+                  const h0 = spawnSync(bin, ['--help'], { encoding: 'utf8', timeout: 2000 })
+                  ret = /--return/.test(String(h0.stdout || '') + String(h0.stderr || ''))
+                } catch (_) {}
+                info = { bin: bin, ret: ret }
+              }
+            }
+          }
+        } catch (_) {}
+        G.__pty = info
+        return info
+      }
+      const start = () => {
+        H.starts++
+        H.below = []
+        H.bs = []
+        H.cur = D
+        H.sg = { b: 0, d: 0, i: 0, u: 0, v: 0, f: '', g: '' }
+        H.org = 0
+        H.mouse = false
+        H.rows = Math.max(5, (process.stdout.rows || 24) - 3)
+        H.exited = false
+        H.code = null
+        H.col = 0
+        H.esc = ''
+        H.pty = false
+        try {
+          const env = Object.assign({}, process.env, { FORCE_COLOR: '0', TERM: 'dumb' })
+          const cwd = CFG.cwd || process.cwd()
+          const pi = ptyInfo()
+          let pr
+          if (pi) {
+            const R = Math.max(5, (process.stdout.rows || 24) - 3)
+            const C = Math.max(20, (process.stdout.columns || 80) - 1)
+            const inner = CFG.file
+              ? 'exec ' + [process.execPath, CFG.file].concat(CFG.args || []).map(shq).join(' ')
+              : CFG.command
+            const penv = Object.assign({}, env, { TERM: 'xterm-256color', COLUMNS: String(C), LINES: String(R) })
+            if (fs.existsSync('/bin/sh')) penv.SHELL = '/bin/sh'
+            const pargs = ['-q'].concat(pi.ret ? ['-e'] : [], ['-c', 'stty rows ' + R + ' cols ' + C + ' 2>/dev/null; ' + inner, '/dev/null'])
+            pr = spawn(pi.bin, pargs, { cwd: cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: true, env: penv })
+            H.pty = true
+          } else {
+            const opts = { cwd: cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: true, env: env }
+            if (CFG.file) pr = spawn(process.execPath, [CFG.file].concat(CFG.args || []), opts)
+            else pr = spawn(CFG.command, [], Object.assign({ shell: true }, opts))
+          }
+          H.proc = pr
+          pr.stdout.setEncoding('utf8')
+          pr.stderr.setEncoding('utf8')
+          pr.stdout.on('data', push)
+          pr.stderr.on('data', push)
+          pr.stdin.on('error', () => {})
+          pr.on('error', (e) => {
+            if (H.proc === pr) H.proc = null
+            H.exited = true
+            H.lines.push('[error] ' + e.message)
+            publish()
+            if (H.draw) H.draw()
+          })
+          const fin = (code, sig) => {
+            if (H.proc !== pr) return
+            H.proc = null
+            if (H.partial || H.below.length) { H.lines.push(H.partial); H.ls.push(H.ps); H.partial = ''; H.ps = ''; H.col = 0 }
+            if (H.below.length) { H.lines = H.lines.concat(H.below); H.ls = H.ls.concat(H.bs); H.below = []; H.bs = [] }
+            H.mouse = false
+            H.exited = true
+            H.code = code
+            H.lines.push('[process exited: ' + (code !== null && code !== undefined ? 'code ' + code : sig) + ']')
+            publish()
+            if (H.draw) H.draw()
+          }
+          pr.on('exit', (code, sig) => { setTimeout(() => fin(code, sig), 250) })
+          pr.on('close', fin)
+        } catch (e) {
+          H.proc = null
+          H.exited = true
+          H.lines.push('[error] ' + e.message)
+        }
+        publish()
+      }
+      const send = (text) => {
+        try {
+          if (H.proc && H.proc.stdin && H.proc.stdin.writable) { H.proc.stdin.write(text); return true }
+        } catch (_) {}
+        return false
+      }
+
+      // ---------------------------------------------------------------
+      // TERMINAL MODE — raw stdin takeover, full-screen redraw.
+      // ---------------------------------------------------------------
+      const terminal = () => new Promise((resolve) => {
+        if (H.inTerm) return resolve()
+        H.inTerm = true
+        H.dec = new StringDecoder('utf8')
+        const syapp = self._syappInstance
+        const hud = syapp && syapp.HUD
+        const sin = process.stdin
+        const sout = process.stdout
+        let wasRaw = false
+        try { wasRaw = !!sin.isRaw } catch (_) {}
+        try { if (hud) hud.cleanupMenuState() } catch (_) {}
+        try { sin.removeAllListeners('keypress') } catch (_) {}
+        try { sin.setRawMode(true) } catch (_) {}
+        try { sin.resume() } catch (_) {}
+        try { sout.write('\x1b[?1000h\x1b[?1006h\x1b[2J') } catch (_) {}
+
+        let done = false
+        let pending = ''
+        let lastFrame = ''
+        let lastN = -1
+        let lastForce = 0
+
+        const clientsN = () => {
+          const c = syapp && syapp._streamClients
+          return (c && typeof c.size === 'number') ? c.size : 0
+        }
+        const wrapLines = (arr, sarr, w) => {
+          const out = []
+          for (let x = 0; x < arr.length; x++) {
+            const raw = arr[x]
+            const sr = sarr[x] || ''
+            const cells = []
+            for (let k = 0; k < raw.length; k++) {
+              const ch = raw[k]
+              const cc = raw.charCodeAt(k)
+              const st = sr[k] || D
+              if (ch === '\t') { for (let q = 0; q < 4; q++) cells.push([' ', st]) }
+              else if (cc < 32 || cc === 127) continue
+              else cells.push([ch, st])
+            }
+            if (cells.length === 0) { out.push(''); continue }
+            for (let i = 0; i < cells.length; i += w) {
+              let row = ''
+              let last = D
+              const end = Math.min(cells.length, i + w)
+              for (let k = i; k < end; k++) {
+                const st = cells[k][1]
+                if (st !== last) {
+                  const code = H.stt[st.charCodeAt(0) - 0xE000] || ''
+                  row += '\x1b[0m' + (code ? '\x1b[' + code + 'm' : '')
+                  last = st
+                }
+                row += cells[k][0]
+              }
+              if (last !== D) row += '\x1b[0m'
+              out.push(row)
+            }
+          }
+          return out
+        }
+        const rowsNow = () => Math.max(3, (sout.rows || 24) - 3)
+        const frame = () => {
+          const R = Math.max(6, sout.rows || 24)
+          const C = Math.max(20, sout.columns || 80)
+          const w = C - 1
+          const rows = R - 3
+          const cp = H.partial
+          const cs = H.ps
+          let cur, curS
+          if (H.pty) {
+            if (H.col >= cp.length) {
+              const pd = H.col - cp.length
+              cur = cp + ' '.repeat(pd) + '█'
+              curS = cs + D.repeat(pd + 1)
+            } else {
+              cur = cp.slice(0, H.col) + '█' + cp.slice(H.col)
+              curS = cs.slice(0, H.col) + D + cs.slice(H.col)
+            }
+          } else {
+            cur = cp + H.inputBuf + '█'
+            curS = cs + D.repeat(H.inputBuf.length + 1)
+          }
+          const wrapped = wrapLines(H.lines.slice(-400).concat([cur], H.below), H.ls.slice(-400).concat([curS], H.bs), w)
+          const maxScroll = Math.max(0, wrapped.length - rows)
+          if (H.scroll > maxScroll) H.scroll = maxScroll
+          if (H.scroll < 0) H.scroll = 0
+          const end = wrapped.length - H.scroll
+          const view = wrapped.slice(Math.max(0, end - rows), end)
+          let out = '\x1b[?25l'
+          for (let i = 0; i < rows; i++) {
+            out += '\x1b[' + (i + 1) + ';1H\x1b[2K' + (view[i] || '')
+          }
+          let st = H.proc ? ('pid ' + H.proc.pid) : (H.exited ? 'exited' : 'idle')
+          if (H.pty) st += ' | all keys go to the process | Ctrl+] interrupt | wheel/Shift+PgUp scroll | Ctrl+C menu'
+          else st += ' | Enter send | Ctrl+] interrupt | Ctrl+D EOF | wheel/arrows scroll | Ctrl+C menu'
+          if (H.scroll > 0) st += ' | scrolled ' + H.scroll
+          out += '\x1b[' + (R - 2) + ';1H\x1b[2K\x1b[2m' + fit(st, w) + '\x1b[0m'
+          return out
+        }
+        const render = (force) => {
+          if (done) return
+          const f = frame()
+          const n = clientsN()
+          const now = Date.now()
+          const changed = f !== lastFrame || n !== lastN
+          if (!force && !changed && now - lastForce < 1500) return
+          lastFrame = f
+          lastN = n
+          lastForce = now
+          try { sout.write(f) } catch (_) {}
+        }
+        H.draw = () => {
+          if (H.drawT) return
+          H.drawT = setTimeout(() => { H.drawT = null; render(false) }, 25)
+        }
+        const iv = setInterval(() => render(false), 250)
+        if (iv.unref) iv.unref()
+
+        const finish = () => {
+          if (done) return
+          done = true
+          clearInterval(iv)
+          if (H.drawT) { clearTimeout(H.drawT); H.drawT = null }
+          H.draw = null
+          try { sin.removeListener('data', onData) } catch (_) {}
+          try { sout.removeListener('resize', onResize) } catch (_) {}
+          H.inTerm = false
+          try { sout.write('\x1b[?25h\x1b[2J\x1b[H') } catch (_) {}
+          try { if (!wasRaw) sin.setRawMode(false) } catch (_) {}
+          resolve()
+        }
+        const submit = () => {
+          const t = H.inputBuf
+          H.inputBuf = ''
+          H.scroll = 0
+          if (!H.proc) { H.lines.push('[not running]'); return }
+          push(t + '\n')
+          send(t + '\n')
+        }
+        const handleCsi = (params, f) => {
+          const rows = rowsNow()
+          if (f === 'A') H.scroll += 1
+          else if (f === 'B') H.scroll = Math.max(0, H.scroll - 1)
+          else if (f === 'H') H.scroll = 1e9
+          else if (f === 'F') H.scroll = 0
+          else if (f === '~') {
+            const p = parseInt(params, 10)
+            if (p === 5) H.scroll += rows
+            else if (p === 6) H.scroll = Math.max(0, H.scroll - rows)
+            else if (p === 1 || p === 7) H.scroll = 1e9
+            else if (p === 4 || p === 8) H.scroll = 0
+          }
+        }
+        function onData(chunk) {
+          if (done) return
+          const s = pending + (typeof chunk === 'string' ? chunk : (H.dec ? H.dec.write(chunk) : String(chunk)))
+          pending = ''
+          let prevCR = false
+          let outBuf = ''
+          let i = 0
+          while (i < s.length) {
+            const ch = s[i]
+            if (H.pty) {
+              if (ch === '\x03') { if (outBuf) send(outBuf); finish(); return }
+              if (ch === '\x1d') { if (outBuf) { send(outBuf); outBuf = '' } interrupt(); i++; continue }
+              if (ch === '\x1b') {
+                const rrest = s.slice(i)
+                let rm = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(rrest)
+                if (rm) {
+                  const rb = parseInt(rm[1], 10)
+                  if (H.mouse) outBuf += rm[0]
+                  else if (rm[4] === 'M' && (rb & 64)) H.scroll = Math.max(0, H.scroll + ((rb & 1) ? -3 : 3))
+                  i += rm[0].length
+                  continue
+                }
+                if (/^\x1b\[<[0-9;]*$/.test(rrest)) { pending = rrest; break }
+                rm = /^\x1b\[([56]);2~/.exec(rrest)
+                if (rm) {
+                  H.scroll = rm[1] === '5' ? H.scroll + rowsNow() : Math.max(0, H.scroll - rowsNow())
+                  i += rm[0].length
+                  continue
+                }
+                rm = /^\x1b\[[0-9:;<=>?]*[ -\/]*[@-~]/.exec(rrest) || /^\x1bO[ -~]/.exec(rrest) || /^\x1b[^\[O]/.exec(rrest)
+                if (rm) { outBuf += rm[0]; i += rm[0].length; continue }
+                outBuf += ch
+                i++
+                continue
+              }
+              outBuf += ch
+              i++
+              continue
+            }
+            if (ch === '\x1b') {
+              const rest = s.slice(i)
+              let m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(rest)
+              if (m) {
+                const b = parseInt(m[1], 10)
+                if (m[4] === 'M' && (b & 64)) H.scroll = Math.max(0, H.scroll + ((b & 1) ? -3 : 3))
+                i += m[0].length
+                continue
+              }
+              m = /^\x1b\[([0-9;?]*)([A-Za-z~])/.exec(rest)
+              if (m) { handleCsi(m[1], m[2]); i += m[0].length; continue }
+              m = /^\x1bO([A-Za-z])/.exec(rest)
+              if (m) { handleCsi('', m[1]); i += m[0].length; continue }
+              if (rest.length > 1 && /^\x1b(\[[0-9;<?]*|O)$/.test(rest)) { pending = rest; break }
+              i += 1
+              continue
+            }
+            if (ch === '\x03') { finish(); return }
+            if (ch === '\x1d') { if (H.proc) killGroup(H.proc, 'SIGINT'); i++; continue }
+            if (ch === '\x04') {
+              if (H.inputBuf === '' && H.proc) {
+                try { H.proc.stdin.end() } catch (_) {}
+                H.lines.push('[EOF sent]')
+              }
+              i++
+              continue
+            }
+            if (ch === '\r') { submit(); prevCR = true; i++; continue }
+            if (ch === '\n') { if (!prevCR) submit(); prevCR = false; i++; continue }
+            prevCR = false
+            if (ch === '\x7f' || ch === '\b') { H.inputBuf = H.inputBuf.slice(0, -1); H.scroll = 0; i++; continue }
+            if (ch === '\x15') { H.inputBuf = ''; i++; continue }
+            if (ch === '\t' || ch.charCodeAt(0) >= 32) { H.inputBuf += ch; H.scroll = 0 }
+            i++
+          }
+          if (outBuf) { H.scroll = 0; send(outBuf) }
+          if (H.draw) H.draw()
+        }
+        function onResize() { render(true) }
+        sin.on('data', onData)
+        try { sout.on('resize', onResize) } catch (_) {}
+        render(true)
+      })
+
+      // ---------------------------------------------------------------
+      // Auto-enter: a new stream client entering this --server process
+      // lands directly in terminal mode.
+      // ---------------------------------------------------------------
+      if (CFG.auto && !H.watch) {
+        H.watch = setInterval(() => {
+          try {
+            const syapp = self._syappInstance
+            if (!syapp || !syapp._streamServer) return
+            const c = syapp._streamClients
+            const n = (c && typeof c.size === 'number') ? c.size : 0
+            const rising = n > H.lastN
+            H.lastN = n
+            if (!rising || H.inTerm) return
+            const s = syapp.Sessions.get(syapp.MainSessionID)
+            if (!s || s.InAction || s.ActualPath !== self.Name) { H.lastN = n - 1; return }
+            syapp.LoadScreen(self.Name, { props: { __rl_term: 1 }, resetSelection: false }).catch(() => {})
+          } catch (_) {}
+        }, 200)
+        if (H.watch.unref) H.watch.unref()
+      }
+
+      const p = (this.Builds.get(id).Session.ActualProps) || {}
+      if (p.__rl_restart) { delete p.__rl_restart; stop(); H.lines = []; H.ls = []; H.partial = ''; H.ps = ''; H.inputBuf = ''; start() }
+      if (p.__rl_stop) { delete p.__rl_stop; if (H.proc) { stop(); H.exited = true; H.lines.push('[stopped]'); publish() } }
+      if (p.__rl_int) { delete p.__rl_int; interrupt() }
+      if (p.__rl_clear) { delete p.__rl_clear; clearAll() }
+      if (!H.proc && H.starts === 0) start()
+      if (p.__rl_term) { delete p.__rl_term; await terminal() }
+
+      publish()
+      const alive = !!H.proc
+      const status = alive ? ('● pid ' + H.proc.pid) : (H.exited ? '○ exited' : '○ idle')
+      this.Text(id, (alive ? this.TextColor.green(status) : this.TextColor.dim(status)) + '  ' + this.TextColor.dim(CFG.file ? CFG.file : CFG.command))
+
+      const cols = Math.max(20, (process.stdout.columns || 80) - 6)
+      const tail = (H.partial ? H.lines.concat([H.partial]) : H.lines).slice(-8)
+      if (tail.length === 0) this.Text(id, this.TextColor.dim('(no output yet)'))
+      for (const l of tail) this.Text(id, this.TextColor.dim(fit(l.replace(/[\x00-\x1f]/g, ' '), cols)))
+
+      this.Buttons(id, [
+        { name: this.TextColor.bgGreen(this.TextColor.black(' ▶ Terminal ')), props: { __rl_term: 1 } },
+        { name: '^C', props: { __rl_int: 1 } },
+        { name: '■ Stop', props: { __rl_stop: 1 } },
+        { name: '↻ Restart', props: { __rl_restart: 1 } },
+        { name: '🗑 Clear', props: { __rl_clear: 1 } }
+      ])
+    }, { refreshMode: true })
+  }
+}
+`;
+    };
+
+    /**
+     * Replace an existing `this.ReadLine(...)` call (matched by its `name`)
+     * with a new snippet. Mirrors the safety rules of _embReplaceExistingCall.
+     * @private
+     */
+    this._rlReplaceCall = (src, name, snippet) => {
+      if (typeof src !== 'string') return null;
+      const re = /this\.ReadLine\s*\(/g;
+      let m;
+      while ((m = re.exec(src)) !== null) {
+        const openIdx = m.index + m[0].length - 1;
+        const closeIdx = this._embScanParenSimple(src, openIdx);
+        if (closeIdx < 0) continue;
+        const body = src.slice(openIdx + 1, closeIdx);
+        const stripped = this._embStripTemplateContents(body);
+        const hasName = /(?:["']?name["']?)\s*:/.test(stripped);
+        const matches = this._embBodyHasName(body, name) || (name === 'default' && !hasName);
+        if (!matches) { re.lastIndex = closeIdx + 1; continue; }
+
+        const firstArg = (_sbSplitArgs(body)[0] || '').trim();
+        let plain = String(snippet).replace(/^\s*await\s+/, '');
+        if (/^[A-Za-z_$][\w$]*$/.test(firstArg) && firstArg !== 'id') {
+          plain = plain.replace(/^(\s*this\.ReadLine\(\s*)id(\s*,)/, `$1${firstArg}$2`);
+        }
+        const result = src.slice(0, m.index) + plain + src.slice(closeIdx + 1);
+        if (!this._embSourceLooksBalanced(src) || this._embSourceLooksBalanced(result)) return result;
+        return null;
+      }
+      return null;
+    };
+
+    /**
+     * Decide whether a ReadLine source is really a SyAPP func (or a SyAPP app
+     * that owns a func class) instead of a plain readline process.
+     *
+     * Detected sources:
+     *   - a .js/.mjs/.cjs file with `class X extends SyAPP.Func()` / SyAPP_Func
+     *   - a file with `new SyAPP(Class, ...)` (the class file is followed through
+     *     its import, like the pack flow does)
+     *   - a command line: `node File.js args`, `node SyAPP.js [flags] File.js args`
+     *     or a PATH script with a node shebang that resolves to one of the above
+     *
+     * @private
+     * @returns {{file: string, args: Array<string>}|null}
+     */
+    this._rlResolveFunc = (state, baseDir, cfg) => {
+      const cwdDir = (cfg && cfg.cwd) ? path.resolve(baseDir, cfg.cwd) : process.cwd();
+      const cfgArgs = (cfg && Array.isArray(cfg.args)) ? cfg.args.map(String) : [];
+      const isJs = (f) => /\.(?:js|mjs|cjs)$/i.test(String(f || ''));
+      const readSrc = (f) => {
+        try {
+          const st = fs.statSync(f);
+          if (!st.isFile() || st.size > 8 * 1024 * 1024) return null;
+          return fs.readFileSync(f, 'utf8');
+        } catch (_) { return null; }
+      };
+      const funcFileOf = (f, depth) => {
+        if (!f || !isJs(f) || depth > 3) return null;
+        const src = readSrc(f);
+        if (src === null) return null;
+        if (/\bclass\s+[A-Za-z_$][\w$]*\s+extends\s+(?:SyAPP_Func\b|[A-Za-z_$][\w$]*\s*\.\s*Func\s*\()/.test(src)) return f;
+        const nm = /\bnew\s+SyAPP\s*\(\s*([A-Za-z_$][\w$]*)/.exec(src);
+        if (nm) {
+          const from = _syappFindClassSourceFile(src, nm[1], f);
+          if (from) return funcFileOf(from, depth + 1) || from;
+          return f;
+        }
+        return null;
+      };
+      const splitCmd = (cmd) => {
+        const out = [];
+        let cur = '';
+        let q = null;
+        let has = false;
+        for (let i = 0; i < cmd.length; i++) {
+          const ch = cmd[i];
+          if (q) {
+            if (ch === q) q = null;
+            else if (ch === '\\' && q === '"' && i + 1 < cmd.length) cur += cmd[++i];
+            else cur += ch;
+          } else if (ch === '"' || ch === "'") { q = ch; has = true; }
+          else if (/\s/.test(ch)) { if (cur || has) { out.push(cur); cur = ''; has = false; } }
+          else if (ch === '\\' && i + 1 < cmd.length) cur += cmd[++i];
+          else cur += ch;
+        }
+        if (cur || has) out.push(cur);
+        return out;
+      };
+      const resolveExec = (t) => {
+        try {
+          if (t.indexOf('/') >= 0) {
+            const abs = path.resolve(cwdDir, t);
+            return fs.statSync(abs).isFile() ? abs : null;
+          }
+          if (isJs(t)) {
+            const abs = path.resolve(cwdDir, t);
+            if (fs.existsSync(abs) && fs.statSync(abs).isFile()) return abs;
+          }
+          for (const d of String(process.env.PATH || '').split(path.delimiter)) {
+            if (!d) continue;
+            const f = path.join(d, t);
+            try { if (fs.statSync(f).isFile()) return fs.realpathSync(f); } catch (_) {}
+          }
+        } catch (_) {}
+        return null;
+      };
+      const looksNodeScript = (f) => {
+        if (isJs(f)) return true;
+        try {
+          const fd = fs.openSync(f, 'r');
+          try {
+            const buf = Buffer.alloc(200);
+            const n = fs.readSync(fd, buf, 0, 200, 0);
+            return /^#!.*\bnode(?:js)?\b/.test(buf.toString('utf8', 0, n).split('\n')[0]);
+          } finally { try { fs.closeSync(fd); } catch (_) {} }
+        } catch (_) { return false; }
+      };
+
+      if (state.filePath) {
+        const ff = funcFileOf(state.filePath, 0);
+        return ff ? { file: ff, args: cfgArgs } : null;
+      }
+
+      const cmd = String(state.command || '').trim();
+      if (!cmd || /[|&;<>\x60$()]/.test(cmd)) return null;
+      const toks = splitCmd(cmd);
+      if (toks.length === 0 || /^[A-Za-z_][A-Za-z0-9_]*=/.test(toks[0])) return null;
+
+      let script = null;
+      let rest = [];
+      if (/^(?:node|nodejs)(?:\.exe)?$/i.test(path.basename(toks[0]))) {
+        let k = 1;
+        while (k < toks.length && toks[k].startsWith('-')) {
+          const fl = toks[k];
+          if (/^(?:-e|--eval|-p|--print|-i|--interactive)$/.test(fl)) return null;
+          k += /^(?:-r|--require|--import|--loader|--experimental-loader)$/.test(fl) ? 2 : 1;
+        }
+        if (k >= toks.length) return null;
+        script = path.resolve(cwdDir, toks[k]);
+        rest = toks.slice(k + 1);
+      } else {
+        const exe = resolveExec(toks[0]);
+        if (!exe || !looksNodeScript(exe)) return null;
+        script = exe;
+        rest = toks.slice(1);
+      }
+
+      if (/^SyAPP\.(?:m?js|cjs)$/i.test(path.basename(script))) {
+        let j = 0;
+        while (j < rest.length && rest[j].startsWith('--')) {
+          const fl = rest[j];
+          if (/^--(?:bg|manage|pack|test|edit|viewconfig|connect)$/.test(fl)) return null;
+          if (fl === '--config' || fl === '--name') j += 2;
+          else if (fl === '--server' && rest[j + 1] && /^\d+$/.test(rest[j + 1])) j += 2;
+          else j += 1;
+        }
+        if (j >= rest.length) return null;
+        const tf = funcFileOf(path.resolve(cwdDir, rest[j]), 0);
+        return tf ? { file: tf, args: rest.slice(j + 1) } : null;
+      }
+
+      const sf = funcFileOf(script, 0);
+      return sf ? { file: sf, args: rest } : null;
+    };
+
+    /**
+     * Adapter that embeds ANY node readline interface living in an external
+     * process (a .js file, or a global command line) into this view.
+     *
+     * Under the hood it generates a host func and runs it through this.Emb()
+     * (background process by default, managed by SyPM). The Emb's own
+     * ▶ Enter Func streams it with the same connection machinery as
+     * this.Connection(), and lands directly in a native terminal mode where
+     * keys go straight to the external process.
+     *
+     * Self usage: `await this.ReadLine(id)` shows a dropdown to pick a file
+     * (📁) or type a global command (⌨). Both can also be given in code.
+     *
+     * @param {string} id - User/build ID
+     * @param {Object} [config]
+     * @param {string} [config.name='default'] - Unique key of this widget
+     * @param {string} [config.filePath] - .js file that starts a readline interface
+     * @param {string} [config.command] - Global command line (used when no filePath)
+     * @param {Array<string>} [config.args] - Extra args (file mode)
+     * @param {string} [config.cwd] - Working directory of the external process
+     * @param {number} [config.maxLines=500] - Log lines kept
+     * @param {boolean} [config.autoTerminal=true] - Enter terminal mode automatically on connect
+     * @param {string} [config.runMode='bg'] - 'bg' or 'normal' (passed to this.Emb)
+     * @param {Object} [config.dropdown] - Dropdown texts/emojis
+     * @returns {Promise<Object|null>} Widget state ({ filePath, command, ... })
+     */
+    this.ReadLine = async (id, config = {}) => {
+      if (!this.Builds.has(id)) {
+        if (this.Log) console.log(`this.ReadLine() Error - userBuild not found | BuildID: ${id}`);
+        return null;
+      }
+
+      const cfg = {
+        name: 'default',
+        filePath: undefined,
+        command: undefined,
+        args: [],
+        cwd: undefined,
+        maxLines: 500,
+        autoTerminal: true,
+        runMode: 'bg',
+        ...config
+      };
+      cfg.dropdown = {
+        up_buttontext: '⌨ ReadLine',
+        down_buttontext: 'Hide ReadLine',
+        up_emoji: '▶',
+        down_emoji: '▼',
+        ...((config && config.dropdown) || {})
+      };
+
+      const safeName = this._rlSafe(cfg.name);
+      const storageKey = `readline_${cfg.name}`;
+      const pickerName = `${storageKey}_picker`;
+      const embName = `rl_${safeName}`;
+      const ns = `__rl_${safeName}`;
+      const P = {
+        pickFile: `${ns}_pick`,
+        command: `${ns}_cmd`,
+        clear: `${ns}_clear`
+      };
+
+      // ---- host file (for relative paths + persistence) ----
+      let hostFile = null;
+      try {
+        const cands = [];
+        if (typeof cfg.sourceFile === 'string' && cfg.sourceFile) cands.push(cfg.sourceFile);
+        if (this._syappInstance && typeof this._syappInstance._mainSourceFile === 'string') {
+          cands.push(this._syappInstance._mainSourceFile);
+        }
+        const argvFile = process.argv[2];
+        if (typeof argvFile === 'string' &&
+            /\.(js|mjs|cjs)$/i.test(argvFile) &&
+            !/SyAPP\.(js|mjs|cjs)$/i.test(argvFile)) {
+          cands.push(path.isAbsolute(argvFile) ? argvFile : path.resolve(process.cwd(), argvFile));
+        }
+        for (const c of cands) {
+          if (c && fs.existsSync(c)) { hostFile = c; break; }
+        }
+      } catch (_) {}
+      const baseDir = hostFile ? path.dirname(hostFile) : process.cwd();
+
+      const srcKeyOf = (s) => JSON.stringify([s.filePath || '', s.command || '']);
+      const cfgFile = (typeof cfg.filePath === 'string' && cfg.filePath.trim())
+        ? (path.isAbsolute(cfg.filePath.trim()) ? cfg.filePath.trim() : path.resolve(baseDir, cfg.filePath.trim()))
+        : null;
+      const cfgCmd = (!cfgFile && typeof cfg.command === 'string' && cfg.command.trim())
+        ? cfg.command.trim()
+        : null;
+
+      // ---- state ----
+      let state = this.Storages.Get(id, storageKey);
+      if (!state || typeof state !== 'object') {
+        state = {
+          filePath: cfgFile,
+          command: cfgCmd,
+          pickMode: false,
+          appliedKey: null,
+          cfgKey: srcKeyOf({ filePath: cfgFile, command: cfgCmd })
+        };
+        this.Storages.Set(id, storageKey, state);
+      } else if (this.Name === '__selfbuilder__') {
+        // Inside Self Build the item is the source of truth.
+        const k = srcKeyOf({ filePath: cfgFile, command: cfgCmd });
+        if (k !== state.cfgKey) {
+          state.filePath = cfgFile;
+          state.command = cfgCmd;
+          state.cfgKey = k;
+          this.Storages.Set(id, storageKey, state);
+        }
+      }
+
+      const curProps = this.Builds.get(id).Session.ActualProps || {};
+      const passProps = curProps.page ? { page: curProps.page } : {};
+
+      // ---- host-file persistence (outside Self Build only) ----
+      const persist = () => {
+        if (this.Name === '__selfbuilder__' || !hostFile) return false;
+        try {
+          const lines = ['await this.ReadLine(id, {', `  name: ${JSON.stringify(cfg.name)},`];
+          if (state.filePath) lines.push(`  filePath: ${JSON.stringify(state.filePath)},`);
+          else if (state.command) lines.push(`  command: ${JSON.stringify(state.command)},`);
+          if (Array.isArray(cfg.args) && cfg.args.length > 0) lines.push(`  args: ${JSON.stringify(cfg.args)},`);
+          if (cfg.cwd) lines.push(`  cwd: ${JSON.stringify(cfg.cwd)},`);
+          if (Number(cfg.maxLines) > 0 && Number(cfg.maxLines) !== 500) lines.push(`  maxLines: ${Number(cfg.maxLines)},`);
+          if (cfg.autoTerminal === false) lines.push(`  autoTerminal: false,`);
+          if (cfg.runMode === 'normal') lines.push(`  runMode: 'normal',`);
+          if (config && config.dropdown && Object.keys(config.dropdown).length > 0) {
+            lines.push(`  dropdown: ${JSON.stringify(config.dropdown)},`);
+          }
+          lines.push('})');
+          const existing = fs.readFileSync(hostFile, 'utf8');
+          const replaced = this._rlReplaceCall(existing, cfg.name, lines.join('\n'));
+          if (replaced !== null && replaced !== existing) {
+            fs.writeFileSync(hostFile, replaced);
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      };
+
+      // ---- prop handlers ----
+      let changed = false;
+
+      if (curProps[P.pickFile]) {
+        delete curProps[P.pickFile];
+        state.pickMode = !state.pickMode;
+        this.Storages.Set(id, storageKey, state);
+      }
+
+      if (curProps[P.command] === 'start') {
+        delete curProps[P.command];
+        this.WaitInput(id, {
+          question: 'Command line (global command, or "node script.js args"): ',
+          path: this.Name,
+          props: { ...passProps, [P.command]: 'commit' }
+        });
+        return state;
+      }
+      if (curProps[P.command] === 'commit') {
+        delete curProps[P.command];
+        const v = String(curProps.inputValue || '').trim();
+        delete curProps.inputValue;
+        if (v) {
+          state.command = v;
+          state.filePath = null;
+          state.pickMode = false;
+          changed = true;
+        }
+      }
+
+      if (state.pickMode) {
+        const picked = this.FileManager.GetSelected(id, pickerName);
+        if (picked.length > 0) {
+          this.FileManager.ClearSelection(id, pickerName);
+          state.filePath = picked[0];
+          state.command = null;
+          state.pickMode = false;
+          changed = true;
+        }
+      }
+
+      if (curProps[P.clear]) {
+        delete curProps[P.clear];
+        try {
+          const embSt = this.Storages.Get(id, `emb_${embName}`);
+          if (embSt && embSt.bgProcess && (embSt.bgProcess.pid || embSt.bgProcess.id)) {
+            _embKillBackgroundProcess(embSt.bgProcess);
+          }
+        } catch (_) {}
+        try { this.Storages.Delete(id, `emb_${embName}`); } catch (_) {}
+        try { SyPM._pruneDeadEntries(); } catch (_) {}
+        state.filePath = null;
+        state.command = null;
+        state.pickMode = false;
+        state.appliedKey = null;
+        changed = true;
+      }
+
+      if (changed) {
+        state.cfgKey = srcKeyOf(state);
+        this.Storages.Set(id, storageKey, state);
+        persist();
+      }
+
+      // ---- derive source + host code ----
+      const hasSource = !!(state.filePath || state.command);
+      const srcLabel = state.filePath
+        ? `📄 ${_fit(path.basename(state.filePath), 36)}`
+        : (state.command ? `⌨ ${_fit(state.command, 36)}` : null);
+
+      // A source that is really a SyAPP func (or a SyAPP app that owns a func class)
+      // is NOT a readline process: it is embedded exactly the way this.Emb() does it.
+      let funcInfo = null;
+      if (hasSource) {
+        try {
+          let mt = 0;
+          if (state.filePath) { try { mt = fs.statSync(state.filePath).mtimeMs; } catch (_) {} }
+          const fKey = JSON.stringify([srcKeyOf(state), mt, cfg.args || [], cfg.cwd || '']);
+          if (state.funcKey !== fKey) {
+            state.funcKey = fKey;
+            state.funcInfo = this._rlResolveFunc(state, baseDir, cfg);
+            this.Storages.Set(id, storageKey, state);
+          }
+          funcInfo = state.funcInfo || null;
+        } catch (_) { funcInfo = null; }
+      }
+
+      let code = null;
+      if (hasSource) {
+        code = funcInfo ? null : this._rlBuildHostCode({
+          name: cfg.name,
+          file: state.filePath || null,
+          command: state.filePath ? null : state.command,
+          args: cfg.args,
+          cwd: cfg.cwd ? path.resolve(baseDir, cfg.cwd) : process.cwd(),
+          maxLines: cfg.maxLines,
+          autoTerminal: cfg.autoTerminal !== false
+        });
+
+        // When the source changed after the Emb was created, push the new
+        // host code into the Emb state. The Emb's background process notices
+        // the changed code and restarts itself.
+        const codeKey = funcInfo
+          ? createHash('sha1').update(JSON.stringify(['func', funcInfo.file, funcInfo.args])).digest('hex')
+          : createHash('sha1').update(code).digest('hex');
+        const embStorageKey = `emb_${embName}`;
+        const embSt = this.Storages.Get(id, embStorageKey);
+        if (embSt && typeof embSt === 'object' && (state.appliedKey !== codeKey || embSt.source === 'none')) {
+          if (funcInfo) {
+            embSt.code = null;
+            embSt.filePath = funcInfo.file;
+            embSt.source = 'file';
+            embSt.saveMode = 'path';
+            embSt.args = funcInfo.args.slice();
+          } else {
+            embSt.code = code;
+            embSt.filePath = null;
+            embSt.source = 'code';
+            embSt.saveMode = 'inline';
+            embSt.args = [];
+          }
+          embSt.dropdown = Object.assign({}, embSt.dropdown || {}, {
+            up_buttontext: funcInfo ? '▣ func' : '▣ terminal',
+            down_buttontext: funcInfo ? 'Hide func' : 'Hide terminal'
+          });
+          embSt.error = null;
+          this.Storages.Set(id, embStorageKey, embSt);
+        }
+        if (state.appliedKey !== codeKey) {
+          state.appliedKey = codeKey;
+          this.Storages.Set(id, storageKey, state);
+        }
+
+        // The Emb is owned by this widget, not by an individual call in the host file.
+        if (!this._embManagedNames) this._embManagedNames = new Set();
+        this._embManagedNames.add(embName);
+      }
+
+      const upText = hasSource
+        ? `${cfg.dropdown.up_buttontext}: ${_fit(state.filePath ? path.basename(state.filePath) : state.command, 30)}`
+        : cfg.dropdown.up_buttontext;
+
+      await this.DropDown(id, `${storageKey}_dd`, async () => {
+        const row = [
+          { name: ColorText.brightBlue('📁 File'), props: { [P.pickFile]: 1 } },
+          { name: ColorText.brightMagenta('⌨ Command'), props: { [P.command]: 'start' } }
+        ];
+        if (hasSource) row.push({ name: ColorText.red('✕ Clear'), props: { [P.clear]: 1 } });
+        this.Buttons(id, row);
+
+        if (state.pickMode) {
+          await this.File(id, {
+            name: pickerName,
+            multiple: false,
+            filter: (p, isDir) => isDir || /\.(js|mjs|cjs)$/i.test(p),
+            startPath: cfg.startPath || baseDir,
+            displayName: '📁 Choose a .js file with a readline interface'
+          });
+        }
+
+        if (!hasSource) {
+          this.Text(id, ColorText.dim('Pick a .js file that starts a readline interface, or type a global command line.'));
+          return;
+        }
+
+        this.Text(id, `${ColorText.dim('Source:')} ${srcLabel}`);
+        if (state.filePath && !fs.existsSync(state.filePath)) {
+          this.Text(id, ColorText.red('⚠ file not found: ' + state.filePath));
+        }
+
+        if (funcInfo) {
+          this.Text(id, ColorText.dim('SyAPP func detected: running embedded, like this.Emb()' +
+            (funcInfo.file !== state.filePath ? ' → ' + _fit(path.basename(funcInfo.file), 30) : '')));
+          await this.Emb(id, {
+            name: embName,
+            filePath: funcInfo.file,
+            args: funcInfo.args.slice(),
+            runMode: cfg.runMode === 'normal' ? 'normal' : 'bg',
+            dropdown: {
+              up_buttontext: '▣ func',
+              down_buttontext: 'Hide func',
+              up_emoji: '▶',
+              down_emoji: '▼'
+            }
+          });
+        } else {
+          await this.Emb(id, {
+            name: embName,
+            code,
+            runMode: cfg.runMode === 'normal' ? 'normal' : 'bg',
+            dropdown: {
+              up_buttontext: '▣ terminal',
+              down_buttontext: 'Hide terminal',
+              up_emoji: '▶',
+              down_emoji: '▼'
+            }
+          });
+        }
+      }, {
+        up_buttontext: upText,
+        down_buttontext: cfg.dropdown.down_buttontext,
+        up_emoji: cfg.dropdown.up_emoji,
+        down_emoji: cfg.dropdown.down_emoji
+      });
+
+      return state;
+    };
+
     // --------------------------- EmbOutput Method ---------------------------
 
     /**
@@ -31527,6 +32746,7 @@ this.HUD = new TerminalHUD({
             // sends them as a single sequence, but the OS / stream can
             // fragment them at arbitrary byte boundaries).
             let inputBuffer = Buffer.alloc(0);
+            let inputQueue = Promise.resolve();
 
             dataHandler = (chunk) => {
               inputBuffer = Buffer.concat([inputBuffer, chunk]);
@@ -31661,18 +32881,30 @@ this.HUD = new TerminalHUD({
                 return;
               }
 
-              // Forward the remaining input to the remote.
-              try {
-                const r = http.request(`${baseUrl}/input`, {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/octet-stream',
-                    'Content-Length': body.length
-                  }
-                });
-                r.on('error', () => {});
-                r.end(body);
-              } catch (_) {}
+              // Forward the remaining input to the remote. Requests are
+              // SERIALIZED (one at a time, in order) so fast typing / pastes
+              // can never reach the remote out of order.
+              inputQueue = inputQueue.then(() => new Promise((resolveSend) => {
+                let settled = false;
+                const settle = () => { if (!settled) { settled = true; resolveSend(); } };
+                try {
+                  const r = http.request(`${baseUrl}/input`, {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/octet-stream',
+                      'Content-Length': body.length
+                    }
+                  }, (resp) => {
+                    try { resp.resume(); } catch (_) {}
+                    resp.on('end', settle);
+                    resp.on('close', settle);
+                    resp.on('error', settle);
+                  });
+                  r.on('error', settle);
+                  r.setTimeout(2500, () => { try { r.destroy(); } catch (_) {} settle(); });
+                  r.end(body);
+                } catch (_) { settle(); }
+              }));
             };
             stdin.on('data', dataHandler);
 
@@ -33288,6 +34520,19 @@ function _genFuncJS(state, syappRelPath) {
           L.push(`${indent}await this.Chart(id, ${dataLit}, ${JSON.stringify(cfg)})`)
           break
         }
+        case 'readline': {
+          const cfg = { name: it.name }
+          if (it.filePath) cfg.filePath = it.filePath
+          else if (it.command) cfg.command = it.command
+          if (Array.isArray(it.args) && it.args.length > 0) cfg.args = it.args
+          if (it.cwd) cfg.cwd = it.cwd
+          if (Number(it.maxLines) > 0 && Number(it.maxLines) !== 500) cfg.maxLines = Number(it.maxLines)
+          if (it.autoTerminal === false) cfg.autoTerminal = false
+          if (it.runMode === 'normal') cfg.runMode = 'normal'
+          if (it.dropdown && Object.keys(it.dropdown).length) cfg.dropdown = it.dropdown
+          L.push(`${indent}await this.ReadLine(id, ${JSON.stringify(cfg)})`)
+          break
+        }
         case 'embs': {
           const cfg = { name: it.name }
           if (Number(it.seq) > 0) cfg.seq = Number(it.seq)
@@ -33401,6 +34646,7 @@ const _SB_METHOD_TO_ITEMTYPE = {
   Delete: 'route',
   Chart: 'chart',
   Connection: 'connection',
+  ReadLine: 'readline',
   Image: 'image',
   Video: 'video'
 }
@@ -33608,6 +34854,22 @@ function _sbMakeItemForMethod(methodName, id) {
       if (t === 'video') Object.assign(media, { frames: 5, frameDelay: 1500, autoplay: false })
       return media
     }
+    case 'readline':
+      // Adapter for an external readline process (a .js file or a global
+      // command line). Starts BLANK: the widget's own dropdown offers the
+      // file picker / command entry (self usage).
+      return {
+        ...base,
+        name: 'readline_' + id,
+        filePath: '',
+        command: '',
+        args: [],
+        cwd: '',
+        maxLines: 500,
+        autoTerminal: true,
+        runMode: 'bg',
+        dropdown: {}
+      }
     case 'embs':
       // Manager of many this.Emb() widgets. `embItems` holds the
       // persisted per-Emb configs and is kept in sync with the live
@@ -36448,6 +37710,27 @@ class SelfBuilder extends SyAPP_Func {
             ...(it.config || {})
           })
           break
+        case 'readline': {
+          const rlCfg = { name: it.name }
+          if (it.filePath) rlCfg.filePath = it.filePath
+          if (it.command) rlCfg.command = it.command
+          if (Array.isArray(it.args) && it.args.length > 0) rlCfg.args = it.args.slice()
+          if (it.cwd) rlCfg.cwd = it.cwd
+          if (Number(it.maxLines) > 0) rlCfg.maxLines = Number(it.maxLines)
+          if (it.autoTerminal === false) rlCfg.autoTerminal = false
+          if (it.runMode === 'normal') rlCfg.runMode = 'normal'
+          if (it.dropdown && Object.keys(it.dropdown).length) rlCfg.dropdown = it.dropdown
+          const rlState = await this.ReadLine(id, rlCfg)
+          try {
+            if (rlState && typeof rlState === 'object') {
+              const nf = rlState.filePath || ''
+              const nc = rlState.command || ''
+              if ((it.filePath || '') !== nf) it.filePath = nf
+              if ((it.command || '') !== nc) it.command = nc
+            }
+          } catch (_) { /* sync is best-effort */ }
+          break
+        }
         case 'embs': {
           const embsCfg = { name: it.name }
           if (Array.isArray(it.embItems) && it.embItems.length > 0) embsCfg.items = it.embItems
@@ -36874,6 +38157,17 @@ class SelfBuilder extends SyAPP_Func {
         mkProp('code', 'Inline Code', 'string')
         mkProp('saveMode', 'Save Mode (path|inline)', 'string')
         mkProp('args', 'Args (JSON array)', 'json')
+        mkProp('dropdown', 'Dropdown Config', 'json')
+        break
+      case 'readline':
+        mkProp('name', 'Name', 'string')
+        mkProp('filePath', 'File Path (.js)', 'string')
+        mkProp('command', 'Command Line', 'string')
+        mkProp('args', 'Args (JSON array)', 'json')
+        mkProp('cwd', 'Working Dir', 'string')
+        mkProp('maxLines', 'Max Log Lines', 'number')
+        mkToggle('autoTerminal', 'Auto terminal on connect')
+        mkProp('runMode', 'Run Mode (bg|normal)', 'string')
         mkProp('dropdown', 'Dropdown Config', 'json')
         break
       case 'embs':
@@ -37670,6 +38964,27 @@ function _sbCallToItem(call, sessionVar) {
           ? cfg.dropdown
           : {},
         args: Array.isArray(cfg.args) ? cfg.args : []
+      };
+    }
+    case 'ReadLine': {
+      // External-readline adapter — round-trips so a produced source
+      // containing `await this.ReadLine(id, {...})` re-opens in the
+      // SelfBuilder as a proper ReadLine item (not a raw code block).
+      const cfg = rest[0] !== undefined ? _sbObjArg(rest[0]) : {};
+      if (cfg === null) return null;
+      return {
+        type: 'readline',
+        name: typeof cfg.name === 'string' ? cfg.name : `readline_${_sbNid()}`,
+        filePath: typeof cfg.filePath === 'string' ? cfg.filePath : '',
+        command: typeof cfg.command === 'string' ? cfg.command : '',
+        args: Array.isArray(cfg.args) ? cfg.args : [],
+        cwd: typeof cfg.cwd === 'string' ? cfg.cwd : '',
+        maxLines: typeof cfg.maxLines === 'number' ? cfg.maxLines : 500,
+        autoTerminal: cfg.autoTerminal === false ? false : true,
+        runMode: cfg.runMode === 'normal' ? 'normal' : 'bg',
+        dropdown: (cfg.dropdown && typeof cfg.dropdown === 'object' && !Array.isArray(cfg.dropdown))
+          ? cfg.dropdown
+          : {}
       };
     }
     case 'Embs': {
