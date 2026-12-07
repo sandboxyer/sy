@@ -23475,6 +23475,702 @@ function levenshteinDistance(str1, str2) {
       return state;
     };
 
+    // --------------------------- ReadLine Method ---------------------------
+
+    /**
+     * Sanitize a widget name so it can be used inside identifiers / storage keys.
+     * @private
+     */
+    this._rlSafe = (s) => String(s == null ? 'default' : s).replace(/[^a-zA-Z0-9_]/g, '_') || 'default';
+
+    /**
+     * Generate the source of the SyAPP_Func that hosts an external readline
+     * process. This func is what this.Emb() runs in the background.
+     *
+     * It spawns the external process (a .js file or a global command line)
+     * with pipes and offers a TERMINAL MODE: a raw stdin takeover where every
+     * key goes straight to the process and its output is redrawn as a full
+     * screen (same technique as the built-in text editor). In a background
+     * (--server) process the terminal mode is entered automatically when a
+     * client connects, so "Enter Func" lands directly inside the readline.
+     * Ctrl+C (layer pop) leaves the terminal to a small control menu.
+     *
+     * The generated source contains no backticks and no interpolation, so it
+     * survives every Emb inline / Self Build escaping layer unchanged.
+     * @private
+     */
+    this._rlBuildHostCode = (o) => {
+      const safe = this._rlSafe(o.name);
+      const cls = `ReadLineHost_${safe}`;
+      const nameLit = JSON.stringify(`readlinehost_${safe}`);
+      const cfgJson = JSON.stringify({
+        key: safe,
+        file: o.file || null,
+        command: o.command || null,
+        args: Array.isArray(o.args) ? o.args.map(String) : [],
+        cwd: o.cwd || null,
+        maxLines: Number(o.maxLines) > 0 ? Math.floor(Number(o.maxLines)) : 500,
+        auto: o.autoTerminal !== false
+      });
+      return String.raw`import { spawn } from 'child_process'
+
+class ${cls} extends SyAPP.Func() {
+  constructor() {
+    super(${nameLit}, async (props) => {
+      const id = props.session.UniqueID
+      const self = this
+      const CFG = ${cfgJson}
+      const G = (globalThis.__syappReadLine = globalThis.__syappReadLine || {})
+      const H = (G[CFG.key] = G[CFG.key] || {
+        proc: null, lines: [], partial: '', exited: false, code: null, starts: 0,
+        inTerm: false, inputBuf: '', scroll: 0, id: null, lastN: 0, watch: null, drawT: null, draw: null
+      })
+      H.id = id
+
+      if (!G.__hooked) {
+        G.__hooked = true
+        process.on('exit', () => {
+          for (const k of Object.keys(G)) {
+            const h = G[k]
+            if (h && h.proc) {
+              try { process.kill(-h.proc.pid, 'SIGTERM') } catch (_) { try { h.proc.kill('SIGTERM') } catch (__) {} }
+            }
+          }
+        })
+      }
+
+      const strip = (s) => String(s).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+      const fit = (s, w) => (s.length > w ? s.slice(0, Math.max(1, w - 1)) + '…' : s)
+      const lastLine = () => {
+        const a = H.partial ? H.lines.concat([H.partial]) : H.lines
+        for (let i = a.length - 1; i >= 0; i--) { const t = a[i].trim(); if (t) return t }
+        return ''
+      }
+      const publish = () => {
+        try {
+          const st = H.proc ? ('● ' + fit(lastLine(), 28)) : (H.exited ? '○ exited' : '○ idle')
+          self.EmbOutput(H.id, st)
+        } catch (_) {}
+      }
+      const push = (chunk) => {
+        H.partial += strip(chunk)
+        const parts = H.partial.split('\n')
+        H.partial = parts.pop()
+        for (const l of parts) H.lines.push(l)
+        if (H.lines.length > CFG.maxLines) H.lines.splice(0, H.lines.length - CFG.maxLines)
+        publish()
+        if (H.draw) H.draw()
+      }
+      const killGroup = (pr, sig) => {
+        try { process.kill(-pr.pid, sig) } catch (_) { try { pr.kill(sig) } catch (__) {} }
+      }
+      const stop = () => {
+        const pr = H.proc
+        H.proc = null
+        if (pr) {
+          killGroup(pr, 'SIGTERM')
+          const t = setTimeout(() => { killGroup(pr, 'SIGKILL') }, 1500)
+          if (t.unref) t.unref()
+        }
+      }
+      const start = () => {
+        H.starts++
+        H.exited = false
+        H.code = null
+        try {
+          const opts = {
+            cwd: CFG.cwd || process.cwd(),
+            stdio: ['pipe', 'pipe', 'pipe'],
+            detached: true,
+            env: Object.assign({}, process.env, { FORCE_COLOR: '0', TERM: 'dumb' })
+          }
+          let pr
+          if (CFG.file) pr = spawn(process.execPath, [CFG.file].concat(CFG.args || []), opts)
+          else pr = spawn(CFG.command, [], Object.assign({ shell: true }, opts))
+          H.proc = pr
+          pr.stdout.on('data', push)
+          pr.stderr.on('data', push)
+          pr.stdin.on('error', () => {})
+          pr.on('error', (e) => {
+            if (H.proc === pr) H.proc = null
+            H.exited = true
+            H.lines.push('[error] ' + e.message)
+            publish()
+            if (H.draw) H.draw()
+          })
+          pr.on('exit', (code, sig) => {
+            if (H.proc !== pr) return
+            H.proc = null
+            if (H.partial) { H.lines.push(H.partial); H.partial = '' }
+            H.exited = true
+            H.code = code
+            H.lines.push('[process exited: ' + (code !== null ? 'code ' + code : sig) + ']')
+            publish()
+            if (H.draw) H.draw()
+          })
+        } catch (e) {
+          H.proc = null
+          H.exited = true
+          H.lines.push('[error] ' + e.message)
+        }
+        publish()
+      }
+      const send = (text) => {
+        try {
+          if (H.proc && H.proc.stdin && H.proc.stdin.writable) { H.proc.stdin.write(text); return true }
+        } catch (_) {}
+        return false
+      }
+
+      // ---------------------------------------------------------------
+      // TERMINAL MODE — raw stdin takeover, full-screen redraw.
+      // ---------------------------------------------------------------
+      const terminal = () => new Promise((resolve) => {
+        if (H.inTerm) return resolve()
+        H.inTerm = true
+        const syapp = self._syappInstance
+        const hud = syapp && syapp.HUD
+        const sin = process.stdin
+        const sout = process.stdout
+        let wasRaw = false
+        try { wasRaw = !!sin.isRaw } catch (_) {}
+        try { if (hud) hud.cleanupMenuState() } catch (_) {}
+        try { sin.removeAllListeners('keypress') } catch (_) {}
+        try { sin.setRawMode(true) } catch (_) {}
+        try { sin.resume() } catch (_) {}
+        try { sout.write('\x1b[?1000h\x1b[?1006h\x1b[2J') } catch (_) {}
+
+        let done = false
+        let pending = ''
+        let lastFrame = ''
+        let lastN = -1
+        let lastForce = 0
+
+        const clientsN = () => {
+          const c = syapp && syapp._streamClients
+          return (c && typeof c.size === 'number') ? c.size : 0
+        }
+        const wrapLines = (arr, w) => {
+          const out = []
+          for (const raw of arr) {
+            const l = raw.replace(/\t/g, '    ').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')
+            if (l.length <= w) out.push(l)
+            else for (let i = 0; i < l.length; i += w) out.push(l.slice(i, i + w))
+          }
+          return out
+        }
+        const rowsNow = () => Math.max(3, (sout.rows || 24) - 3)
+        const frame = () => {
+          const R = Math.max(6, sout.rows || 24)
+          const C = Math.max(20, sout.columns || 80)
+          const w = C - 1
+          const rows = R - 3
+          const cur = H.partial + H.inputBuf + '█'
+          const wrapped = wrapLines(H.lines.slice(-400).concat([cur]), w)
+          const maxScroll = Math.max(0, wrapped.length - rows)
+          if (H.scroll > maxScroll) H.scroll = maxScroll
+          if (H.scroll < 0) H.scroll = 0
+          const end = wrapped.length - H.scroll
+          const view = wrapped.slice(Math.max(0, end - rows), end)
+          let out = '\x1b[?25l'
+          for (let i = 0; i < rows; i++) {
+            out += '\x1b[' + (i + 1) + ';1H\x1b[2K' + (view[i] || '')
+          }
+          let st = H.proc ? ('pid ' + H.proc.pid) : (H.exited ? 'exited' : 'idle')
+          st += ' | Enter send | Ctrl+] interrupt | Ctrl+D EOF | wheel/arrows scroll | Ctrl+C menu'
+          if (H.scroll > 0) st += ' | scrolled ' + H.scroll
+          out += '\x1b[' + (R - 2) + ';1H\x1b[2K\x1b[2m' + fit(st, w) + '\x1b[0m'
+          return out
+        }
+        const render = (force) => {
+          if (done) return
+          const f = frame()
+          const n = clientsN()
+          const now = Date.now()
+          const changed = f !== lastFrame || n !== lastN
+          if (!force && !changed && now - lastForce < 1500) return
+          lastFrame = f
+          lastN = n
+          lastForce = now
+          try { sout.write(f) } catch (_) {}
+        }
+        H.draw = () => {
+          if (H.drawT) return
+          H.drawT = setTimeout(() => { H.drawT = null; render(false) }, 25)
+        }
+        const iv = setInterval(() => render(false), 250)
+        if (iv.unref) iv.unref()
+
+        const finish = () => {
+          if (done) return
+          done = true
+          clearInterval(iv)
+          if (H.drawT) { clearTimeout(H.drawT); H.drawT = null }
+          H.draw = null
+          try { sin.removeListener('data', onData) } catch (_) {}
+          try { sout.removeListener('resize', onResize) } catch (_) {}
+          H.inTerm = false
+          try { sout.write('\x1b[?25h\x1b[2J\x1b[H') } catch (_) {}
+          try { if (!wasRaw) sin.setRawMode(false) } catch (_) {}
+          resolve()
+        }
+        const submit = () => {
+          const t = H.inputBuf
+          H.inputBuf = ''
+          H.scroll = 0
+          if (!H.proc) { H.lines.push('[not running]'); return }
+          push(t + '\n')
+          send(t + '\n')
+        }
+        const handleCsi = (params, f) => {
+          const rows = rowsNow()
+          if (f === 'A') H.scroll += 1
+          else if (f === 'B') H.scroll = Math.max(0, H.scroll - 1)
+          else if (f === 'H') H.scroll = 1e9
+          else if (f === 'F') H.scroll = 0
+          else if (f === '~') {
+            const p = parseInt(params, 10)
+            if (p === 5) H.scroll += rows
+            else if (p === 6) H.scroll = Math.max(0, H.scroll - rows)
+            else if (p === 1 || p === 7) H.scroll = 1e9
+            else if (p === 4 || p === 8) H.scroll = 0
+          }
+        }
+        function onData(chunk) {
+          if (done) return
+          const s = pending + (Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk))
+          pending = ''
+          let prevCR = false
+          let i = 0
+          while (i < s.length) {
+            const ch = s[i]
+            if (ch === '\x1b') {
+              const rest = s.slice(i)
+              let m = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(rest)
+              if (m) {
+                const b = parseInt(m[1], 10)
+                if (m[4] === 'M' && (b & 64)) H.scroll = Math.max(0, H.scroll + ((b & 1) ? -3 : 3))
+                i += m[0].length
+                continue
+              }
+              m = /^\x1b\[([0-9;?]*)([A-Za-z~])/.exec(rest)
+              if (m) { handleCsi(m[1], m[2]); i += m[0].length; continue }
+              m = /^\x1bO([A-Za-z])/.exec(rest)
+              if (m) { handleCsi('', m[1]); i += m[0].length; continue }
+              if (rest.length > 1 && /^\x1b(\[[0-9;<?]*|O)$/.test(rest)) { pending = rest; break }
+              i += 1
+              continue
+            }
+            if (ch === '\x03') { finish(); return }
+            if (ch === '\x1d') { if (H.proc) killGroup(H.proc, 'SIGINT'); i++; continue }
+            if (ch === '\x04') {
+              if (H.inputBuf === '' && H.proc) {
+                try { H.proc.stdin.end() } catch (_) {}
+                H.lines.push('[EOF sent]')
+              }
+              i++
+              continue
+            }
+            if (ch === '\r') { submit(); prevCR = true; i++; continue }
+            if (ch === '\n') { if (!prevCR) submit(); prevCR = false; i++; continue }
+            prevCR = false
+            if (ch === '\x7f' || ch === '\b') { H.inputBuf = H.inputBuf.slice(0, -1); H.scroll = 0; i++; continue }
+            if (ch === '\x15') { H.inputBuf = ''; i++; continue }
+            if (ch === '\t' || ch.charCodeAt(0) >= 32) { H.inputBuf += ch; H.scroll = 0 }
+            i++
+          }
+          if (H.draw) H.draw()
+        }
+        function onResize() { render(true) }
+        sin.on('data', onData)
+        try { sout.on('resize', onResize) } catch (_) {}
+        render(true)
+      })
+
+      // ---------------------------------------------------------------
+      // Auto-enter: a new stream client entering this --server process
+      // lands directly in terminal mode.
+      // ---------------------------------------------------------------
+      if (CFG.auto && !H.watch) {
+        H.watch = setInterval(() => {
+          try {
+            const syapp = self._syappInstance
+            if (!syapp || !syapp._streamServer) return
+            const c = syapp._streamClients
+            const n = (c && typeof c.size === 'number') ? c.size : 0
+            const rising = n > H.lastN
+            H.lastN = n
+            if (!rising || H.inTerm) return
+            const s = syapp.Sessions.get(syapp.MainSessionID)
+            if (!s || s.InAction || s.ActualPath !== self.Name) { H.lastN = n - 1; return }
+            syapp.LoadScreen(self.Name, { props: { __rl_term: 1 }, resetSelection: false }).catch(() => {})
+          } catch (_) {}
+        }, 200)
+        if (H.watch.unref) H.watch.unref()
+      }
+
+      const p = (this.Builds.get(id).Session.ActualProps) || {}
+      if (p.__rl_restart) { delete p.__rl_restart; stop(); H.lines = []; H.partial = ''; H.inputBuf = ''; start() }
+      if (p.__rl_stop) { delete p.__rl_stop; if (H.proc) { stop(); H.exited = true; H.lines.push('[stopped]'); publish() } }
+      if (p.__rl_int) { delete p.__rl_int; if (H.proc) killGroup(H.proc, 'SIGINT') }
+      if (p.__rl_clear) { delete p.__rl_clear; H.lines = []; H.partial = '' }
+      if (!H.proc && H.starts === 0) start()
+      if (p.__rl_term) { delete p.__rl_term; await terminal() }
+
+      publish()
+      const alive = !!H.proc
+      const status = alive ? ('● pid ' + H.proc.pid) : (H.exited ? '○ exited' : '○ idle')
+      this.Text(id, (alive ? this.TextColor.green(status) : this.TextColor.dim(status)) + '  ' + this.TextColor.dim(CFG.file ? CFG.file : CFG.command))
+
+      const cols = Math.max(20, (process.stdout.columns || 80) - 6)
+      const tail = (H.partial ? H.lines.concat([H.partial]) : H.lines).slice(-8)
+      if (tail.length === 0) this.Text(id, this.TextColor.dim('(no output yet)'))
+      for (const l of tail) this.Text(id, this.TextColor.dim(fit(l.replace(/[\x00-\x1f]/g, ' '), cols)))
+
+      this.Buttons(id, [
+        { name: this.TextColor.bgGreen(this.TextColor.black(' ▶ Terminal ')), props: { __rl_term: 1 } },
+        { name: '^C', props: { __rl_int: 1 } },
+        { name: '■ Stop', props: { __rl_stop: 1 } },
+        { name: '↻ Restart', props: { __rl_restart: 1 } },
+        { name: '🗑 Clear', props: { __rl_clear: 1 } }
+      ])
+    }, { refreshMode: true })
+  }
+}
+`;
+    };
+
+    /**
+     * Replace an existing `this.ReadLine(...)` call (matched by its `name`)
+     * with a new snippet. Mirrors the safety rules of _embReplaceExistingCall.
+     * @private
+     */
+    this._rlReplaceCall = (src, name, snippet) => {
+      if (typeof src !== 'string') return null;
+      const re = /this\.ReadLine\s*\(/g;
+      let m;
+      while ((m = re.exec(src)) !== null) {
+        const openIdx = m.index + m[0].length - 1;
+        const closeIdx = this._embScanParenSimple(src, openIdx);
+        if (closeIdx < 0) continue;
+        const body = src.slice(openIdx + 1, closeIdx);
+        const stripped = this._embStripTemplateContents(body);
+        const hasName = /(?:["']?name["']?)\s*:/.test(stripped);
+        const matches = this._embBodyHasName(body, name) || (name === 'default' && !hasName);
+        if (!matches) { re.lastIndex = closeIdx + 1; continue; }
+
+        const firstArg = (_sbSplitArgs(body)[0] || '').trim();
+        let plain = String(snippet).replace(/^\s*await\s+/, '');
+        if (/^[A-Za-z_$][\w$]*$/.test(firstArg) && firstArg !== 'id') {
+          plain = plain.replace(/^(\s*this\.ReadLine\(\s*)id(\s*,)/, `$1${firstArg}$2`);
+        }
+        const result = src.slice(0, m.index) + plain + src.slice(closeIdx + 1);
+        if (!this._embSourceLooksBalanced(src) || this._embSourceLooksBalanced(result)) return result;
+        return null;
+      }
+      return null;
+    };
+
+    /**
+     * Adapter that embeds ANY node readline interface living in an external
+     * process (a .js file, or a global command line) into this view.
+     *
+     * Under the hood it generates a host func and runs it through this.Emb()
+     * (background process by default, managed by SyPM). The Emb's own
+     * ▶ Enter Func streams it with the same connection machinery as
+     * this.Connection(), and lands directly in a native terminal mode where
+     * keys go straight to the external process.
+     *
+     * Self usage: `await this.ReadLine(id)` shows a dropdown to pick a file
+     * (📁) or type a global command (⌨). Both can also be given in code.
+     *
+     * @param {string} id - User/build ID
+     * @param {Object} [config]
+     * @param {string} [config.name='default'] - Unique key of this widget
+     * @param {string} [config.filePath] - .js file that starts a readline interface
+     * @param {string} [config.command] - Global command line (used when no filePath)
+     * @param {Array<string>} [config.args] - Extra args (file mode)
+     * @param {string} [config.cwd] - Working directory of the external process
+     * @param {number} [config.maxLines=500] - Log lines kept
+     * @param {boolean} [config.autoTerminal=true] - Enter terminal mode automatically on connect
+     * @param {string} [config.runMode='bg'] - 'bg' or 'normal' (passed to this.Emb)
+     * @param {Object} [config.dropdown] - Dropdown texts/emojis
+     * @returns {Promise<Object|null>} Widget state ({ filePath, command, ... })
+     */
+    this.ReadLine = async (id, config = {}) => {
+      if (!this.Builds.has(id)) {
+        if (this.Log) console.log(`this.ReadLine() Error - userBuild not found | BuildID: ${id}`);
+        return null;
+      }
+
+      const cfg = {
+        name: 'default',
+        filePath: undefined,
+        command: undefined,
+        args: [],
+        cwd: undefined,
+        maxLines: 500,
+        autoTerminal: true,
+        runMode: 'bg',
+        ...config
+      };
+      cfg.dropdown = {
+        up_buttontext: '⌨ ReadLine',
+        down_buttontext: 'Hide ReadLine',
+        up_emoji: '▶',
+        down_emoji: '▼',
+        ...((config && config.dropdown) || {})
+      };
+
+      const safeName = this._rlSafe(cfg.name);
+      const storageKey = `readline_${cfg.name}`;
+      const pickerName = `${storageKey}_picker`;
+      const embName = `rl_${safeName}`;
+      const ns = `__rl_${safeName}`;
+      const P = {
+        pickFile: `${ns}_pick`,
+        command: `${ns}_cmd`,
+        clear: `${ns}_clear`
+      };
+
+      // ---- host file (for relative paths + persistence) ----
+      let hostFile = null;
+      try {
+        const cands = [];
+        if (typeof cfg.sourceFile === 'string' && cfg.sourceFile) cands.push(cfg.sourceFile);
+        if (this._syappInstance && typeof this._syappInstance._mainSourceFile === 'string') {
+          cands.push(this._syappInstance._mainSourceFile);
+        }
+        const argvFile = process.argv[2];
+        if (typeof argvFile === 'string' &&
+            /\.(js|mjs|cjs)$/i.test(argvFile) &&
+            !/SyAPP\.(js|mjs|cjs)$/i.test(argvFile)) {
+          cands.push(path.isAbsolute(argvFile) ? argvFile : path.resolve(process.cwd(), argvFile));
+        }
+        for (const c of cands) {
+          if (c && fs.existsSync(c)) { hostFile = c; break; }
+        }
+      } catch (_) {}
+      const baseDir = hostFile ? path.dirname(hostFile) : process.cwd();
+
+      const srcKeyOf = (s) => JSON.stringify([s.filePath || '', s.command || '']);
+      const cfgFile = (typeof cfg.filePath === 'string' && cfg.filePath.trim())
+        ? (path.isAbsolute(cfg.filePath.trim()) ? cfg.filePath.trim() : path.resolve(baseDir, cfg.filePath.trim()))
+        : null;
+      const cfgCmd = (!cfgFile && typeof cfg.command === 'string' && cfg.command.trim())
+        ? cfg.command.trim()
+        : null;
+
+      // ---- state ----
+      let state = this.Storages.Get(id, storageKey);
+      if (!state || typeof state !== 'object') {
+        state = {
+          filePath: cfgFile,
+          command: cfgCmd,
+          pickMode: false,
+          appliedKey: null,
+          cfgKey: srcKeyOf({ filePath: cfgFile, command: cfgCmd })
+        };
+        this.Storages.Set(id, storageKey, state);
+      } else if (this.Name === '__selfbuilder__') {
+        // Inside Self Build the item is the source of truth.
+        const k = srcKeyOf({ filePath: cfgFile, command: cfgCmd });
+        if (k !== state.cfgKey) {
+          state.filePath = cfgFile;
+          state.command = cfgCmd;
+          state.cfgKey = k;
+          this.Storages.Set(id, storageKey, state);
+        }
+      }
+
+      const curProps = this.Builds.get(id).Session.ActualProps || {};
+      const passProps = curProps.page ? { page: curProps.page } : {};
+
+      // ---- host-file persistence (outside Self Build only) ----
+      const persist = () => {
+        if (this.Name === '__selfbuilder__' || !hostFile) return false;
+        try {
+          const lines = ['await this.ReadLine(id, {', `  name: ${JSON.stringify(cfg.name)},`];
+          if (state.filePath) lines.push(`  filePath: ${JSON.stringify(state.filePath)},`);
+          else if (state.command) lines.push(`  command: ${JSON.stringify(state.command)},`);
+          if (Array.isArray(cfg.args) && cfg.args.length > 0) lines.push(`  args: ${JSON.stringify(cfg.args)},`);
+          if (cfg.cwd) lines.push(`  cwd: ${JSON.stringify(cfg.cwd)},`);
+          if (Number(cfg.maxLines) > 0 && Number(cfg.maxLines) !== 500) lines.push(`  maxLines: ${Number(cfg.maxLines)},`);
+          if (cfg.autoTerminal === false) lines.push(`  autoTerminal: false,`);
+          if (cfg.runMode === 'normal') lines.push(`  runMode: 'normal',`);
+          if (config && config.dropdown && Object.keys(config.dropdown).length > 0) {
+            lines.push(`  dropdown: ${JSON.stringify(config.dropdown)},`);
+          }
+          lines.push('})');
+          const existing = fs.readFileSync(hostFile, 'utf8');
+          const replaced = this._rlReplaceCall(existing, cfg.name, lines.join('\n'));
+          if (replaced !== null && replaced !== existing) {
+            fs.writeFileSync(hostFile, replaced);
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      };
+
+      // ---- prop handlers ----
+      let changed = false;
+
+      if (curProps[P.pickFile]) {
+        delete curProps[P.pickFile];
+        state.pickMode = !state.pickMode;
+        this.Storages.Set(id, storageKey, state);
+      }
+
+      if (curProps[P.command] === 'start') {
+        delete curProps[P.command];
+        this.WaitInput(id, {
+          question: 'Command line (global command, or "node script.js args"): ',
+          path: this.Name,
+          props: { ...passProps, [P.command]: 'commit' }
+        });
+        return state;
+      }
+      if (curProps[P.command] === 'commit') {
+        delete curProps[P.command];
+        const v = String(curProps.inputValue || '').trim();
+        delete curProps.inputValue;
+        if (v) {
+          state.command = v;
+          state.filePath = null;
+          state.pickMode = false;
+          changed = true;
+        }
+      }
+
+      if (state.pickMode) {
+        const picked = this.FileManager.GetSelected(id, pickerName);
+        if (picked.length > 0) {
+          this.FileManager.ClearSelection(id, pickerName);
+          state.filePath = picked[0];
+          state.command = null;
+          state.pickMode = false;
+          changed = true;
+        }
+      }
+
+      if (curProps[P.clear]) {
+        delete curProps[P.clear];
+        try {
+          const embSt = this.Storages.Get(id, `emb_${embName}`);
+          if (embSt && embSt.bgProcess && (embSt.bgProcess.pid || embSt.bgProcess.id)) {
+            _embKillBackgroundProcess(embSt.bgProcess);
+          }
+        } catch (_) {}
+        try { this.Storages.Delete(id, `emb_${embName}`); } catch (_) {}
+        try { SyPM._pruneDeadEntries(); } catch (_) {}
+        state.filePath = null;
+        state.command = null;
+        state.pickMode = false;
+        state.appliedKey = null;
+        changed = true;
+      }
+
+      if (changed) {
+        state.cfgKey = srcKeyOf(state);
+        this.Storages.Set(id, storageKey, state);
+        persist();
+      }
+
+      // ---- derive source + host code ----
+      const hasSource = !!(state.filePath || state.command);
+      const srcLabel = state.filePath
+        ? `📄 ${_fit(path.basename(state.filePath), 36)}`
+        : (state.command ? `⌨ ${_fit(state.command, 36)}` : null);
+
+      let code = null;
+      if (hasSource) {
+        code = this._rlBuildHostCode({
+          name: cfg.name,
+          file: state.filePath || null,
+          command: state.filePath ? null : state.command,
+          args: cfg.args,
+          cwd: cfg.cwd ? path.resolve(baseDir, cfg.cwd) : process.cwd(),
+          maxLines: cfg.maxLines,
+          autoTerminal: cfg.autoTerminal !== false
+        });
+
+        // When the source changed after the Emb was created, push the new
+        // host code into the Emb state. The Emb's background process notices
+        // the changed code and restarts itself.
+        const codeKey = createHash('sha1').update(code).digest('hex');
+        const embStorageKey = `emb_${embName}`;
+        const embSt = this.Storages.Get(id, embStorageKey);
+        if (embSt && typeof embSt === 'object' && state.appliedKey !== codeKey) {
+          embSt.code = code;
+          embSt.filePath = null;
+          embSt.source = 'code';
+          embSt.saveMode = 'inline';
+          embSt.error = null;
+          this.Storages.Set(id, embStorageKey, embSt);
+        }
+        if (state.appliedKey !== codeKey) {
+          state.appliedKey = codeKey;
+          this.Storages.Set(id, storageKey, state);
+        }
+
+        // The Emb is owned by this widget, not by an individual call in the host file.
+        if (!this._embManagedNames) this._embManagedNames = new Set();
+        this._embManagedNames.add(embName);
+      }
+
+      const upText = hasSource
+        ? `${cfg.dropdown.up_buttontext}: ${_fit(state.filePath ? path.basename(state.filePath) : state.command, 30)}`
+        : cfg.dropdown.up_buttontext;
+
+      await this.DropDown(id, `${storageKey}_dd`, async () => {
+        const row = [
+          { name: ColorText.brightBlue('📁 File'), props: { [P.pickFile]: 1 } },
+          { name: ColorText.brightMagenta('⌨ Command'), props: { [P.command]: 'start' } }
+        ];
+        if (hasSource) row.push({ name: ColorText.red('✕ Clear'), props: { [P.clear]: 1 } });
+        this.Buttons(id, row);
+
+        if (state.pickMode) {
+          await this.File(id, {
+            name: pickerName,
+            multiple: false,
+            filter: (p, isDir) => isDir || /\.(js|mjs|cjs)$/i.test(p),
+            startPath: cfg.startPath || baseDir,
+            displayName: '📁 Choose a .js file with a readline interface'
+          });
+        }
+
+        if (!hasSource) {
+          this.Text(id, ColorText.dim('Pick a .js file that starts a readline interface, or type a global command line.'));
+          return;
+        }
+
+        this.Text(id, `${ColorText.dim('Source:')} ${srcLabel}`);
+        if (state.filePath && !fs.existsSync(state.filePath)) {
+          this.Text(id, ColorText.red('⚠ file not found: ' + state.filePath));
+        }
+
+        await this.Emb(id, {
+          name: embName,
+          code,
+          runMode: cfg.runMode === 'normal' ? 'normal' : 'bg',
+          dropdown: {
+            up_buttontext: '▣ terminal',
+            down_buttontext: 'Hide terminal',
+            up_emoji: '▶',
+            down_emoji: '▼'
+          }
+        });
+      }, {
+        up_buttontext: upText,
+        down_buttontext: cfg.dropdown.down_buttontext,
+        up_emoji: cfg.dropdown.up_emoji,
+        down_emoji: cfg.dropdown.down_emoji
+      });
+
+      return state;
+    };
+
     // --------------------------- EmbOutput Method ---------------------------
 
     /**
@@ -33288,6 +33984,19 @@ function _genFuncJS(state, syappRelPath) {
           L.push(`${indent}await this.Chart(id, ${dataLit}, ${JSON.stringify(cfg)})`)
           break
         }
+        case 'readline': {
+          const cfg = { name: it.name }
+          if (it.filePath) cfg.filePath = it.filePath
+          else if (it.command) cfg.command = it.command
+          if (Array.isArray(it.args) && it.args.length > 0) cfg.args = it.args
+          if (it.cwd) cfg.cwd = it.cwd
+          if (Number(it.maxLines) > 0 && Number(it.maxLines) !== 500) cfg.maxLines = Number(it.maxLines)
+          if (it.autoTerminal === false) cfg.autoTerminal = false
+          if (it.runMode === 'normal') cfg.runMode = 'normal'
+          if (it.dropdown && Object.keys(it.dropdown).length) cfg.dropdown = it.dropdown
+          L.push(`${indent}await this.ReadLine(id, ${JSON.stringify(cfg)})`)
+          break
+        }
         case 'embs': {
           const cfg = { name: it.name }
           if (Number(it.seq) > 0) cfg.seq = Number(it.seq)
@@ -33401,6 +34110,7 @@ const _SB_METHOD_TO_ITEMTYPE = {
   Delete: 'route',
   Chart: 'chart',
   Connection: 'connection',
+  ReadLine: 'readline',
   Image: 'image',
   Video: 'video'
 }
@@ -33608,6 +34318,22 @@ function _sbMakeItemForMethod(methodName, id) {
       if (t === 'video') Object.assign(media, { frames: 5, frameDelay: 1500, autoplay: false })
       return media
     }
+    case 'readline':
+      // Adapter for an external readline process (a .js file or a global
+      // command line). Starts BLANK: the widget's own dropdown offers the
+      // file picker / command entry (self usage).
+      return {
+        ...base,
+        name: 'readline_' + id,
+        filePath: '',
+        command: '',
+        args: [],
+        cwd: '',
+        maxLines: 500,
+        autoTerminal: true,
+        runMode: 'bg',
+        dropdown: {}
+      }
     case 'embs':
       // Manager of many this.Emb() widgets. `embItems` holds the
       // persisted per-Emb configs and is kept in sync with the live
@@ -36448,6 +37174,27 @@ class SelfBuilder extends SyAPP_Func {
             ...(it.config || {})
           })
           break
+        case 'readline': {
+          const rlCfg = { name: it.name }
+          if (it.filePath) rlCfg.filePath = it.filePath
+          if (it.command) rlCfg.command = it.command
+          if (Array.isArray(it.args) && it.args.length > 0) rlCfg.args = it.args.slice()
+          if (it.cwd) rlCfg.cwd = it.cwd
+          if (Number(it.maxLines) > 0) rlCfg.maxLines = Number(it.maxLines)
+          if (it.autoTerminal === false) rlCfg.autoTerminal = false
+          if (it.runMode === 'normal') rlCfg.runMode = 'normal'
+          if (it.dropdown && Object.keys(it.dropdown).length) rlCfg.dropdown = it.dropdown
+          const rlState = await this.ReadLine(id, rlCfg)
+          try {
+            if (rlState && typeof rlState === 'object') {
+              const nf = rlState.filePath || ''
+              const nc = rlState.command || ''
+              if ((it.filePath || '') !== nf) it.filePath = nf
+              if ((it.command || '') !== nc) it.command = nc
+            }
+          } catch (_) { /* sync is best-effort */ }
+          break
+        }
         case 'embs': {
           const embsCfg = { name: it.name }
           if (Array.isArray(it.embItems) && it.embItems.length > 0) embsCfg.items = it.embItems
@@ -36874,6 +37621,17 @@ class SelfBuilder extends SyAPP_Func {
         mkProp('code', 'Inline Code', 'string')
         mkProp('saveMode', 'Save Mode (path|inline)', 'string')
         mkProp('args', 'Args (JSON array)', 'json')
+        mkProp('dropdown', 'Dropdown Config', 'json')
+        break
+      case 'readline':
+        mkProp('name', 'Name', 'string')
+        mkProp('filePath', 'File Path (.js)', 'string')
+        mkProp('command', 'Command Line', 'string')
+        mkProp('args', 'Args (JSON array)', 'json')
+        mkProp('cwd', 'Working Dir', 'string')
+        mkProp('maxLines', 'Max Log Lines', 'number')
+        mkToggle('autoTerminal', 'Auto terminal on connect')
+        mkProp('runMode', 'Run Mode (bg|normal)', 'string')
         mkProp('dropdown', 'Dropdown Config', 'json')
         break
       case 'embs':
@@ -37670,6 +38428,27 @@ function _sbCallToItem(call, sessionVar) {
           ? cfg.dropdown
           : {},
         args: Array.isArray(cfg.args) ? cfg.args : []
+      };
+    }
+    case 'ReadLine': {
+      // External-readline adapter — round-trips so a produced source
+      // containing `await this.ReadLine(id, {...})` re-opens in the
+      // SelfBuilder as a proper ReadLine item (not a raw code block).
+      const cfg = rest[0] !== undefined ? _sbObjArg(rest[0]) : {};
+      if (cfg === null) return null;
+      return {
+        type: 'readline',
+        name: typeof cfg.name === 'string' ? cfg.name : `readline_${_sbNid()}`,
+        filePath: typeof cfg.filePath === 'string' ? cfg.filePath : '',
+        command: typeof cfg.command === 'string' ? cfg.command : '',
+        args: Array.isArray(cfg.args) ? cfg.args : [],
+        cwd: typeof cfg.cwd === 'string' ? cfg.cwd : '',
+        maxLines: typeof cfg.maxLines === 'number' ? cfg.maxLines : 500,
+        autoTerminal: cfg.autoTerminal === false ? false : true,
+        runMode: cfg.runMode === 'normal' ? 'normal' : 'bg',
+        dropdown: (cfg.dropdown && typeof cfg.dropdown === 'object' && !Array.isArray(cfg.dropdown))
+          ? cfg.dropdown
+          : {}
       };
     }
     case 'Embs': {
