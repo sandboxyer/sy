@@ -434,7 +434,7 @@ class TestRun {
             steps: []
         };
         this.levelStepCounter = 0;
-        this.banner(`LEVEL ${level} - ${LEVEL_NAMES[level]}`);
+        if (level !== 4) this.banner(`LEVEL ${level} - ${LEVEL_NAMES[level]}`);
     }
 
     endLevel() {
@@ -446,8 +446,10 @@ class TestRun {
         delete level.startMs;
         this.levelReports.push(level);
         const s = level.summary;
-        this.out(`\n${this.c.yellow}  Level ${level.level} (${level.name}): ${s.passed}/${s.total} passed, ` +
-            `${s.failed} failed, ${s.warned} warnings, ${s.skipped} skipped${this.c.reset}`);
+        if (level.level !== 4) {
+            this.out(`\n${this.c.yellow}  Level ${level.level} (${level.name}): ${s.passed}/${s.total} passed, ` +
+                `${s.failed} failed, ${s.warned} warnings, ${s.skipped} skipped${this.c.reset}`);
+        }
         this.currentLevel = null;
     }
 
@@ -480,6 +482,15 @@ class TestRun {
         };
         this.steps.push(step);
         if (this.currentLevel) this.currentLevel.steps.push(step);
+
+        if (level === 4) {
+            if (step.status !== 'pass') {
+                const color = step.status === 'fail' ? c.red : c.yellow;
+                this.out(`${color}  [${step.status.toUpperCase()}] ${step.description}${c.reset}`);
+                if (step.details) this.out(`${color}         ${short(step.details, 300)}${c.reset}`);
+            }
+            return step;
+        }
 
         const tags = {
             pass: `${c.green}PASS`,
@@ -820,7 +831,12 @@ class TestRun {
         process.once('SIGINT', onSignal);
         process.once('exit', onExit);
 
-        this.banner('SYDB 100% API TEST SUITE', [
+        this.banner(opts.reqs ? 'SYDB THROUGHPUT TEST (requests per second)' : 'SYDB 100% API TEST SUITE', opts.reqs ? [
+            `Server URL:  ${opts.url}`,
+            `Per phase:   ${opts.reqsDuration}s`,
+            `Workers:     ${opts.reqsWorkers} concurrent`,
+            `Result file: ${opts.output ? (opts.outputFile || '(auto-named .txt in current directory)') : 'disabled'}`
+        ] : [
             `Server URL:  ${opts.url}`,
             `Levels:      ${levels.map((l) => `${l} (${LEVEL_NAMES[l]})`).join(' -> ')}`,
             `Verbose:     ${opts.verbose ? 'Yes' : 'No'}`,
@@ -1041,6 +1057,18 @@ class TestRun {
     printFinalResults(report) {
         const { c } = this;
         const s = report.summary;
+        if (this.opts.reqs) {
+            const color = s.verdict === 'PASS' ? c.green : (s.verdict === 'PASS_WITH_WARNINGS' ? c.yellow : c.red);
+            this.out('');
+            this.out(`${c.cyan}${c.bold}  RESULT - requests per second the database processed${c.reset}`);
+            for (const line of throughputSummaryTable(this, this.throughput)) this.out(`  ${line}`);
+            this.out(`${c.cyan}  REQ/S = successful requests completed per second (average of each phase)${c.reset}`);
+            this.out('');
+            if (report.run.fatalError) this.out(`${c.red}  Fatal:    ${report.run.fatalError}${c.reset}`);
+            this.out(`  Duration: ${c.cyan}${report.run.durationMs} ms${c.reset}    ` +
+                `Verdict: ${color}${c.bold}${s.verdict.replace(/_/g, ' ')}${c.reset}\n`);
+            return;
+        }
         this.out('');
         this.out(`${c.cyan}${c.bold}===============================================${c.reset}`);
         this.out(`${c.cyan}${c.bold}           FINAL TEST RESULTS${c.reset}`);
@@ -2862,8 +2890,8 @@ async function runThroughputPhase(t, label, workers, seconds, buildRequest) {
         if (elapsed >= 5 && elapsed % 5 === 0 && elapsed !== lastReported && elapsed < seconds) {
             lastReported = elapsed;
             const current = buckets[Math.min(buckets.length - 1, elapsed - 1)];
-            t.out(`${t.c.yellow}        [${label}] ${elapsed}s: ${current} req/s now, ` +
-                `${stats.ok} ok, ${stats.failed} failed${t.c.reset}`);
+            t.out(`${t.c.yellow}    ... ${String(elapsed).padStart(3)}s  ${throughputFormat(current)} req/s now | ` +
+                `${throughputFormat(stats.ok)} ok, ${throughputFormat(stats.failed)} failed so far${t.c.reset}`);
         }
     }, 250);
 
@@ -2941,13 +2969,11 @@ async function runThroughputPhase(t, label, workers, seconds, buildRequest) {
 function printThroughputPhase(t, result) {
     const { c } = t;
     const latency = result.latencyMs;
-    t.out(`${c.green}        => ${throughputFormat(result.requestsPerSecond)} req/s average ` +
-        `(peak ${throughputFormat(result.peakRequestsPerSecond)}, lowest ${throughputFormat(result.lowestRequestsPerSecond)}) ` +
-        `with ${result.workers} workers over ${result.durationSeconds}s${c.reset}`);
-    t.out(`${c.green}           ${throughputFormat(result.successful)} ok, ${throughputFormat(result.failed)} failed | ` +
-        `latency ms: avg ${latency.avg} p50 ${latency.p50} p95 ${latency.p95} p99 ${latency.p99} max ${latency.max}${c.reset}`);
+    t.out(`${c.green}${c.bold}    => ${throughputFormat(result.requestsPerSecond)} req/s${c.reset}` +
+        `${c.green}   (${throughputFormat(result.successful)} ok, ${throughputFormat(result.failed)} failed, ` +
+        `avg ${latency.avg} ms, p99 ${latency.p99} ms)${c.reset}`);
     if (result.failed > 0) {
-        t.out(`${c.yellow}           failures: ${throughputDescribeFailures(result.failures)}${c.reset}`);
+        t.out(`${c.yellow}    Failures: ${throughputDescribeFailures(result.failures)}${c.reset}`);
     }
 }
 
@@ -2985,6 +3011,45 @@ function throughputTableLines(throughput, includeHistory = false) {
             lines.push(`  ${phase.phase.padEnd(10)} ${phase.perSecond.join(' ')}`);
         }
     }
+    return lines;
+}
+
+// Compact colored table for the console: the req/s cell is the highlighted value.
+function throughputSummaryTable(t, throughput) {
+    const { c } = t;
+    const phases = throughput ? throughput.phases : [];
+    if (phases.length === 0) return [`${c.yellow}(no throughput phase was executed)${c.reset}`];
+
+    const hi = c.reset ? '\x1b[1;97;42m' : '';
+    const widths = [10, 16, 24, 8, 14];
+    const maxRps = Math.max(...phases.map((p) => p.requestsPerSecond), 1);
+    const border = (left, mid, right) =>
+        `${c.cyan}${left}${widths.map((w) => '─'.repeat(w + 2)).join(mid)}${right}${c.reset}`;
+    const bar = `${c.cyan}│${c.reset}`;
+    const row = (cells) => `${bar} ${cells.join(` ${bar} `)} ${bar}`;
+
+    const lines = [];
+    lines.push(border('┌', '┬', '┐'));
+    lines.push(row([
+        `${c.bold}${'PHASE'.padEnd(widths[0])}${c.reset}`,
+        `${c.bold}${'REQ/S'.padStart(widths[1])}${c.reset}`,
+        `${c.bold}${'COMPARISON'.padEnd(widths[2])}${c.reset}`,
+        `${c.bold}${'FAILED'.padStart(widths[3])}${c.reset}`,
+        `${c.bold}${'AVG LATENCY'.padStart(widths[4])}${c.reset}`
+    ]));
+    lines.push(border('├', '┼', '┤'));
+    for (const phase of phases) {
+        const filled = Math.max(phase.requestsPerSecond > 0 ? 1 : 0, Math.round((phase.requestsPerSecond / maxRps) * widths[2]));
+        const failedColor = phase.failed > 0 ? c.red : c.green;
+        lines.push(row([
+            `${c.bold}${phase.phase.padEnd(widths[0])}${c.reset}`,
+            `${hi}${throughputFormat(phase.requestsPerSecond).padStart(widths[1])}${c.reset}`,
+            `${c.green}${'█'.repeat(filled)}${c.reset}${' '.repeat(widths[2] - filled)}`,
+            `${failedColor}${throughputFormat(phase.failed).padStart(widths[3])}${c.reset}`,
+            `${c.cyan}${(`${phase.latencyMs.avg} ms`).padStart(widths[4])}${c.reset}`
+        ]));
+    }
+    lines.push(border('└', '┴', '┘'));
     return lines;
 }
 
@@ -3063,7 +3128,9 @@ async function suiteThroughput(t) {
                 }
             }
 
-            t.out(`${t.c.yellow}        [${phase.label}] running for ${seconds}s with ${workers} concurrent workers...${t.c.reset}`);
+            t.out(`\n${t.c.bold}  [${phases.indexOf(phase) + 1}/${phases.length}] ${phase.label} - ` +
+                `${phase.description.replace(/^THROUGHPUT \d+: /, '')}${t.c.reset}`);
+            t.out(`${t.c.yellow}    running for ${seconds}s with ${workers} concurrent workers...${t.c.reset}`);
             const result = await runThroughputPhase(t, phase.label, workers, seconds, phase.build);
             t.throughput.phases.push(result);
             printThroughputPhase(t, result);
@@ -3087,8 +3154,7 @@ async function suiteThroughput(t) {
         });
     }
 
-    t.out(`\n${t.c.cyan}${t.c.bold}THROUGHPUT RESULTS${t.c.reset}`);
-    for (const line of throughputTableLines(t.throughput)) t.out(`${t.c.cyan}${line}${t.c.reset}`);
+    // the final colored table is printed once, at the very end, by printFinalResults
 }
 
 async function runLevel4(t) {
