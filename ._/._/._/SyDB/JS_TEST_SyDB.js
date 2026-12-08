@@ -11,6 +11,8 @@
 //                                                 consistency, fault injection, chaos, extreme boundaries
 //   --all runs levels 1, 2 and 3 in sequence.
 //   --log writes a numbered JSON summary of every step.
+//   --reqs runs a separate THROUGHPUT test (requests per second) instead of the levels above. It works with
+//   --output / --log and is tuned with --reqs=SECONDS (or --reqs-duration=S, seconds per phase) and --reqs-workers=N.
 //
 // Everything is driven through the SyDB HTTP API. File-level checks (magic number, header counts,
 // stale lock, corruption) are only executed when the data directory is locally accessible
@@ -69,14 +71,14 @@ const CATEGORY_LABELS = {
     RECOVERY: 'Recovery'
 };
 
-const LEVEL_NAMES = { 1: 'STANDARD', 2: 'COMPREHENSIVE', 3: 'EXTREME' };
+const LEVEL_NAMES = { 1: 'STANDARD', 2: 'COMPREHENSIVE', 3: 'EXTREME', 4: 'THROUGHPUT' };
 
 const TEST_DB_PREFIXES = [
     'testdb', 'testdb2', 'testcolldb', 'testinstdb', 'smoke_test', 'durability_test', 'http_durability',
     'concurrency_test', 'http_conc', 'query_test', 'http_query', 'enforce_test', 'http_enforce',
     'perf_test', 'http_perf', 'integrity_test', 'edge_test', 'recovery_test', 'stress_test',
     'corrupt_test', 'mixed_test', 'consistency_test', 'long_test', 'fault_test', 'chaos_test',
-    'boundary_test', 'security_test', 'error_test', 'command_test', 'large_test'
+    'boundary_test', 'security_test', 'error_test', 'command_test', 'large_test', 'throughput_test'
 ];
 const TEST_DB_REGEX = new RegExp(`^(${TEST_DB_PREFIXES.join('|')})_`);
 
@@ -399,6 +401,7 @@ class TestRun {
         this.startedAtIso = new Date().toISOString();
         this.fileChecks = false;
         this.fatalError = null;
+        this.throughput = null;
     }
 
     // ---------- output ----------
@@ -874,6 +877,7 @@ class TestRun {
         process.removeListener('exit', onExit);
 
         const report = this.buildReport(levels);
+        if (this.throughput) report.throughput = this.throughput;
         if (opts.log) this.writeLog(report);
         if (opts.output) this.writeOutput(report);
         this.printFinalResults(report);
@@ -1014,6 +1018,12 @@ class TestRun {
                 `(${pct.toFixed(0).padStart(3)}%)`);
         }
         lines.push('');
+        if (this.throughput) {
+            lines.push('THROUGHPUT RESULTS');
+            lines.push('-'.repeat(70));
+            for (const line of throughputTableLines(this.throughput, true)) lines.push(line);
+            lines.push('');
+        }
         lines.push(`VERDICT: ${s.verdict}`);
         lines.push(`EXIT CODE: ${s.exitCode}`);
         lines.push('');
@@ -2805,13 +2815,293 @@ async function runLevel3(t) {
     await suiteBoundaryExtreme(t);
 }
 
-const LEVEL_RUNNERS = { 1: runLevel1, 2: runLevel2, 3: runLevel3 };
+// ==================== LEVEL 4 SUITE (THROUGHPUT - only runs with --reqs) ====================
+
+const THROUGHPUT_LATENCY_SAMPLE_CAP = 200000;
+const THROUGHPUT_DATASET_SIZE = 200;
+
+function throughputNowMs() {
+    return Number(process.hrtime.bigint()) / 1e6;
+}
+
+function throughputRound(value, decimals = 2) {
+    const factor = 10 ** decimals;
+    return Math.round(value * factor) / factor;
+}
+
+function throughputFormat(value) {
+    return Number(value || 0).toLocaleString('en-US', { maximumFractionDigits: 2 });
+}
+
+function throughputPercentile(sorted, fraction) {
+    if (sorted.length === 0) return 0;
+    const index = Math.ceil(fraction * sorted.length) - 1;
+    return sorted[Math.max(0, Math.min(sorted.length - 1, index))];
+}
+
+function throughputDescribeFailures(failures) {
+    const entries = Object.entries(failures);
+    if (entries.length === 0) return 'none';
+    return entries.map(([reason, count]) => `${reason} x${count}`).join('; ');
+}
+
+// Closed-loop load: `workers` concurrent clients send requests back to back for `seconds`.
+// Only requests that complete before the deadline are counted.
+async function runThroughputPhase(t, label, workers, seconds, buildRequest) {
+    const agent = new http.Agent({ keepAlive: true, maxSockets: workers });
+    const buckets = new Array(Math.max(1, Math.ceil(seconds))).fill(0);
+    const samples = [];
+    const failures = {};
+    const stats = { ok: 0, failed: 0, sum: 0, min: Infinity, max: 0 };
+    const startedAt = throughputNowMs();
+    const deadline = startedAt + seconds * 1000;
+    let lastReported = 0;
+
+    const progress = setInterval(() => {
+        const elapsed = Math.floor((throughputNowMs() - startedAt) / 1000);
+        if (elapsed >= 5 && elapsed % 5 === 0 && elapsed !== lastReported && elapsed < seconds) {
+            lastReported = elapsed;
+            const current = buckets[Math.min(buckets.length - 1, elapsed - 1)];
+            t.out(`${t.c.yellow}        [${label}] ${elapsed}s: ${current} req/s now, ` +
+                `${stats.ok} ok, ${stats.failed} failed${t.c.reset}`);
+        }
+    }, 250);
+
+    const worker = async (workerId) => {
+        let counter = 0;
+        while (throughputNowMs() < deadline) {
+            const spec = buildRequest(workerId, counter++);
+            const began = throughputNowMs();
+            const response = await t.client.request(
+                spec.method, spec.path, spec.body === undefined ? null : spec.body, 'application/json', { agent }
+            );
+            const finished = throughputNowMs();
+            if (finished > deadline) break;
+
+            if (response.statusCode === 200 && response.body.includes('"success":true')) {
+                const latency = finished - began;
+                stats.ok++;
+                stats.sum += latency;
+                if (latency < stats.min) stats.min = latency;
+                if (latency > stats.max) stats.max = latency;
+                buckets[Math.min(buckets.length - 1, Math.floor((finished - startedAt) / 1000))]++;
+
+                if (samples.length < THROUGHPUT_LATENCY_SAMPLE_CAP) {
+                    samples.push(latency);
+                } else {
+                    const slot = Math.floor(Math.random() * stats.ok);
+                    if (slot < THROUGHPUT_LATENCY_SAMPLE_CAP) samples[slot] = latency;
+                }
+            } else {
+                stats.failed++;
+                let reason = response.statusCode === 0
+                    ? `connection error: ${response.error}`
+                    : `HTTP ${response.statusCode}: ${short(response.body, 80)}`;
+                if (!(reason in failures) && Object.keys(failures).length >= 10) reason = 'other';
+                failures[reason] = (failures[reason] || 0) + 1;
+            }
+        }
+    };
+
+    try {
+        await Promise.all(Array.from({ length: workers }, (_, workerId) => worker(workerId)));
+    } finally {
+        clearInterval(progress);
+        agent.destroy();
+    }
+
+    const sorted = samples.slice().sort((a, b) => a - b);
+    const total = stats.ok + stats.failed;
+    const wholeSeconds = Math.floor(seconds) > 0 ? buckets.slice(0, Math.floor(seconds)) : buckets;
+
+    return {
+        phase: label,
+        durationSeconds: seconds,
+        workers,
+        totalRequests: total,
+        successful: stats.ok,
+        failed: stats.failed,
+        requestsPerSecond: throughputRound(stats.ok / seconds),
+        attemptedPerSecond: throughputRound(total / seconds),
+        peakRequestsPerSecond: Math.max(...wholeSeconds),
+        lowestRequestsPerSecond: Math.min(...wholeSeconds),
+        latencyMs: {
+            min: stats.ok > 0 ? throughputRound(stats.min, 3) : 0,
+            avg: stats.ok > 0 ? throughputRound(stats.sum / stats.ok, 3) : 0,
+            p50: throughputRound(throughputPercentile(sorted, 0.5), 3),
+            p95: throughputRound(throughputPercentile(sorted, 0.95), 3),
+            p99: throughputRound(throughputPercentile(sorted, 0.99), 3),
+            max: throughputRound(stats.max, 3)
+        },
+        perSecond: buckets,
+        failures
+    };
+}
+
+function printThroughputPhase(t, result) {
+    const { c } = t;
+    const latency = result.latencyMs;
+    t.out(`${c.green}        => ${throughputFormat(result.requestsPerSecond)} req/s average ` +
+        `(peak ${throughputFormat(result.peakRequestsPerSecond)}, lowest ${throughputFormat(result.lowestRequestsPerSecond)}) ` +
+        `with ${result.workers} workers over ${result.durationSeconds}s${c.reset}`);
+    t.out(`${c.green}           ${throughputFormat(result.successful)} ok, ${throughputFormat(result.failed)} failed | ` +
+        `latency ms: avg ${latency.avg} p50 ${latency.p50} p95 ${latency.p95} p99 ${latency.p99} max ${latency.max}${c.reset}`);
+    if (result.failed > 0) {
+        t.out(`${c.yellow}           failures: ${throughputDescribeFailures(result.failures)}${c.reset}`);
+    }
+}
+
+function throughputTableLines(throughput, includeHistory = false) {
+    if (!throughput || throughput.phases.length === 0) return ['(no throughput phase was executed)'];
+
+    const lines = [];
+    lines.push(`Duration per phase: ${throughput.durationSeconds}s | Concurrent workers: ${throughput.workers} | ` +
+        `Server: ${throughput.serverUrl}`);
+    lines.push(
+        'Phase'.padEnd(10) + 'req/s'.padStart(12) + 'peak'.padStart(12) + 'lowest'.padStart(12) +
+        'ok'.padStart(12) + 'failed'.padStart(10) + 'avg ms'.padStart(10) + 'p50'.padStart(9) +
+        'p95'.padStart(9) + 'p99'.padStart(9) + 'max'.padStart(10)
+    );
+    for (const phase of throughput.phases) {
+        lines.push(
+            phase.phase.padEnd(10) +
+            throughputFormat(phase.requestsPerSecond).padStart(12) +
+            throughputFormat(phase.peakRequestsPerSecond).padStart(12) +
+            throughputFormat(phase.lowestRequestsPerSecond).padStart(12) +
+            throughputFormat(phase.successful).padStart(12) +
+            throughputFormat(phase.failed).padStart(10) +
+            throughputFormat(phase.latencyMs.avg).padStart(10) +
+            throughputFormat(phase.latencyMs.p50).padStart(9) +
+            throughputFormat(phase.latencyMs.p95).padStart(9) +
+            throughputFormat(phase.latencyMs.p99).padStart(9) +
+            throughputFormat(phase.latencyMs.max).padStart(10)
+        );
+    }
+
+    if (includeHistory) {
+        lines.push('');
+        lines.push('Requests completed per second (second by second):');
+        for (const phase of throughput.phases) {
+            lines.push(`  ${phase.phase.padEnd(10)} ${phase.perSecond.join(' ')}`);
+        }
+    }
+    return lines;
+}
+
+async function suiteThroughput(t) {
+    t.suite('THROUGHPUT TEST - how many requests per second the database can process');
+    const seconds = t.opts.reqsDuration;
+    const workers = t.opts.reqsWorkers;
+
+    t.throughput = {
+        durationSeconds: seconds,
+        workers,
+        datasetSize: THROUGHPUT_DATASET_SIZE,
+        serverUrl: t.opts.url,
+        phases: []
+    };
+
+    const db = await t.createDb('throughput_test');
+    if (!db) { t.setupFailure('throughput tests', PERFORMANCE); return; }
+    const okInsert = await t.createCollection(db, 'insert_bench', [F('name', 'string', true), F('age', 'int')]);
+    const okRead = await t.createCollection(db, 'read_bench', [F('name', 'string', true), F('age', 'int')]);
+    const okMixed = await t.createCollection(db, 'mixed_bench', [F('name', 'string', true), F('age', 'int')]);
+    if (!okInsert || !okRead || !okMixed) { t.setupFailure('throughput collections', PERFORMANCE); return; }
+
+    for (let i = 0; i < THROUGHPUT_DATASET_SIZE; i++) {
+        await t.insert(db, 'read_bench', { name: `ReadUser${i}`, age: 20 + (i % 50) });
+        await t.insert(db, 'mixed_bench', { name: `MixedUser${i}`, age: 20 + (i % 50) });
+    }
+
+    const insertPath = t.instancesPath(db, 'insert_bench');
+    const mixedInsertPath = t.instancesPath(db, 'mixed_bench');
+    const readQuery = (worker, i) => `age:${20 + ((worker + i) % 50)}`;
+
+    const phases = [
+        {
+            label: 'BASELINE',
+            description: 'THROUGHPUT 1: Server baseline - GET /health (no database work)',
+            probe: true,
+            build: () => ({ method: 'GET', path: '/health' })
+        },
+        {
+            label: 'INSERT',
+            description: 'THROUGHPUT 2: Insert throughput - POST .../instances',
+            build: (worker, i) => ({
+                method: 'POST',
+                path: insertPath,
+                body: JSON.stringify({ name: `Bench${worker}_${i}`, age: 20 + (i % 50) })
+            })
+        },
+        {
+            label: 'READ',
+            description: `THROUGHPUT 3: Read throughput - GET .../instances?query=age:X (${THROUGHPUT_DATASET_SIZE} records)`,
+            build: (worker, i) => ({
+                method: 'GET',
+                path: t.instancesPath(db, 'read_bench', readQuery(worker, i))
+            })
+        },
+        {
+            label: 'MIXED',
+            description: 'THROUGHPUT 4: Mixed throughput - 70% queries / 30% inserts',
+            build: (worker, i) => (i % 10 < 7)
+                ? { method: 'GET', path: t.instancesPath(db, 'mixed_bench', readQuery(worker, i)) }
+                : {
+                    method: 'POST',
+                    path: mixedInsertPath,
+                    body: JSON.stringify({ name: `Mixed${worker}_${i}`, age: 20 + (i % 50) })
+                }
+        }
+    ];
+
+    for (const phase of phases) {
+        await t.check(phase.description, PERFORMANCE, false, async () => {
+            if (phase.probe) {
+                const probe = await t.client.request('GET', '/health');
+                if (!(probe.statusCode === 200 && probe.body.includes('"success":true'))) {
+                    return skip('GET /health is not available on this server');
+                }
+            }
+
+            t.out(`${t.c.yellow}        [${phase.label}] running for ${seconds}s with ${workers} concurrent workers...${t.c.reset}`);
+            const result = await runThroughputPhase(t, phase.label, workers, seconds, phase.build);
+            t.throughput.phases.push(result);
+            printThroughputPhase(t, result);
+
+            const total = result.successful + result.failed;
+            const failureRate = total > 0 ? result.failed / total : 1;
+            const summary = `${throughputFormat(result.requestsPerSecond)} req/s avg, peak ` +
+                `${throughputFormat(result.peakRequestsPerSecond)}, ${result.successful} ok / ${result.failed} failed, ` +
+                `latency avg ${result.latencyMs.avg} ms p99 ${result.latencyMs.p99} ms`;
+
+            if (result.successful === 0) {
+                return fail(`No successful requests (${throughputDescribeFailures(result.failures)})`, { critical: true });
+            }
+            if (failureRate > 0.05) {
+                return fail(`${(failureRate * 100).toFixed(1)}% of requests failed: ${summary}`);
+            }
+            if (result.failed > 0) {
+                return warn(`${result.failed} requests failed: ${summary}`);
+            }
+            return pass(summary);
+        });
+    }
+
+    t.out(`\n${t.c.cyan}${t.c.bold}THROUGHPUT RESULTS${t.c.reset}`);
+    for (const line of throughputTableLines(t.throughput)) t.out(`${t.c.cyan}${line}${t.c.reset}`);
+}
+
+async function runLevel4(t) {
+    await suiteThroughput(t);
+}
+
+const LEVEL_RUNNERS = { 1: runLevel1, 2: runLevel2, 3: runLevel3, 4: runLevel4 };
 
 // ==================== PUBLIC STATIC API ====================
 
 class SyDBApiTest {
     static get LEVELS() {
-        return { ...LEVEL_NAMES };
+        return { 1: LEVEL_NAMES[1], 2: LEVEL_NAMES[2], 3: LEVEL_NAMES[3] };
     }
 
     static get CATEGORIES() {
@@ -2846,6 +3136,9 @@ class SyDBApiTest {
             output: Boolean(input.output),
             outputFile: typeof input.output === 'string' ? path.resolve(input.output) : null,
             keep: Boolean(input.keep),
+            reqs: Boolean(input.reqs),
+            reqsDuration: Number.isFinite(Number(input.reqsDuration)) && Number(input.reqsDuration) > 0 ? Number(input.reqsDuration) : 10,
+            reqsWorkers: Number.isInteger(Number(input.reqsWorkers)) && Number(input.reqsWorkers) > 0 ? Number(input.reqsWorkers) : 50,
             longDuration,
             color: input.color === undefined ? Boolean(process.stdout.isTTY) : Boolean(input.color),
             silent: Boolean(input.silent),
@@ -2856,7 +3149,7 @@ class SyDBApiTest {
     // Runs the selected level (default 1) or all levels when options.all is true. Returns the JSON report.
     static async run(options = {}) {
         const opts = SyDBApiTest.normalizeOptions(options);
-        const levels = opts.all ? [1, 2, 3] : [opts.level];
+        const levels = opts.reqs ? [4] : (opts.all ? [1, 2, 3] : [opts.level]);
         const run = new TestRun(opts);
         return run.execute(levels);
     }
@@ -2893,6 +3186,13 @@ class SyDBApiTest {
             '                      consistency, fault injection, chaos, extreme boundaries',
             '  --all, -a           Run levels 1, 2 and 3 in sequence',
             '',
+            'THROUGHPUT TEST (runs on its own and replaces --level / --all):',
+            '  --reqs[=SECONDS]    Measure how many requests per second the database processes (baseline, insert,',
+            '                      read and mixed phases). SECONDS = duration of each phase (default 10).',
+            '                      Combine with --output / --output=FILE to save the result in a file',
+            '  --reqs-duration=S   Seconds per phase (same as --reqs=S)',
+            '  --reqs-workers=N    Concurrent workers sending requests (default 50)',
+            '',
             'OUTPUT:',
             '  --log[=FILE]        Write a JSON summary with numbered steps (default file name:',
             '                      sydb_api_test_log_<timestamp>.json in the current directory)',
@@ -2924,6 +3224,8 @@ class SyDBApiTest {
             `  ${programName} --level=3 --long-duration=10`,
             `  ${programName} --all --log           # all levels + JSON log`,
             `  ${programName} --all --log=report.json --verbose`,
+            `  ${programName} --reqs --output                  # throughput test, 10s per phase, result saved to a file`,
+            `  ${programName} --reqs=30 --reqs-workers=100 --output=throughput.txt`,
             `  ${programName} --url=http://localhost:8080 --base-dir=/var/lib/sydb`,
             '',
             'PROGRAMMATIC USE (no CLI):',
@@ -2983,6 +3285,27 @@ class SyDBApiTest {
                 case '-o':
                     options.output = inline !== undefined && inline !== '' ? inline : true;
                     break;
+                case '--reqs': {
+                    options.reqs = true;
+                    if (inline !== undefined && inline !== '') {
+                        const value = Number(inline);
+                        if (!Number.isFinite(value) || value <= 0) errors.push('Invalid --reqs duration (use --reqs or --reqs=SECONDS with SECONDS > 0)');
+                        else options.reqsDuration = value;
+                    }
+                    break;
+                }
+                case '--reqs-duration': {
+                    const value = Number(takeValue());
+                    if (!Number.isFinite(value) || value <= 0) errors.push('Invalid --reqs-duration (seconds > 0)');
+                    else options.reqsDuration = value;
+                    break;
+                }
+                case '--reqs-workers': {
+                    const value = parseInt(takeValue(), 10);
+                    if (!Number.isInteger(value) || value <= 0 || value > 10000) errors.push('Invalid --reqs-workers (use 1-10000)');
+                    else options.reqsWorkers = value;
+                    break;
+                }
                 case '--keep':
                     options.keep = true;
                     break;
