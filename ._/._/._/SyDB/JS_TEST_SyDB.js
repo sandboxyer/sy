@@ -30,6 +30,7 @@
 import fs from 'fs';
 import path from 'path';
 import http from 'http';
+import os from 'os';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 
@@ -72,6 +73,96 @@ const CATEGORY_LABELS = {
 };
 
 const LEVEL_NAMES = { 1: 'STANDARD', 2: 'COMPREHENSIVE', 3: 'EXTREME', 4: 'THROUGHPUT' };
+
+// ==================== GLOBAL RESULT STORE (--long / --view) ====================
+
+const RESULT_TYPES = ['reqs', 'level1', 'level2', 'level3', 'all'];
+
+function globalResultsDir() {
+    if (process.env.SYDB_TEST_RESULTS_DIR) return path.resolve(process.env.SYDB_TEST_RESULTS_DIR);
+    return path.join(os.homedir(), '.sydb_api_test', 'results');
+}
+
+function resultTypeOf(opts) {
+    return opts.reqs ? 'reqs' : (opts.all ? 'all' : `level${opts.level}`);
+}
+
+function saveGlobalResult(opts, report, iteration) {
+    try {
+        const dir = globalResultsDir();
+        fs.mkdirSync(dir, { recursive: true });
+        const type = resultTypeOf(opts);
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const file = path.join(dir, `${stamp}_${type}_${String(iteration).padStart(4, '0')}.json`);
+        const s = report.summary;
+        const record = {
+            type,
+            iteration,
+            savedAt: new Date().toISOString(),
+            durationMs: report.run.durationMs,
+            verdict: s.verdict,
+            exitCode: s.exitCode,
+            passed: s.passed,
+            failed: s.failed,
+            total: s.totalSteps,
+            phases: report.throughput
+                ? report.throughput.phases.map((p) => ({ phase: p.phase, requestsPerSecond: p.requestsPerSecond, failed: p.failed }))
+                : null,
+            report
+        };
+        fs.writeFileSync(file, JSON.stringify(record, null, 2), 'utf8');
+        return file;
+    } catch (error) {
+        return null;
+    }
+}
+
+function listGlobalResults(typeFilter) {
+    const dir = globalResultsDir();
+    let names = [];
+    try {
+        names = fs.readdirSync(dir).filter((name) => name.endsWith('.json')).sort();
+    } catch (error) {
+        return [];
+    }
+    const records = [];
+    for (const name of names) {
+        try {
+            const record = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+            if (typeFilter && record.type !== typeFilter) continue;
+            record.file = path.join(dir, name);
+            records.push(record);
+        } catch (error) {
+            // skip unreadable files
+        }
+    }
+    return records.sort((a, b) => String(a.savedAt).localeCompare(String(b.savedAt)));
+}
+
+function viewGlobalResults(typeFilter, color) {
+    const c = makePalette(color);
+    const records = listGlobalResults(typeFilter);
+    console.log(`${c.cyan}${c.bold}SyDB saved test results${typeFilter ? ` (type: ${typeFilter})` : ' (all types)'}${c.reset}`);
+    console.log(`Directory: ${globalResultsDir()}`);
+    if (records.length === 0) {
+        console.log(`${c.yellow}No saved results found. Run a test with --long to create some.${c.reset}`);
+        return;
+    }
+    console.log('');
+    console.log(c.bold + '#'.padStart(4) + '  ' + 'DATE'.padEnd(20) + 'TYPE'.padEnd(8) + 'ITER'.padStart(5) + '  ' +
+        'VERDICT'.padEnd(20) + 'DURATION'.padStart(10) + '  RESULT' + c.reset);
+    records.forEach((record, index) => {
+        const color2 = record.verdict === 'PASS' ? c.green : (record.verdict === 'PASS_WITH_WARNINGS' ? c.yellow : c.red);
+        const result = record.phases
+            ? record.phases.map((p) => `${p.phase} ${throughputFormat(p.requestsPerSecond)} req/s`).join(' | ')
+            : `${record.passed}/${record.total} passed, ${record.failed} failed`;
+        console.log(String(index + 1).padStart(4) + '  ' + String(record.savedAt).replace('T', ' ').slice(0, 19).padEnd(20) +
+            String(record.type).padEnd(8) + String(record.iteration).padStart(5) + '  ' +
+            `${color2}${String(record.verdict).replace(/_/g, ' ').padEnd(20)}${c.reset}` +
+            `${record.durationMs} ms`.padStart(10) + `  ${result}`);
+    });
+    console.log(`\n${records.length} result(s). Types: ${RESULT_TYPES.join(', ')} (use --view=TYPE to filter)`);
+}
 
 const TEST_DB_PREFIXES = [
     'testdb', 'testdb2', 'testcolldb', 'testinstdb', 'smoke_test', 'durability_test', 'http_durability',
@@ -3203,6 +3294,9 @@ class SyDBApiTest {
             outputFile: typeof input.output === 'string' ? path.resolve(input.output) : null,
             keep: Boolean(input.keep),
             reqs: Boolean(input.reqs),
+            long: input.long !== undefined && input.long !== null && input.long !== false,
+            longMinutes: (typeof input.long !== 'boolean' && Number.isFinite(Number(input.long)) && Number(input.long) > 0)
+                ? Number(input.long) : null,
             reqsDuration: Number.isFinite(Number(input.reqsDuration)) && Number(input.reqsDuration) > 0 ? Number(input.reqsDuration) : 10,
             reqsWorkers: Number.isInteger(Number(input.reqsWorkers)) && Number(input.reqsWorkers) > 0 ? Number(input.reqsWorkers) : 50,
             longDuration,
@@ -3216,8 +3310,40 @@ class SyDBApiTest {
     static async run(options = {}) {
         const opts = SyDBApiTest.normalizeOptions(options);
         const levels = opts.reqs ? [4] : (opts.all ? [1, 2, 3] : [opts.level]);
-        const run = new TestRun(opts);
-        return run.execute(levels);
+        if (!opts.long) {
+            const run = new TestRun(opts);
+            return run.execute(levels);
+        }
+
+        // --long: repeat the whole selected run, saving every iteration in the global results directory
+        const c = makePalette(opts.color);
+        const deadline = opts.longMinutes ? Date.now() + opts.longMinutes * 60000 : Infinity;
+        const files = [];
+        let iteration = 0;
+        let report = null;
+        let anyFailure = false;
+        while (true) {
+            iteration++;
+            if (!opts.silent) {
+                console.log(`${c.cyan}${c.bold}\n>>> LONG MODE - iteration ${iteration} (${resultTypeOf(opts)}), ` +
+                    `${opts.longMinutes ? `${opts.longMinutes} min limit` : 'until Ctrl+C'}${c.reset}`);
+            }
+            report = await new TestRun(opts).execute(levels);
+            if (report.summary.exitCode !== 0) anyFailure = true;
+            const file = saveGlobalResult(opts, report, iteration);
+            if (file) {
+                files.push(file);
+                if (!opts.silent) console.log(`${c.green}Iteration ${iteration} saved to ${file}${c.reset}`);
+            } else if (!opts.silent) {
+                console.log(`${c.red}Could not save iteration ${iteration} to ${globalResultsDir()}${c.reset}`);
+            }
+            if (Date.now() >= deadline) break;
+            await sleep(1000);
+        }
+        report.long = { iterations: iteration, resultsDir: globalResultsDir(), files };
+        if (anyFailure) report.summary.exitCode = 1;
+        if (!opts.silent) console.log(`${c.cyan}${c.bold}\nLong mode finished: ${iteration} iteration(s). View with --view${c.reset}\n`);
+        return report;
     }
 
     static async runLevel1(options = {}) {
@@ -3258,6 +3384,13 @@ class SyDBApiTest {
             '                      Combine with --output / --output=FILE to save the result in a file',
             '  --reqs-duration=S   Seconds per phase (same as --reqs=S)',
             '  --reqs-workers=N    Concurrent workers sending requests (default 50)',
+            '',
+            'LONG RUN (repeats whatever is selected: --reqs, --level=N or --all):',
+            '  --long              Repeat all the steps again and again until Ctrl+C, saving each result',
+            '  --long=MINUTES      Same, but stop starting new iterations after MINUTES minutes',
+            '                      Results are saved one file per iteration in ~/.sydb_api_test/results',
+            '                      (override with the SYDB_TEST_RESULTS_DIR environment variable)',
+            '  --view[=TYPE]       List the saved results; TYPE filters: reqs, level1, level2, level3, all',
             '',
             'OUTPUT:',
             '  --log[=FILE]        Write a JSON summary with numbered steps (default file name:',
@@ -3372,6 +3505,25 @@ class SyDBApiTest {
                     else options.reqsWorkers = value;
                     break;
                 }
+                case '--long': {
+                    if (inline !== undefined && inline !== '') {
+                        const value = Number(inline);
+                        if (!Number.isFinite(value) || value <= 0) errors.push('Invalid --long duration (use --long or --long=MINUTES with MINUTES > 0)');
+                        else options.long = value;
+                    } else {
+                        options.long = true;
+                    }
+                    break;
+                }
+                case '--view': {
+                    if (inline !== undefined && inline !== '') {
+                        if (!RESULT_TYPES.includes(inline)) errors.push(`Invalid --view type (use ${RESULT_TYPES.join(', ')})`);
+                        else options.view = inline;
+                    } else {
+                        options.view = true;
+                    }
+                    break;
+                }
                 case '--keep':
                     options.keep = true;
                     break;
@@ -3439,6 +3591,12 @@ class SyDBApiTest {
             console.error('');
             SyDBApiTest.printHelp();
             return 1;
+        }
+
+        if (options.view !== undefined) {
+            viewGlobalResults(typeof options.view === 'string' ? options.view : null,
+                options.color === undefined ? Boolean(process.stdout.isTTY) : Boolean(options.color));
+            return 0;
         }
 
         const report = await SyDBApiTest.run(options);
