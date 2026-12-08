@@ -14,6 +14,9 @@
 //   --reqs runs a separate THROUGHPUT test (requests per second) instead of the levels above. It works with
 //   --output / --log and is tuned with --reqs=SECONDS (or --reqs-duration=S, seconds per phase) and --reqs-workers=N.
 //
+// --redis runs EXACTLY the same levels / --reqs / --log / --output / --long / --view against a Redis server instead
+// of the SyDB servers (every other argument keeps working as usual). See "REDIS BACKEND" below and --help.
+//
 // Everything is driven through the SyDB HTTP API. File-level checks (magic number, header counts,
 // stale lock, corruption) are only executed when the data directory is locally accessible
 // (managed server or --base-dir) and are skipped otherwise.
@@ -31,6 +34,8 @@ import fs from 'fs';
 import path from 'path';
 import http from 'http';
 import os from 'os';
+import net from 'net';
+import crypto from 'crypto';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 
@@ -92,6 +97,7 @@ function resultTypeOf(opts) {
 function serverTypeLabel(type) {
     if (type === 'C') return 'C (native SyDB.c)';
     if (type === 'NODEJS') return 'Node.js (JS_SyDB.js)';
+    if (type === 'REDIS') return 'Redis (data stored in redis-server)';
     return 'UNKNOWN (could not identify the server)';
 }
 
@@ -104,6 +110,7 @@ function serverTypeOfRecord(record) {
 function serverTypeColor(c, type) {
     if (type === 'C') return c.magenta;
     if (type === 'NODEJS') return c.cyan;
+    if (type === 'REDIS') return c.blue;
     return c.yellow;
 }
 
@@ -389,6 +396,1271 @@ class HttpClient {
     }
 }
 
+// ==================== REDIS BACKEND (--redis) ====================
+// Runs the very same test suite against Redis. RedisSyDBClient has the same request() interface as HttpClient and
+// answers the SyDB HTTP API with the same JSON contract as JS_SyDB.js, but every database, collection and instance
+// lives in Redis (RESP2 over a plain TCP socket, zero dependencies). Keys (all prefixed with "sydb:"):
+//   sydb:databases                  SET     database names
+//   sydb:d:<db>:collections         SET     collection names of a database
+//   sydb:c:<db>:<coll>:s            STRING  schema (JSON array of fields)
+//   sydb:c:<db>:<coll>:o            ZSET    instance ids in insertion order (score = sequence)
+//   sydb:c:<db>:<coll>:d            HASH    instance id -> raw JSON document
+//   sydb:c:<db>:<coll>:q            STRING  insertion sequence counter
+
+const REDIS_POOL_SIZE = 16;
+const REDIS_EMPTY_BUFFER = Buffer.alloc(0);
+const REDIS_KEY_DATABASES = 'sydb:databases';
+const SYDB_FIELD_TYPE = { STRING: 0, INTEGER: 1, FLOAT: 2, BOOLEAN: 3, ARRAY: 4, OBJECT: 5, NULL: 6 };
+
+const redisKeys = {
+    collections: (database) => `sydb:d:${database}:collections`,
+    prefix: (database) => `sydb:c:${database}:`,
+    order: (database, collection) => `sydb:c:${database}:${collection}:o`,
+    docs: (database, collection) => `sydb:c:${database}:${collection}:d`,
+    seq: (database, collection) => `sydb:c:${database}:${collection}:q`,
+    schema: (database, collection) => `sydb:c:${database}:${collection}:s`
+};
+
+class RedisReplyError extends Error {}
+class RedisConnectionError extends Error {}
+
+function rethrowRedisError(error) {
+    if (error instanceof RedisReplyError || error instanceof RedisConnectionError) throw error;
+}
+
+function redisEncodeCommand(args) {
+    const parts = [Buffer.from(`*${args.length}\r\n`)];
+    for (const arg of args) {
+        const data = Buffer.isBuffer(arg) ? arg : Buffer.from(String(arg), 'utf8');
+        parts.push(Buffer.from(`$${data.length}\r\n`), data, Buffer.from('\r\n'));
+    }
+    return Buffer.concat(parts);
+}
+
+// Incremental RESP2 reply parser (handles pipelined replies and very large bulk strings)
+class RedisReplyParser {
+    constructor(onReply) {
+        this.onReply = onReply;
+        this.buffer = REDIS_EMPTY_BUFFER;
+        this.stack = [];
+        this.bulkLength = -1;
+        this.parts = [];
+        this.partBytes = 0;
+        this.need = 0;
+    }
+
+    push(chunk) {
+        if (this.need > 0) {
+            this.parts.push(chunk);
+            this.partBytes += chunk.length;
+            if (this.partBytes < this.need) return;
+            chunk = Buffer.concat(this.parts);
+            this.parts = [];
+            this.partBytes = 0;
+            this.need = 0;
+        }
+        this.buffer = this.buffer.length > 0 ? Buffer.concat([this.buffer, chunk]) : chunk;
+        this.parse();
+    }
+
+    emit(value) {
+        let current = value;
+        while (true) {
+            const top = this.stack[this.stack.length - 1];
+            if (!top) {
+                this.onReply(current);
+                return;
+            }
+            top.items.push(current);
+            if (top.items.length < top.size) return;
+            this.stack.pop();
+            current = top.items;
+        }
+    }
+
+    parse() {
+        const buffer = this.buffer;
+        let position = 0;
+
+        while (true) {
+            if (this.bulkLength >= 0) {
+                if (buffer.length - position < this.bulkLength + 2) break;
+                const text = buffer.toString('utf8', position, position + this.bulkLength);
+                position += this.bulkLength + 2;
+                this.bulkLength = -1;
+                this.emit(text);
+                continue;
+            }
+
+            const lineEnd = buffer.indexOf('\r\n', position);
+            if (lineEnd === -1) break;
+            const type = buffer[position];
+            const line = buffer.toString('utf8', position + 1, lineEnd);
+            position = lineEnd + 2;
+
+            if (type === 0x2b) {
+                this.emit(line);
+            } else if (type === 0x2d) {
+                this.emit(new RedisReplyError(line));
+            } else if (type === 0x3a) {
+                this.emit(Number(line));
+            } else if (type === 0x24) {
+                const length = Number(line);
+                if (length < 0) this.emit(null);
+                else this.bulkLength = length;
+            } else if (type === 0x2a) {
+                const size = Number(line);
+                if (size < 0) this.emit(null);
+                else if (size === 0) this.emit([]);
+                else this.stack.push({ size, items: [] });
+            } else {
+                throw new RedisConnectionError(`unexpected reply type byte ${type}`);
+            }
+        }
+
+        this.buffer = position >= buffer.length ? REDIS_EMPTY_BUFFER : buffer.subarray(position);
+        if (this.bulkLength >= 0) this.need = Math.max(0, this.bulkLength + 2 - this.buffer.length);
+    }
+}
+
+// One TCP connection, pipelined, lazily (re)connected: after a Redis crash/restart the next command reconnects
+class RedisConnection {
+    constructor(config) {
+        this.config = config;
+        this.active = null;
+        this.socket = null;
+        this.connecting = null;
+        this.pending = [];
+    }
+
+    ensure() {
+        if (this.socket) return Promise.resolve(this.socket);
+        if (this.connecting) return this.connecting;
+
+        const { host, port, password, timeoutMs } = this.config;
+        this.connecting = new Promise((resolve, reject) => {
+            const socket = net.createConnection({ host, port });
+            const parser = new RedisReplyParser((reply) => this.handleReply(reply));
+            let ready = false;
+            this.active = socket;
+            socket.setNoDelay(true);
+            socket.setTimeout(timeoutMs);
+
+            const closeConnection = (message) => {
+                const error = new RedisConnectionError(message);
+                if (this.active === socket) {
+                    this.active = null;
+                    this.socket = null;
+                    this.connecting = null;
+                    const pending = this.pending;
+                    this.pending = [];
+                    for (const entry of pending) entry.reject(error);
+                }
+                if (!ready) reject(error);
+                socket.destroy();
+            };
+
+            const becomeReady = () => {
+                if (ready) return;
+                ready = true;
+                this.socket = socket;
+                this.connecting = null;
+                resolve(socket);
+            };
+
+            socket.on('data', (chunk) => {
+                try {
+                    parser.push(chunk);
+                } catch (error) {
+                    closeConnection(`invalid Redis reply: ${error.message}`);
+                }
+            });
+            socket.on('error', (error) => closeConnection(error.message || 'connection error'));
+            socket.on('close', () => closeConnection('connection closed'));
+            socket.on('timeout', () => {
+                if (!ready || this.pending.length > 0) closeConnection('timeout');
+            });
+            socket.once('connect', () => {
+                if (!password) {
+                    becomeReady();
+                    return;
+                }
+                this.pending.push({ resolve: becomeReady, reject: (error) => closeConnection(error.message) });
+                socket.write(redisEncodeCommand(['AUTH', password]));
+            });
+        });
+        return this.connecting;
+    }
+
+    handleReply(reply) {
+        const entry = this.pending.shift();
+        if (!entry) return;
+        if (reply instanceof Error) entry.reject(reply);
+        else entry.resolve(reply);
+    }
+
+    async command(args) {
+        const socket = await this.ensure();
+        if (socket.destroyed) throw new RedisConnectionError('connection closed');
+        return new Promise((resolve, reject) => {
+            this.pending.push({ resolve, reject });
+            socket.write(redisEncodeCommand(args));
+        });
+    }
+
+    // Several commands in one network write; resolves with every reply (rejects on the first error reply)
+    async pipeline(commands) {
+        const socket = await this.ensure();
+        if (socket.destroyed) throw new RedisConnectionError('connection closed');
+        const replies = commands.map(() => new Promise((resolve, reject) => {
+            this.pending.push({ resolve, reject });
+        }));
+        socket.write(Buffer.concat(commands.map(redisEncodeCommand)));
+        return Promise.all(replies);
+    }
+
+    end() {
+        const socket = this.active;
+        this.active = null;
+        this.socket = null;
+        this.connecting = null;
+        const pending = this.pending;
+        this.pending = [];
+        for (const entry of pending) entry.reject(new RedisConnectionError('connection closed'));
+        if (socket) socket.destroy();
+    }
+}
+
+class RedisPool {
+    constructor(config, size) {
+        this.connections = Array.from({ length: size }, () => new RedisConnection(config));
+        this.next = 0;
+    }
+
+    pick() {
+        const connection = this.connections[this.next];
+        this.next = (this.next + 1) % this.connections.length;
+        return connection;
+    }
+
+    command(args) {
+        return this.pick().command(args);
+    }
+
+    pipeline(commands) {
+        return this.pick().pipeline(commands);
+    }
+
+    close() {
+        for (const connection of this.connections) connection.end();
+    }
+}
+
+// Server-side Lua: every multi-key change is atomic, like a single write to the SyDB data file
+const REDIS_LUA = {
+    createCollection: `
+if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then return 1 end
+if redis.call('SADD', KEYS[2], ARGV[2]) == 0 then return 2 end
+redis.call('SET', KEYS[3], ARGV[3])
+return 0
+`,
+    deleteCollection: `
+redis.call('SREM', KEYS[1], ARGV[1])
+redis.call('UNLINK', KEYS[2], KEYS[3], KEYS[4], KEYS[5])
+return 1
+`,
+    deleteDatabase: `
+local collections = redis.call('SMEMBERS', KEYS[2])
+for _, collection in ipairs(collections) do
+  local base = ARGV[2] .. collection
+  redis.call('UNLINK', base .. ':o', base .. ':d', base .. ':q', base .. ':s')
+end
+redis.call('UNLINK', KEYS[2])
+redis.call('SREM', KEYS[1], ARGV[1])
+return #collections
+`,
+    insert: `
+if redis.call('SISMEMBER', KEYS[4], ARGV[1]) == 0 then return 0 end
+local sequence = redis.call('INCR', KEYS[3])
+redis.call('ZADD', KEYS[1], sequence, ARGV[2])
+redis.call('HSET', KEYS[2], ARGV[2], ARGV[3])
+return 1
+`,
+    list: `
+local ids = redis.call('ZRANGE', KEYS[1], 0, -1)
+local out = {}
+local total = #ids
+local first = 1
+while first <= total do
+  local last = first + 999
+  if last > total then last = total end
+  local batch = {}
+  for index = first, last do batch[#batch + 1] = ids[index] end
+  local values = redis.call('HMGET', KEYS[2], unpack(batch))
+  for index = 1, #values do
+    if values[index] then out[#out + 1] = values[index] end
+  end
+  first = last + 1
+end
+return out
+`,
+    update: `
+local current = redis.call('HGET', KEYS[1], ARGV[1])
+if current == ARGV[2] then
+  redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+  return 1
+end
+return 0
+`,
+    deleteInstance: `
+redis.call('ZREM', KEYS[1], ARGV[1])
+return redis.call('HDEL', KEYS[2], ARGV[1])
+`
+};
+const REDIS_LUA_SHA = {};
+
+// ---------- SyDB semantics (ported from JS_SyDB.js so Redis answers exactly like the SyDB servers) ----------
+
+function sydbError(message) {
+    return `{"success":false,"error":"${message}"}`;
+}
+
+function sydbSuccess(message) {
+    return `{"success":true,"message":"${message}"}`;
+}
+
+function sydbSuccessData(dataType, dataJson) {
+    return `{"success":true,"${dataType}":${dataJson}}`;
+}
+
+function sydbHasOwn(object, key) {
+    return Object.prototype.hasOwnProperty.call(object, key);
+}
+
+function sydbValidatePathComponent(component) {
+    if (!component || component.length === 0) return false;
+    if (component.length >= 256) return false;
+    if (component.includes('/')) return false;
+    if (component.includes('\\')) return false;
+    if (component === '.' || component === '..') return false;
+
+    const allowedChars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-_.';
+    for (let i = 0; i < component.length; i++) {
+        if (!allowedChars.includes(component[i])) return false;
+    }
+    return true;
+}
+
+function sydbValidateFieldName(fieldName) {
+    if (!fieldName || fieldName.length === 0) return false;
+    if (fieldName.length >= 64) return false;
+    for (let i = 0; i < fieldName.length; i++) {
+        const ch = fieldName[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch === '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function sydbParseFieldType(typeString) {
+    if (!typeString) return SYDB_FIELD_TYPE.NULL;
+    const typeMap = {
+        string: SYDB_FIELD_TYPE.STRING,
+        int: SYDB_FIELD_TYPE.INTEGER,
+        integer: SYDB_FIELD_TYPE.INTEGER,
+        float: SYDB_FIELD_TYPE.FLOAT,
+        bool: SYDB_FIELD_TYPE.BOOLEAN,
+        boolean: SYDB_FIELD_TYPE.BOOLEAN,
+        array: SYDB_FIELD_TYPE.ARRAY,
+        object: SYDB_FIELD_TYPE.OBJECT
+    };
+    const mapped = typeMap[typeString.toLowerCase().trim()];
+    return mapped === undefined ? SYDB_FIELD_TYPE.NULL : mapped;
+}
+
+function sydbFieldTypeToString(fieldType) {
+    const reverseMap = {
+        [SYDB_FIELD_TYPE.STRING]: 'string',
+        [SYDB_FIELD_TYPE.INTEGER]: 'int',
+        [SYDB_FIELD_TYPE.FLOAT]: 'float',
+        [SYDB_FIELD_TYPE.BOOLEAN]: 'bool',
+        [SYDB_FIELD_TYPE.ARRAY]: 'array',
+        [SYDB_FIELD_TYPE.OBJECT]: 'object',
+        [SYDB_FIELD_TYPE.NULL]: 'null'
+    };
+    return reverseMap[fieldType] || 'null';
+}
+
+function sydbFieldValueValid(fieldName, value, type) {
+    if (!fieldName || !sydbValidateFieldName(fieldName)) return false;
+    if (!value || value.length === 0) return true;
+    if (value.length >= 4096) return false;
+
+    switch (type) {
+        case SYDB_FIELD_TYPE.INTEGER:
+            return !isNaN(parseInt(value, 10));
+        case SYDB_FIELD_TYPE.FLOAT:
+            return !isNaN(parseFloat(value));
+        case SYDB_FIELD_TYPE.BOOLEAN:
+            return value === 'true' || value === 'false' || value === '1' || value === '0';
+        default:
+            return true;
+    }
+}
+
+function sydbParseStoredSchema(text) {
+    if (!text) return null;
+    try {
+        const fields = JSON.parse(text);
+        return Array.isArray(fields) ? fields : null;
+    } catch (error) {
+        return null;
+    }
+}
+
+function sydbJsonGetString(jsonData, key) {
+    if (!jsonData || !key || key.length >= 200) return null;
+
+    try {
+        const json = JSON.parse(jsonData);
+        const value = json[key];
+        return value !== undefined ? String(value) : null;
+    } catch (error) {
+        const searchPattern = `"${key}":"`;
+        const valueStart = jsonData.indexOf(searchPattern);
+        if (valueStart === -1) {
+            const searchPattern2 = `"${key}":`;
+            const valueStart2 = jsonData.indexOf(searchPattern2);
+            if (valueStart2 === -1) return null;
+
+            const valueStartPos = valueStart2 + searchPattern2.length;
+            let valueEnd = jsonData.indexOf(',', valueStartPos);
+            if (valueEnd === -1) valueEnd = jsonData.indexOf('}', valueStartPos);
+            if (valueEnd === -1) return null;
+
+            let value = jsonData.substring(valueStartPos, valueEnd).trim();
+            if (value.startsWith('"') && value.endsWith('"')) {
+                value = value.substring(1, value.length - 1);
+            }
+            return value;
+        }
+
+        const valueStartPos = valueStart + searchPattern.length;
+        const valueEnd = jsonData.indexOf('"', valueStartPos);
+        if (valueEnd === -1) return null;
+        return jsonData.substring(valueStartPos, valueEnd);
+    }
+}
+
+function sydbJsonGetInteger(jsonData, key) {
+    if (!jsonData || !key) return 0;
+    const stringValue = sydbJsonGetString(jsonData, key);
+    return stringValue ? parseInt(stringValue, 10) : 0;
+}
+
+function sydbMatchesQuery(jsonData, query) {
+    if (!jsonData) return false;
+    if (!query || query.length === 0) return true;
+    if (query.length >= 1024) return false;
+
+    for (const token of query.split(',')) {
+        const trimmedToken = token.trim();
+        if (!trimmedToken) continue;
+
+        const colonPos = trimmedToken.indexOf(':');
+        if (colonPos === -1) return false;
+
+        const fieldName = trimmedToken.substring(0, colonPos).trim();
+        let expectedValue = trimmedToken.substring(colonPos + 1).trim();
+
+        if (expectedValue.startsWith('"') && expectedValue.endsWith('"')) {
+            expectedValue = expectedValue.substring(1, expectedValue.length - 1);
+        }
+
+        if (!sydbValidateFieldName(fieldName)) return false;
+
+        const actualStringValue = sydbJsonGetString(jsonData, fieldName);
+        if (actualStringValue) {
+            if (actualStringValue !== expectedValue) return false;
+        } else {
+            const actualIntegerValue = sydbJsonGetInteger(jsonData, fieldName);
+            const expectedIntegerValue = parseInt(expectedValue, 10);
+            if (actualIntegerValue !== expectedIntegerValue) return false;
+        }
+    }
+    return true;
+}
+
+function sydbBuildJsonArray(items) {
+    if (!items || items.length === 0) return '[]';
+    const itemsAreJson = Boolean(items[0] && items[0].length > 0 && items[0][0] === '{');
+    const quote = itemsAreJson ? '' : '"';
+    return `[${items.filter(Boolean).map((item) => quote + item + quote).join(',')}]`;
+}
+
+function sydbUrlDecode(encodedString) {
+    if (!encodedString) return '';
+    return decodeURIComponent(encodedString.replace(/\+/g, ' '));
+}
+
+function sydbParsePath(requestPath) {
+    if (!requestPath) return null;
+
+    const components = { databaseName: '', collectionName: '', instanceId: '' };
+    let current = requestPath;
+
+    if (!current.startsWith('/api/databases/')) return null;
+    current = current.substring(15);
+
+    const databaseNameEnd = current.indexOf('/');
+    if (databaseNameEnd === -1) {
+        if (current.length >= 256 || current.length === 0) return null;
+        components.databaseName = current;
+        return components;
+    }
+
+    if (databaseNameEnd >= 256 || databaseNameEnd === 0) return null;
+    components.databaseName = current.substring(0, databaseNameEnd);
+    current = current.substring(databaseNameEnd + 1);
+
+    if (current.length === 0) return components;
+
+    if (current.startsWith('collections/')) {
+        current = current.substring(12);
+
+        const collectionNameEnd = current.indexOf('/');
+        if (collectionNameEnd === -1) {
+            if (current.length >= 256 || current.length === 0) return null;
+            components.collectionName = current;
+            return components;
+        }
+
+        if (collectionNameEnd >= 256 || collectionNameEnd === 0) return null;
+        components.collectionName = current.substring(0, collectionNameEnd);
+        current = current.substring(collectionNameEnd + 1);
+
+        if (current.startsWith('instances/')) {
+            current = current.substring(10);
+            if (current.length >= 37 || current.length === 0) return null;
+            components.instanceId = current;
+        } else if (current === 'schema') {
+            return components;
+        } else if (current === 'instances') {
+            return components;
+        }
+    }
+
+    return components;
+}
+
+function sydbWrapUnparsableDocument(rawJson, identifier, timestamp) {
+    // Same fallback as JS_SyDB.js when the body is not valid JSON
+    const prefix = timestamp === null ? `{"_id":"${identifier}",` : `{"_id":"${identifier}","_created_at":${timestamp},`;
+    if (rawJson.startsWith('{') && rawJson.endsWith('}')) {
+        return `${prefix}${rawJson.substring(1, rawJson.length - 1)}}`;
+    }
+    return `${prefix.slice(0, -1)},"data":${JSON.stringify(rawJson)}}`;
+}
+
+class RedisSyDBClient {
+    constructor(opts) {
+        this.isRedis = true;
+        this.host = opts.redisHost;
+        this.port = opts.redisPort;
+        this.timeoutMs = opts.timeoutMs;
+        this.redisVersion = null;
+        this.pool = new RedisPool({
+            host: opts.redisHost,
+            port: opts.redisPort,
+            password: opts.redisPassword || null,
+            timeoutMs: opts.timeoutMs
+        }, REDIS_POOL_SIZE);
+    }
+
+    close() {
+        this.pool.close();
+    }
+
+    // Redis equivalent of a half-sent HTTP request: a command that is never completed, then the socket is dropped
+    abortedRequest() {
+        return new Promise((resolve) => {
+            const socket = net.createConnection({ host: this.host, port: this.port });
+            socket.on('error', () => resolve());
+            socket.on('connect', () => {
+                socket.write('*3\r\n$3\r\nSET\r\n$14\r\nsydb:aborted:k\r\n$1000\r\nhalf-sent');
+            });
+            setTimeout(() => {
+                socket.destroy();
+                resolve();
+            }, 10);
+        });
+    }
+
+    async request(method, urlPath, body = null, contentType = 'application/json', extra = {}) {
+        const started = Date.now();
+        const context = {
+            method: method || 'GET',
+            path: urlPath || '/',
+            body: body === null || body === undefined ? '' : (Buffer.isBuffer(body) ? body.toString() : String(body)),
+            response: { statusCode: 200, headers: { 'content-type': 'application/json' }, body: '' }
+        };
+
+        let result;
+        try {
+            await this.route(context);
+            result = {
+                statusCode: context.response.statusCode,
+                headers: context.response.headers,
+                body: context.response.body,
+                error: null
+            };
+        } catch (error) {
+            if (error instanceof RedisConnectionError) {
+                result = { statusCode: 0, headers: {}, body: '', error: error.message };
+            } else if (error instanceof RedisReplyError) {
+                result = {
+                    statusCode: 500,
+                    headers: { 'content-type': 'application/json' },
+                    body: sydbError(`Redis error: ${error.message}`.replace(/["\\\r\n]/g, ' ')),
+                    error: null
+                };
+            } else {
+                result = {
+                    statusCode: 500,
+                    headers: { 'content-type': 'application/json' },
+                    body: '{"success":false,"error":"Internal server error"}',
+                    error: null
+                };
+            }
+        }
+        result.durationMs = Date.now() - started;
+        return result;
+    }
+
+    methodNotAllowed(response, allow) {
+        response.statusCode = 405;
+        response.headers.allow = allow;
+        response.body = sydbError('Method not allowed');
+    }
+
+    notFound(response) {
+        response.statusCode = 404;
+        response.body = '{"success":false,"error":"Endpoint not found"}';
+    }
+
+    async script(name, keys, args) {
+        const source = REDIS_LUA[name];
+        if (!REDIS_LUA_SHA[name]) REDIS_LUA_SHA[name] = crypto.createHash('sha1').update(source).digest('hex');
+        const params = [String(keys.length), ...keys, ...args];
+        try {
+            return await this.pool.command(['EVALSHA', REDIS_LUA_SHA[name], ...params]);
+        } catch (error) {
+            if (error instanceof RedisReplyError && /NOSCRIPT/i.test(error.message)) {
+                return this.pool.command(['EVAL', source, ...params]);
+            }
+            throw error;
+        }
+    }
+
+    async databaseExists(databaseName) {
+        return (await this.pool.command(['SISMEMBER', REDIS_KEY_DATABASES, databaseName])) === 1;
+    }
+
+    async collectionExists(databaseName, collectionName) {
+        return (await this.pool.command(['SISMEMBER', redisKeys.collections(databaseName), collectionName])) === 1;
+    }
+
+    async listDatabaseNames() {
+        const names = await this.pool.command(['SMEMBERS', REDIS_KEY_DATABASES]);
+        return names.filter((name) => sydbValidatePathComponent(name)).sort();
+    }
+
+    // 0 = created, 1 = database missing, 2 = collection already exists
+    async createCollectionRecord(databaseName, collectionName, fields) {
+        return this.script('createCollection', [
+            REDIS_KEY_DATABASES,
+            redisKeys.collections(databaseName),
+            redisKeys.schema(databaseName, collectionName)
+        ], [databaseName, collectionName, JSON.stringify(fields)]);
+    }
+
+    // ---------- routing (same decisions as httpRouteRequest in JS_SyDB.js) ----------
+
+    async route(context) {
+        const { method, path: requestPath, body, response } = context;
+        const cleanPath = requestPath.split('?')[0];
+
+        if (cleanPath === '/api/metrics' || cleanPath.startsWith('/api/metrics/')) {
+            await this.routeMetrics(context, cleanPath);
+            return;
+        }
+
+        if (cleanPath === '/health' || cleanPath === '/health/') {
+            if (method === 'GET') {
+                await this.pool.command(['PING']);
+                response.body = '{"success":true,"status":"ok"}';
+            } else {
+                this.methodNotAllowed(response, 'GET');
+            }
+            return;
+        }
+
+        const components = sydbParsePath(requestPath);
+
+        if (components && components.databaseName) {
+            const { databaseName, collectionName, instanceId } = components;
+
+            if (method === 'GET') {
+                if (!collectionName && !instanceId) {
+                    response.body = await this.apiListCollections(databaseName);
+                    return;
+                } else if (collectionName && requestPath.includes('/schema')) {
+                    response.body = await this.apiGetSchema(databaseName, collectionName);
+                    return;
+                } else if (collectionName && !instanceId) {
+                    const url = new URL(`http://localhost${requestPath}`);
+                    const query = url.searchParams.get('query');
+                    response.body = await this.apiListInstances(databaseName, collectionName, query);
+                    return;
+                }
+            } else if (method === 'POST') {
+                if (collectionName && !instanceId) {
+                    if (body) {
+                        response.body = await this.apiInsertInstance(databaseName, collectionName, body);
+                    } else {
+                        response.body = '{"success":false,"error":"Request body is required"}';
+                    }
+                    return;
+                } else if (!collectionName && !instanceId) {
+                    if (body) {
+                        response.body = await this.apiCreateCollection(databaseName, body);
+                    } else {
+                        response.body = '{"success":false,"error":"Request body is required"}';
+                    }
+                    return;
+                }
+            } else if (method === 'PUT') {
+                if (collectionName && instanceId) {
+                    if (body) {
+                        response.body = await this.apiUpdateInstance(databaseName, collectionName, instanceId, body);
+                    } else {
+                        response.body = '{"success":false,"error":"Request body is required"}';
+                    }
+                    return;
+                }
+            } else if (method === 'DELETE') {
+                if (collectionName && instanceId) {
+                    response.body = await this.apiDeleteInstance(databaseName, collectionName, instanceId);
+                    return;
+                } else if (collectionName && !instanceId) {
+                    response.body = await this.apiDeleteCollection(databaseName, collectionName);
+                    return;
+                } else if (!collectionName && !instanceId) {
+                    response.body = await this.apiDeleteDatabase(databaseName);
+                    return;
+                }
+            }
+        }
+
+        if (method === 'GET') {
+            if (requestPath === '/api/databases') {
+                response.body = await this.apiListDatabases();
+            } else {
+                this.notFound(response);
+            }
+        } else if (method === 'POST') {
+            if (requestPath === '/api/databases') {
+                if (body) {
+                    try {
+                        const request = JSON.parse(body);
+                        const databaseName = request.name;
+                        if (databaseName) {
+                            response.body = await this.apiCreateDatabase(databaseName);
+                        } else {
+                            response.body = '{"success":false,"error":"Database name is required"}';
+                        }
+                    } catch (error) {
+                        rethrowRedisError(error);
+                        response.body = '{"success":false,"error":"Invalid request format"}';
+                    }
+                } else {
+                    response.body = '{"success":false,"error":"Request body is required"}';
+                }
+            } else if (requestPath === '/api/execute') {
+                if (body) {
+                    response.body = await this.apiExecuteCommand(body);
+                } else {
+                    response.body = '{"success":false,"error":"Request body is required"}';
+                }
+            } else {
+                this.notFound(response);
+            }
+        } else if (method === 'PUT') {
+            this.notFound(response);
+        } else if (method === 'DELETE') {
+            this.notFound(response);
+        } else {
+            this.methodNotAllowed(response, 'GET, POST, PUT, DELETE');
+        }
+    }
+
+    async routeMetrics(context, cleanPath) {
+        const response = context.response;
+        if (context.method !== 'GET') {
+            this.methodNotAllowed(response, 'GET');
+            return;
+        }
+
+        const section = cleanPath.substring('/api/metrics'.length).replace(/\/+$/, '');
+        if (section === '') {
+            const instance = await this.buildInstanceMetrics();
+            response.body = `{"success":true,"metrics":${JSON.stringify({ timestamp: new Date().toISOString(), instance })}}`;
+        } else if (section === '/instance') {
+            response.body = `{"success":true,"instance":${JSON.stringify(await this.buildInstanceMetrics())}}`;
+        } else {
+            this.notFound(response);
+        }
+    }
+
+    async buildInstanceMetrics() {
+        const text = await this.pool.command(['INFO', 'server']);
+        const info = {};
+        for (const line of String(text).split('\r\n')) {
+            const separator = line.indexOf(':');
+            if (line && line[0] !== '#' && separator > 0) info[line.slice(0, separator)] = line.slice(separator + 1);
+        }
+        this.redisVersion = info.redis_version || this.redisVersion;
+        const uptime = Number(info.uptime_in_seconds) || 0;
+        return {
+            id: info.run_id || 'redis',
+            status: 'running',
+            pid: Number(info.process_id) || null,
+            port: this.port,
+            node_version: `redis-${info.redis_version || 'unknown'}`,
+            platform: String(info.os || 'unknown').split(' ')[0].toLowerCase(),
+            base_directory: `redis://${this.host}:${this.port}`,
+            started_at: new Date(Date.now() - uptime * 1000).toISOString(),
+            uptime_seconds: uptime
+        };
+    }
+
+    // ---------- API handlers (same responses as the httpApi* methods of JS_SyDB.js) ----------
+
+    async apiListDatabases() {
+        const databases = await this.listDatabaseNames();
+        return sydbSuccessData('databases', sydbBuildJsonArray(databases));
+    }
+
+    async apiCreateDatabase(databaseName) {
+        if (!databaseName || databaseName.length === 0) return sydbError('Database name is required');
+        if (!sydbValidatePathComponent(databaseName)) return sydbError('Invalid database name');
+
+        const added = await this.pool.command(['SADD', REDIS_KEY_DATABASES, databaseName]);
+        return added === 1 ? sydbSuccess('Database created successfully') : sydbError('Database already exists');
+    }
+
+    async apiDeleteDatabase(databaseName) {
+        if (!databaseName || databaseName.length === 0) return sydbError('Database name is required');
+        if (!sydbValidatePathComponent(databaseName)) return sydbError('Invalid database name');
+
+        await this.script('deleteDatabase', [REDIS_KEY_DATABASES, redisKeys.collections(databaseName)],
+            [databaseName, redisKeys.prefix(databaseName)]);
+        return sydbSuccess('Database deleted successfully');
+    }
+
+    async apiListCollections(databaseName) {
+        if (!databaseName || databaseName.length === 0) return sydbError('Database name is required');
+        if (!sydbValidatePathComponent(databaseName)) return sydbError('Invalid database name');
+        if (!(await this.databaseExists(databaseName))) return sydbError('Database does not exist');
+
+        const names = await this.pool.command(['SMEMBERS', redisKeys.collections(databaseName)]);
+        const collections = names.filter((name) => sydbValidatePathComponent(name)).sort();
+        return sydbSuccessData('collections', sydbBuildJsonArray(collections));
+    }
+
+    async apiCreateCollection(databaseName, requestBody) {
+        if (!databaseName || databaseName.length === 0) return sydbError('Database name is required');
+        if (!requestBody || requestBody.length === 0) return sydbError('Request body is required');
+        if (!sydbValidatePathComponent(databaseName)) return sydbError('Invalid database name');
+        if (!(await this.databaseExists(databaseName))) return sydbError('Database does not exist');
+
+        try {
+            const request = JSON.parse(requestBody);
+            const collectionName = request.name;
+
+            if (!collectionName || collectionName.length === 0) return sydbError('Collection name is required');
+            if (!sydbValidatePathComponent(collectionName)) return sydbError('Invalid collection name');
+            if (await this.collectionExists(databaseName, collectionName)) return sydbError('Collection already exists');
+
+            const schema = request.schema;
+            if (!schema || !Array.isArray(schema)) return sydbError('Invalid schema format: missing "schema" field');
+
+            const fields = [];
+            for (const fieldSchema of schema) {
+                fields.push({
+                    name: String(fieldSchema.name),
+                    type: sydbParseFieldType(fieldSchema.type),
+                    required: fieldSchema.required === true,
+                    indexed: fieldSchema.indexed === true
+                });
+            }
+
+            if (fields.length === 0) return sydbError('No valid fields found in schema');
+
+            const created = await this.createCollectionRecord(databaseName, collectionName, fields);
+            return created === 0 ? sydbSuccess('Collection created successfully') : sydbError('Failed to create collection');
+        } catch (error) {
+            rethrowRedisError(error);
+            return sydbError('Invalid request format');
+        }
+    }
+
+    async apiDeleteCollection(databaseName, collectionName) {
+        if (!databaseName || databaseName.length === 0) return sydbError('Database name is required');
+        if (!collectionName || collectionName.length === 0) return sydbError('Collection name is required');
+        if (!sydbValidatePathComponent(databaseName)) return sydbError('Invalid database name');
+        if (!sydbValidatePathComponent(collectionName)) return sydbError('Invalid collection name');
+
+        await this.script('deleteCollection', [
+            redisKeys.collections(databaseName),
+            redisKeys.order(databaseName, collectionName),
+            redisKeys.docs(databaseName, collectionName),
+            redisKeys.seq(databaseName, collectionName),
+            redisKeys.schema(databaseName, collectionName)
+        ], [collectionName]);
+        return sydbSuccess('Collection deleted successfully');
+    }
+
+    async apiGetSchema(databaseName, collectionName) {
+        if (!databaseName || databaseName.length === 0) return sydbError('Database name is required');
+        if (!collectionName || collectionName.length === 0) return sydbError('Collection name is required');
+        if (!sydbValidatePathComponent(databaseName)) return sydbError('Invalid database name');
+        if (!sydbValidatePathComponent(collectionName)) return sydbError('Invalid collection name');
+
+        const [databaseKnown, collectionKnown, schemaText] = await this.pool.pipeline([
+            ['SISMEMBER', REDIS_KEY_DATABASES, databaseName],
+            ['SISMEMBER', redisKeys.collections(databaseName), collectionName],
+            ['GET', redisKeys.schema(databaseName, collectionName)]
+        ]);
+        if (databaseKnown !== 1 || collectionKnown !== 1) return sydbError('Database or collection does not exist');
+
+        const stored = sydbParseStoredSchema(schemaText);
+        if (!stored) return sydbError('Failed to load schema');
+
+        const fields = stored.map((field) => ({
+            name: field.name,
+            type: sydbFieldTypeToString(field.type),
+            required: field.required === true,
+            indexed: field.indexed === true
+        }));
+        return sydbSuccessData('schema', `{"fields":${JSON.stringify(fields)}}`);
+    }
+
+    async apiListInstances(databaseName, collectionName, query) {
+        if (!databaseName || databaseName.length === 0) return sydbError('Database name is required');
+        if (!collectionName || collectionName.length === 0) return sydbError('Collection name is required');
+        if (!sydbValidatePathComponent(databaseName)) return sydbError('Invalid database name');
+        if (!sydbValidatePathComponent(collectionName)) return sydbError('Invalid collection name');
+
+        // A missing database / collection simply has no keys: the SyDB servers answer with an empty list too
+        const documents = await this.script('list', [
+            redisKeys.order(databaseName, collectionName),
+            redisKeys.docs(databaseName, collectionName)
+        ], []);
+
+        let instances = documents;
+        if (query && query.length > 0) {
+            const decodedQuery = sydbUrlDecode(query);
+            instances = documents.filter((document) => sydbMatchesQuery(document, decodedQuery));
+        }
+        return sydbSuccessData('instances', sydbBuildJsonArray(instances));
+    }
+
+    async apiInsertInstance(databaseName, collectionName, instanceJson) {
+        if (!databaseName || databaseName.length === 0) return sydbError('Database name is required');
+        if (!collectionName || collectionName.length === 0) return sydbError('Collection name is required');
+        if (!instanceJson || instanceJson.length === 0) return sydbError('Instance data is required');
+        if (!sydbValidatePathComponent(databaseName)) return sydbError('Invalid database name');
+        if (!sydbValidatePathComponent(collectionName)) return sydbError('Invalid collection name');
+
+        const [databaseKnown, collectionKnown, schemaText] = await this.pool.pipeline([
+            ['SISMEMBER', REDIS_KEY_DATABASES, databaseName],
+            ['SISMEMBER', redisKeys.collections(databaseName), collectionName],
+            ['GET', redisKeys.schema(databaseName, collectionName)]
+        ]);
+
+        // Missing database / collection are created on the fly, like the SyDB servers do
+        if (databaseKnown !== 1) {
+            await this.pool.command(['SADD', REDIS_KEY_DATABASES, databaseName]);
+        }
+
+        let schemaFields = null;
+        if (collectionKnown !== 1) {
+            const defaultFields = [];
+            try {
+                const instanceObj = JSON.parse(instanceJson);
+                for (const key in instanceObj) {
+                    if (key !== '_id' && key !== '_created_at') {
+                        defaultFields.push({ name: key, type: SYDB_FIELD_TYPE.STRING, required: false, indexed: false });
+                    }
+                }
+            } catch (error) {
+                defaultFields.push({ name: 'data', type: SYDB_FIELD_TYPE.STRING, required: false, indexed: false });
+            }
+            if (defaultFields.length === 0) {
+                defaultFields.push({ name: 'data', type: SYDB_FIELD_TYPE.STRING, required: false, indexed: false });
+            }
+            await this.createCollectionRecord(databaseName, collectionName, defaultFields);
+        } else {
+            schemaFields = sydbParseStoredSchema(schemaText);
+        }
+
+        // Enforce the collection schema (required fields and field types) on insert.
+        // Documents that share no field with the schema are kept as free-form documents.
+        if (schemaFields && schemaFields.length > 0) {
+            let parsedInstance = null;
+            try {
+                parsedInstance = JSON.parse(instanceJson);
+            } catch (error) {
+                parsedInstance = null;
+            }
+
+            if (parsedInstance && typeof parsedInstance === 'object' && !Array.isArray(parsedInstance)) {
+                const sharesFields = schemaFields.some((field) => sydbHasOwn(parsedInstance, field.name));
+
+                if (sharesFields) {
+                    for (const field of schemaFields) {
+                        const safeName = String(field.name).replace(/[^A-Za-z0-9_]/g, '');
+                        const rawValue = sydbHasOwn(parsedInstance, field.name) ? parsedInstance[field.name] : undefined;
+
+                        if (rawValue === undefined || rawValue === null) {
+                            if (field.required) return sydbError(`Required field '${safeName}' is missing`);
+                            continue;
+                        }
+
+                        if ((field.type === SYDB_FIELD_TYPE.INTEGER ||
+                             field.type === SYDB_FIELD_TYPE.FLOAT ||
+                             field.type === SYDB_FIELD_TYPE.BOOLEAN) &&
+                            sydbValidateFieldName(field.name)) {
+                            const valueText = typeof rawValue === 'object' ? JSON.stringify(rawValue) : String(rawValue);
+                            if (!sydbFieldValueValid(field.name, valueText, field.type)) {
+                                return sydbError(`Invalid value for field '${safeName}'`);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let uuid = sydbJsonGetString(instanceJson, '_id');
+        let finalInstanceJson = instanceJson;
+
+        if (!uuid) {
+            uuid = crypto.randomUUID();
+            try {
+                const instanceObj = JSON.parse(instanceJson);
+                instanceObj._id = uuid;
+                finalInstanceJson = JSON.stringify(instanceObj);
+            } catch (error) {
+                finalInstanceJson = sydbWrapUnparsableDocument(instanceJson, uuid, null);
+            }
+        }
+
+        const storedId = sydbJsonGetString(finalInstanceJson, '_id') || crypto.randomUUID();
+        const timestamp = Math.floor(Date.now() / 1000);
+
+        let completeJson;
+        try {
+            const instanceObj = JSON.parse(finalInstanceJson);
+            if (!instanceObj._id) instanceObj._id = storedId;
+            if (!instanceObj._created_at) instanceObj._created_at = timestamp;
+            completeJson = JSON.stringify(instanceObj);
+        } catch (error) {
+            completeJson = sydbWrapUnparsableDocument(finalInstanceJson, storedId, timestamp);
+        }
+
+        const inserted = await this.script('insert', [
+            redisKeys.order(databaseName, collectionName),
+            redisKeys.docs(databaseName, collectionName),
+            redisKeys.seq(databaseName, collectionName),
+            redisKeys.collections(databaseName)
+        ], [collectionName, storedId, completeJson]);
+
+        if (inserted === 1) {
+            return `{"success":true,"id":"${uuid}","message":"Instance created successfully"}`;
+        }
+        return sydbError('Failed to insert instance into collection');
+    }
+
+    async apiUpdateInstance(databaseName, collectionName, instanceId, updateJson) {
+        if (!databaseName || databaseName.length === 0) return sydbError('Database name is required');
+        if (!collectionName || collectionName.length === 0) return sydbError('Collection name is required');
+        if (!instanceId || instanceId.length === 0) return sydbError('Instance ID is required');
+        if (!updateJson || updateJson.length === 0) return sydbError('Update data is required');
+        if (!sydbValidatePathComponent(databaseName)) return sydbError('Invalid database name');
+        if (!sydbValidatePathComponent(collectionName)) return sydbError('Invalid collection name');
+
+        const [databaseKnown, collectionKnown] = await this.pool.pipeline([
+            ['SISMEMBER', REDIS_KEY_DATABASES, databaseName],
+            ['SISMEMBER', redisKeys.collections(databaseName), collectionName]
+        ]);
+        if (databaseKnown !== 1) await this.pool.command(['SADD', REDIS_KEY_DATABASES, databaseName]);
+        if (collectionKnown !== 1) {
+            await this.createCollectionRecord(databaseName, collectionName,
+                [{ name: 'data', type: SYDB_FIELD_TYPE.STRING, required: false, indexed: false }]);
+        }
+
+        const docsKey = redisKeys.docs(databaseName, collectionName);
+
+        // Optimistic compare-and-set: concurrent updates of one instance are merged without losing fields
+        for (let attempt = 0; attempt < 500; attempt++) {
+            const original = await this.pool.command(['HGET', docsKey, instanceId]);
+            if (original === null) return sydbSuccess('Instance updated successfully');
+
+            let updated;
+            try {
+                const originalObj = JSON.parse(original);
+                const updateObj = JSON.parse(updateJson);
+                const mergedObj = { ...originalObj, ...updateObj };
+                mergedObj._id = instanceId;
+                if (originalObj._created_at) {
+                    mergedObj._created_at = originalObj._created_at;
+                }
+                updated = JSON.stringify(mergedObj);
+            } catch (error) {
+                return sydbSuccess('Instance updated successfully');
+            }
+
+            const swapped = await this.script('update', [docsKey], [instanceId, original, updated]);
+            if (swapped === 1) return sydbSuccess('Instance updated successfully');
+            await sleep(Math.floor(Math.random() * Math.min(20, attempt + 1)));
+        }
+        return sydbError('Failed to update instance (concurrent modification)');
+    }
+
+    async apiDeleteInstance(databaseName, collectionName, instanceId) {
+        if (!databaseName || databaseName.length === 0) return sydbError('Database name is required');
+        if (!collectionName || collectionName.length === 0) return sydbError('Collection name is required');
+        if (!instanceId || instanceId.length === 0) return sydbError('Instance ID is required');
+        if (!sydbValidatePathComponent(databaseName)) return sydbError('Invalid database name');
+        if (!sydbValidatePathComponent(collectionName)) return sydbError('Invalid collection name');
+
+        await this.script('deleteInstance', [
+            redisKeys.order(databaseName, collectionName),
+            redisKeys.docs(databaseName, collectionName)
+        ], [instanceId]);
+        return sydbSuccess('Instance deleted successfully');
+    }
+
+    async apiExecuteCommand(commandJson) {
+        if (!commandJson || commandJson.length === 0) return sydbError('Command JSON is required');
+
+        try {
+            const request = JSON.parse(commandJson);
+            const command = request.command;
+
+            if (!command) return sydbError('Command field is required');
+
+            let result = '';
+            if (command === 'list') {
+                result = JSON.stringify(await this.listDatabaseNames());
+            } else if (command === 'schema') {
+                const args = request.arguments || [];
+                if (args.length >= 2) {
+                    result = await this.apiGetSchema(args[0], args[1]);
+                } else {
+                    return sydbError('Database and collection names required for schema command');
+                }
+            } else {
+                result = `Command "${command}" executed`;
+            }
+
+            return `{"success":true,"result":${JSON.stringify(result)},"command":"${command}"}`;
+        } catch (error) {
+            rethrowRedisError(error);
+            return sydbError('Invalid command format');
+        }
+    }
+}
+
+// ---------- --redis option handling ----------
+
+function parseRedisUrl(text) {
+    let value = String(text).trim();
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) value = `redis://${value}`;
+    try {
+        const parsed = new URL(value);
+        return {
+            host: parsed.hostname.replace(/^\[|\]$/g, '') || '127.0.0.1',
+            port: Number(parsed.port) || 6379,
+            password: parsed.password ? decodeURIComponent(parsed.password) : null
+        };
+    } catch (error) {
+        throw new Error(`Invalid Redis URL: ${text}`);
+    }
+}
+
+// normalizeOptions() only understands HTTP URLs / ports: in Redis mode those two are interpreted by applyRedisOptions
+function redisSafeOptions(options) {
+    return options && options.redis ? { ...options, url: undefined, port: undefined } : options;
+}
+
+// Keeps every normal option working: --url / --port / --managed / --base-dir / ... apply to the Redis server
+function applyRedisOptions(opts, input) {
+    const raw = input || {};
+    opts.redis = Boolean(raw.redis);
+    if (!opts.redis) return opts;
+
+    let host = '127.0.0.1';
+    let port = 6379;
+    let password = null;
+
+    const urlText = (typeof raw.redis === 'string' && raw.redis.length > 0) ? raw.redis
+        : ((typeof raw.redisUrl === 'string' && raw.redisUrl.length > 0) ? raw.redisUrl
+            : ((typeof raw.url === 'string' && raw.url.length > 0) ? raw.url : null));
+    if (urlText) {
+        const parsed = parseRedisUrl(urlText);
+        host = parsed.host;
+        port = parsed.port;
+        password = parsed.password;
+    }
+
+    if (typeof raw.redisHost === 'string' && raw.redisHost.length > 0) host = raw.redisHost;
+
+    const explicitPort = raw.redisPort !== undefined ? raw.redisPort : raw.port;
+    if (Number.isInteger(Number(explicitPort)) && Number(explicitPort) > 0 && Number(explicitPort) <= 65535) {
+        port = Number(explicitPort);
+    }
+
+    if (typeof raw.redisPassword === 'string' && raw.redisPassword.length > 0) password = raw.redisPassword;
+
+    opts.redisHost = host;
+    opts.redisPort = port;
+    opts.redisPassword = password;
+    opts.redisBin = (typeof raw.redisBin === 'string' && raw.redisBin.length > 0) ? raw.redisBin : 'redis-server';
+    opts.host = host;
+    opts.port = port;
+    opts.url = `redis://${host.includes(':') ? `[${host}]` : host}:${port}`;
+    return opts;
+}
+
+// Managed mode: a private redis-server with AOF + fsync on every write, so acknowledged writes survive SIGKILL
+function redisServerArguments(opts) {
+    const bindHost = opts.host === 'localhost' ? '127.0.0.1' : opts.host;
+    const args = [
+        '--port', String(opts.port),
+        '--bind', bindHost,
+        '--dir', opts.baseDir,
+        '--appendonly', 'yes',
+        '--appendfsync', 'always',
+        '--save', '',
+        '--protected-mode', 'no'
+    ];
+    if (opts.redisPassword) args.push('--requirepass', opts.redisPassword);
+    return args;
+}
+
 // ==================== SERVER MANAGER (managed SyDB server child process) ====================
 
 class ServerManager {
@@ -426,12 +1698,12 @@ class ServerManager {
             // server will try again
         }
 
-        const args = [opts.sydbPath, '--server', String(opts.port)];
-        if (opts.verbose) args.push('--verbose');
+        const args = opts.redis ? redisServerArguments(opts) : [opts.sydbPath, '--server', String(opts.port)];
+        if (opts.verbose && !opts.redis) args.push('--verbose');
 
         this.exited = false;
-        const child = spawn(process.execPath, args, {
-            env: { ...process.env, SYDB_BASE_DIR: opts.baseDir },
+        const child = spawn(opts.redis ? opts.redisBin : process.execPath, args, {
+            env: opts.redis ? { ...process.env } : { ...process.env, SYDB_BASE_DIR: opts.baseDir },
             stdio: ['ignore', 'pipe', 'pipe']
         });
         this.child = child;
@@ -511,7 +1783,7 @@ class TestRun {
     constructor(opts) {
         this.opts = opts;
         this.c = makePalette(opts.color);
-        this.client = new HttpClient(opts.url, opts.timeoutMs);
+        this.client = opts.redis ? new RedisSyDBClient(opts) : new HttpClient(opts.url, opts.timeoutMs);
         this.server = new ServerManager(this);
         this.steps = [];
         this.levelReports = [];
@@ -880,7 +2152,10 @@ class TestRun {
             // keep UNKNOWN
         }
 
-        if (info.type === 'UNKNOWN' && this.server.managed) {
+        if (this.opts.redis) {
+            info.type = 'REDIS';
+            info.source = 'INFO server (Redis)';
+        } else if (info.type === 'UNKNOWN' && this.server.managed) {
             // The managed server is always started with: node JS_SyDB.js --server
             info.type = 'NODEJS';
             info.runtime = process.version;
@@ -909,16 +2184,20 @@ class TestRun {
 
         if (await this.server.isReachable()) {
             this.server.managed = false;
-            this.fileChecks = Boolean(opts.baseDirExplicit && fs.existsSync(opts.baseDir));
+            this.fileChecks = Boolean(!opts.redis && opts.baseDirExplicit && fs.existsSync(opts.baseDir));
             this.out(`${c.green}Server is responsive at ${opts.url} (external server: crash/restart tests will be skipped` +
                 `${this.fileChecks ? '' : ', file-level checks will be skipped'})${c.reset}`);
             return true;
         }
 
         if (!opts.managed) {
-            this.fatalError = `Cannot connect to a SyDB server at ${opts.url}. ` +
-                `Start it with: node JS_SyDB.js --server ${opts.port}  ` +
-                `(or pass --url=URL / --port=N, or --managed to let the test start its own server)`;
+            this.fatalError = opts.redis
+                ? `Cannot connect to a Redis server at ${opts.url}. ` +
+                  `Start it with: redis-server --port ${opts.port}  ` +
+                  `(or pass --url=redis://HOST:PORT / --port=N, or --managed to let the test start its own redis-server)`
+                : `Cannot connect to a SyDB server at ${opts.url}. ` +
+                  `Start it with: node JS_SyDB.js --server ${opts.port}  ` +
+                  `(or pass --url=URL / --port=N, or --managed to let the test start its own server)`;
             this.out(`${c.red}ERROR: ${this.fatalError}${c.reset}`);
             return false;
         }
@@ -930,10 +2209,11 @@ class TestRun {
             return false;
         }
 
-        this.out(`${c.yellow}No server at ${opts.url}. Starting a managed SyDB server (${opts.sydbPath}) ` +
+        this.out(`${c.yellow}No server at ${opts.url}. Starting a managed ${opts.redis ? 'Redis' : 'SyDB'} server ` +
+            `(${opts.redis ? opts.redisBin : opts.sydbPath}) ` +
             `with base dir ${opts.baseDir}...${c.reset}`);
 
-        if (!fs.existsSync(opts.sydbPath)) {
+        if (!opts.redis && !fs.existsSync(opts.sydbPath)) {
             this.fatalError = `JS_SyDB.js not found at ${opts.sydbPath} (use --sydb=PATH)`;
             this.out(`${c.red}ERROR: ${this.fatalError}${c.reset}`);
             return false;
@@ -951,11 +2231,13 @@ class TestRun {
         const started = await this.server.start();
         if (!started) {
             this.server.managed = false;
-            this.fatalError = 'Managed SyDB server failed to start';
+            this.fatalError = opts.redis
+                ? 'Managed Redis server failed to start (is redis-server installed? use --redis-bin=PATH)'
+                : 'Managed SyDB server failed to start';
             this.out(`${c.red}ERROR: ${this.fatalError}${c.reset}`);
             return false;
         }
-        this.fileChecks = true;
+        this.fileChecks = !opts.redis;
         this.out(`${c.green}Managed server started on port ${opts.port}${c.reset}`);
         return true;
     }
@@ -1071,6 +2353,8 @@ class TestRun {
 
         process.removeListener('SIGINT', onSignal);
         process.removeListener('exit', onExit);
+
+        if (this.client.close) this.client.close();
 
         const report = this.buildReport(levels);
         if (this.throughput) report.throughput = this.throughput;
@@ -2844,6 +4128,7 @@ async function suiteFaultInjection(t) {
 }
 
 function abortedRequest(client, urlPath) {
+    if (client.isRedis) return client.abortedRequest();
     return new Promise((resolve) => {
         const request = http.request({
             host: client.host, port: client.port, method: 'POST', path: urlPath,
@@ -3417,7 +4702,7 @@ class SyDBApiTest {
 
     // Runs the selected level (default 1) or all levels when options.all is true. Returns the JSON report.
     static async run(options = {}) {
-        const opts = SyDBApiTest.normalizeOptions(options);
+        const opts = applyRedisOptions(SyDBApiTest.normalizeOptions(redisSafeOptions(options)), options);
         const levels = opts.reqs ? [4] : (opts.all ? [1, 2, 3] : [opts.level]);
         if (!opts.long) {
             const run = new TestRun(opts);
@@ -3530,6 +4815,20 @@ class SyDBApiTest {
             '  --timeout=MS        Per-request timeout in milliseconds (default 30000)',
             '  --help, -h          Show this help message',
             '',
+            'REDIS BACKEND (runs EXACTLY the same tests, levels and --reqs, but the database under test is Redis):',
+            '  --redis[=URL]       Test Redis instead of SyDB. Works together with every other option (--level, --all,',
+            '                      --reqs, --long, --view, --log, --output, --verbose, --managed, ...).',
+            '                      Default server: redis://127.0.0.1:6379. URL = redis://[:PASSWORD@]HOST[:PORT]',
+            '  --redis-url=URL     Same as --redis=URL',
+            '  --redis-host=HOST   Redis host (default 127.0.0.1)',
+            '  --redis-port=N      Redis port (default 6379). With --redis, --port=N and --url=URL also mean the Redis',
+            '                      port / URL',
+            '  --redis-password=PW Redis password (AUTH)',
+            '  --redis-bin=PATH    redis-server binary used by --managed (default: redis-server in PATH). A managed',
+            '                      Redis runs with AOF and fsync on every write so crash/restart steps are enabled.',
+            '                      Steps that read SyDB data files (magic number, headers, stale lock, header corruption)',
+            '                      are skipped, since Redis does not store SyDB files.',
+            '',
             'EXAMPLES:',
             `  ${programName}                       # level 1 (standard)`,
             `  ${programName} --level=2             # comprehensive`,
@@ -3539,6 +4838,10 @@ class SyDBApiTest {
             `  ${programName} --reqs --output                  # throughput test, 10s per phase, result saved to a file`,
             `  ${programName} --reqs=30 --reqs-workers=100 --output=throughput.txt`,
             `  ${programName} --url=http://localhost:8080 --base-dir=/var/lib/sydb`,
+            `  ${programName} --redis                          # level 1 over Redis`,
+            `  ${programName} --redis --all --log --managed    # all levels over a private redis-server`,
+            `  ${programName} --redis --reqs=30 --output       # requests per second over Redis`,
+            `  ${programName} --redis=redis://:secret@10.0.0.5:6380 --level=2`,
             '',
             'PROGRAMMATIC USE (no CLI):',
             "  import SyDBApiTest from './test_sydb_api.js';",
@@ -3646,6 +4949,52 @@ class SyDBApiTest {
                     } else {
                         options.view = true;
                     }
+                    break;
+                }
+                case '--redis':
+                    options.redis = true;
+                    if (inline !== undefined && inline !== '') options.redisUrl = inline;
+                    break;
+                case '--redis-url': {
+                    const value = takeValue();
+                    if (!value) errors.push('--redis-url requires a value');
+                    else {
+                        options.redis = true;
+                        options.redisUrl = value;
+                    }
+                    break;
+                }
+                case '--redis-host': {
+                    const value = takeValue();
+                    if (!value) errors.push('--redis-host requires a value');
+                    else {
+                        options.redis = true;
+                        options.redisHost = value;
+                    }
+                    break;
+                }
+                case '--redis-port': {
+                    const value = parseInt(takeValue(), 10);
+                    if (!Number.isInteger(value) || value <= 0 || value > 65535) errors.push('Invalid --redis-port');
+                    else {
+                        options.redis = true;
+                        options.redisPort = value;
+                    }
+                    break;
+                }
+                case '--redis-password': {
+                    const value = takeValue();
+                    if (!value) errors.push('--redis-password requires a value');
+                    else {
+                        options.redis = true;
+                        options.redisPassword = value;
+                    }
+                    break;
+                }
+                case '--redis-bin': {
+                    const value = takeValue();
+                    if (!value) errors.push('--redis-bin requires a value');
+                    else options.redisBin = value;
                     break;
                 }
                 case '--keep':
