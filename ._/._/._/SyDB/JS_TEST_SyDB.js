@@ -1013,6 +1013,7 @@ class TestRun {
             `Server URL:  ${opts.url}`,
             `Per phase:   ${opts.reqsDuration}s`,
             `Workers:     ${opts.reqsWorkers} concurrent`,
+            `Steps:       ${opts.reqsSteps ? opts.reqsSteps.join(', ') : 'all (1-4)'}`,
             `Result file: ${opts.output ? (opts.outputFile || '(auto-named .txt in current directory)') : 'disabled'}`
         ] : [
             `Server URL:  ${opts.url}`,
@@ -3309,7 +3310,9 @@ async function suiteThroughput(t) {
         }
     ];
 
+    const selectedSteps = t.opts.reqsSteps || null;
     for (const phase of phases) {
+        if (selectedSteps && !selectedSteps.includes(phases.indexOf(phase) + 1)) continue;
         await t.check(phase.description, PERFORMANCE, false, async () => {
             if (phase.probe) {
                 const probe = await t.client.request('GET', '/health');
@@ -3398,6 +3401,13 @@ class SyDBApiTest {
                 ? Number(input.long) : null,
             reqsDuration: Number.isFinite(Number(input.reqsDuration)) && Number(input.reqsDuration) > 0 ? Number(input.reqsDuration) : 10,
             reqsWorkers: Number.isInteger(Number(input.reqsWorkers)) && Number(input.reqsWorkers) > 0 ? Number(input.reqsWorkers) : 50,
+            reqsSteps: (() => {
+                const raw = input.reqsSteps;
+                if (raw === undefined || raw === null || raw === false) return null;
+                const digits = Array.isArray(raw) ? raw.map(Number) : String(raw).split('').map(Number);
+                const steps = [...new Set(digits.filter((n) => [1, 2, 3, 4].includes(n)))].sort((a, b) => a - b);
+                return steps.length > 0 ? steps : null;
+            })(),
             longDuration,
             color: input.color === undefined ? Boolean(process.stdout.isTTY) : Boolean(input.color),
             silent: Boolean(input.silent),
@@ -3483,6 +3493,8 @@ class SyDBApiTest {
             '                      Combine with --output / --output=FILE to save the result in a file',
             '  --reqs-duration=S   Seconds per phase (same as --reqs=S)',
             '  --reqs-workers=N    Concurrent workers sending requests (default 50)',
+            '  --reqsteps=NUMBERS  Run only some of the throughput steps: 1=BASELINE 2=INSERT 3=READ 4=MIXED',
+            '                      e.g. --reqsteps=24 runs steps 2 and 4, --reqsteps=4 runs only step 4 (implies --reqs)',
             '',
             'LONG RUN (repeats whatever is selected: --reqs, --level=N or --all):',
             '  --long              Repeat all the steps again and again until Ctrl+C, saving each result',
@@ -3604,6 +3616,17 @@ class SyDBApiTest {
                     const value = parseInt(takeValue(), 10);
                     if (!Number.isInteger(value) || value <= 0 || value > 10000) errors.push('Invalid --reqs-workers (use 1-10000)');
                     else options.reqsWorkers = value;
+                    break;
+                }
+                case '--reqsteps':
+                case '--reqs-steps': {
+                    const value = takeValue();
+                    if (!value || !/^[1-4]+$/.test(value)) {
+                        errors.push('Invalid --reqsteps (use digits 1-4, e.g. --reqsteps=24 runs steps 2 and 4)');
+                    } else {
+                        options.reqs = true;
+                        options.reqsSteps = [...new Set(value.split('').map(Number))].sort((a, b) => a - b);
+                    }
                     break;
                 }
                 case '--long': {
