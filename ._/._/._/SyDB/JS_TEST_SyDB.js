@@ -87,6 +87,26 @@ function resultTypeOf(opts) {
     return opts.reqs ? 'reqs' : (opts.all ? 'all' : `level${opts.level}`);
 }
 
+// ==================== SERVER TYPE (C or Node.js) ====================
+
+function serverTypeLabel(type) {
+    if (type === 'C') return 'C (native SyDB.c)';
+    if (type === 'NODEJS') return 'Node.js (JS_SyDB.js)';
+    return 'UNKNOWN (could not identify the server)';
+}
+
+function serverTypeOfRecord(record) {
+    const direct = record && record.serverType;
+    const nested = record && record.report && record.report.run && record.report.run.serverType;
+    return String(direct || nested || 'UNKNOWN');
+}
+
+function serverTypeColor(c, type) {
+    if (type === 'C') return c.magenta;
+    if (type === 'NODEJS') return c.cyan;
+    return c.yellow;
+}
+
 function saveGlobalResult(opts, report, iteration) {
     try {
         const dir = globalResultsDir();
@@ -100,6 +120,8 @@ function saveGlobalResult(opts, report, iteration) {
             iteration,
             savedAt: new Date().toISOString(),
             durationMs: report.run.durationMs,
+            serverType: report.run.serverType || 'UNKNOWN',
+            serverImplementation: report.run.serverImplementation || serverTypeLabel('UNKNOWN'),
             verdict: s.verdict,
             exitCode: s.exitCode,
             passed: s.passed,
@@ -149,19 +171,30 @@ function viewGlobalResults(typeFilter, color) {
         return;
     }
     console.log('');
-    console.log(c.bold + '#'.padStart(4) + '  ' + 'DATE'.padEnd(20) + 'TYPE'.padEnd(8) + 'ITER'.padStart(5) + '  ' +
+    console.log(c.bold + '#'.padStart(4) + '  ' + 'DATE'.padEnd(20) + 'TYPE'.padEnd(8) + 'SERVER'.padEnd(9) + 'ITER'.padStart(5) + '  ' +
         'VERDICT'.padEnd(20) + 'DURATION'.padStart(10) + '  RESULT' + c.reset);
     records.forEach((record, index) => {
         const color2 = record.verdict === 'PASS' ? c.green : (record.verdict === 'PASS_WITH_WARNINGS' ? c.yellow : c.red);
         const result = record.phases
             ? record.phases.map((p) => `${p.phase} ${throughputFormat(p.requestsPerSecond)} req/s`).join(' | ')
             : `${record.passed}/${record.total} passed, ${record.failed} failed`;
+        const recordServerType = serverTypeOfRecord(record);
         console.log(String(index + 1).padStart(4) + '  ' + String(record.savedAt).replace('T', ' ').slice(0, 19).padEnd(20) +
-            String(record.type).padEnd(8) + String(record.iteration).padStart(5) + '  ' +
+            String(record.type).padEnd(8) +
+            `${serverTypeColor(c, recordServerType)}${recordServerType.padEnd(9)}${c.reset}` +
+            String(record.iteration).padStart(5) + '  ' +
             `${color2}${String(record.verdict).replace(/_/g, ' ').padEnd(20)}${c.reset}` +
             `${record.durationMs} ms`.padStart(10) + `  ${result}`);
     });
     console.log(`\n${records.length} result(s). Types: ${RESULT_TYPES.join(', ')} (use --view=TYPE to filter)`);
+    const serverCounts = {};
+    for (const record of records) {
+        const serverType = serverTypeOfRecord(record);
+        serverCounts[serverType] = (serverCounts[serverType] || 0) + 1;
+    }
+    console.log(`Server types: ${Object.entries(serverCounts).map(([name, count]) =>
+        `${serverTypeColor(c, name)}${name}${c.reset} x${count}`).join(', ')}  ` +
+        '(C = native SyDB.c, NODEJS = JS_SyDB.js, UNKNOWN = not identified / saved by an older version)');
 }
 
 const TEST_DB_PREFIXES = [
@@ -493,6 +526,7 @@ class TestRun {
         this.fileChecks = false;
         this.fatalError = null;
         this.throughput = null;
+        this.serverInfo = null;
     }
 
     // ---------- output ----------
@@ -814,6 +848,59 @@ class TestRun {
         }
     }
 
+    // ---------- server type detection (C or Node.js), same source used by --monit ----------
+
+    async detectServerType() {
+        const info = {
+            type: 'UNKNOWN',
+            label: serverTypeLabel('UNKNOWN'),
+            runtime: null,
+            pid: null,
+            platform: null,
+            source: 'GET /api/metrics/instance'
+        };
+
+        try {
+            const response = await this.client.request('GET', '/api/metrics/instance');
+            const json = parseJson(response.body);
+            const instance = json && json.success === true && json.instance ? json.instance : null;
+            if (instance) {
+                const runtime = String(instance.node_version === undefined || instance.node_version === null
+                    ? '' : instance.node_version);
+                if (runtime === 'native-c') {
+                    info.type = 'C';
+                } else if (/^v?\d+\.\d+/.test(runtime)) {
+                    info.type = 'NODEJS';
+                }
+                info.runtime = runtime || null;
+                info.pid = instance.pid === undefined ? null : instance.pid;
+                info.platform = instance.platform === undefined ? null : instance.platform;
+            }
+        } catch (error) {
+            // keep UNKNOWN
+        }
+
+        if (info.type === 'UNKNOWN' && this.server.managed) {
+            // The managed server is always started with: node JS_SyDB.js --server
+            info.type = 'NODEJS';
+            info.runtime = process.version;
+            info.source = 'managed server (node JS_SyDB.js)';
+        }
+
+        info.label = serverTypeLabel(info.type);
+        this.serverInfo = info;
+
+        const { c } = this;
+        const color = serverTypeColor(c, info.type);
+        this.out(`${c.bold}Server type: ${color}${info.label}${c.reset}` +
+            `${info.runtime ? `  [runtime: ${info.runtime}${info.pid !== null ? `, pid ${info.pid}` : ''}]` : ''}`);
+        if (info.type === 'UNKNOWN') {
+            this.out(`${c.yellow}WARNING: could not identify whether the server is C or Node.js ` +
+                `(/api/metrics/instance unavailable - restart the server with a version that has --monit support)${c.reset}`);
+        }
+        return info;
+    }
+
     // ---------- server preparation / cleanup ----------
 
     async prepareServer() {
@@ -945,6 +1032,7 @@ class TestRun {
             });
         }
         if (ready) {
+            await this.detectServerType();
             await this.cleanupTestDatabases();
             for (const level of levels) {
                 this.beginLevel(level);
@@ -1019,6 +1107,11 @@ class TestRun {
                 levelsRun: levels,
                 serverUrl: this.opts.url,
                 serverMode: this.server.managed ? 'managed' : 'external',
+                serverType: this.serverInfo ? this.serverInfo.type : 'UNKNOWN',
+                serverImplementation: this.serverInfo ? this.serverInfo.label : serverTypeLabel('UNKNOWN'),
+                serverRuntime: this.serverInfo ? this.serverInfo.runtime : null,
+                serverPid: this.serverInfo ? this.serverInfo.pid : null,
+                serverPlatform: this.serverInfo ? this.serverInfo.platform : null,
                 baseDir: this.fileChecks ? this.opts.baseDir : null,
                 fileLevelChecks: this.fileChecks,
                 longRunDurationSeconds: this.opts.longDuration,
@@ -1082,6 +1175,8 @@ class TestRun {
         lines.push(`Finished:    ${report.run.finishedAt}`);
         lines.push(`Duration:    ${report.run.durationMs} ms`);
         lines.push(`Server URL:  ${report.run.serverUrl} (${report.run.serverMode})`);
+        lines.push(`Server type: ${report.run.serverType} - ${report.run.serverImplementation}` +
+            `${report.run.serverRuntime ? ` [runtime: ${report.run.serverRuntime}]` : ''}`);
         lines.push(`Levels:      ${report.run.levelsRun.join(', ')}`);
         if (report.run.fatalError) lines.push(`Fatal error: ${report.run.fatalError}`);
         lines.push('');
@@ -1155,6 +1250,8 @@ class TestRun {
             for (const line of throughputSummaryTable(this, this.throughput)) this.out(`  ${line}`);
             this.out(`${c.cyan}  REQ/S = successful requests completed per second (average of each phase)${c.reset}`);
             this.out('');
+            this.out(`  Server:   ${serverTypeColor(c, report.run.serverType)}${c.bold}${report.run.serverType}${c.reset} ` +
+                `(${report.run.serverImplementation})`);
             if (report.run.fatalError) this.out(`${c.red}  Fatal:    ${report.run.fatalError}${c.reset}`);
             this.out(`  Duration: ${c.cyan}${report.run.durationMs} ms${c.reset}    ` +
                 `Verdict: ${color}${c.bold}${s.verdict.replace(/_/g, ' ')}${c.reset}\n`);
@@ -1172,6 +1269,8 @@ class TestRun {
         this.out(`Critical Failures: ${c.red}${s.criticalFailures}${c.reset}`);
         this.out(`Pass rate:         ${s.passRatePercent}% (passed / executed)`);
         this.out(`Total Duration:    ${c.cyan}${report.run.durationMs} ms${c.reset}`);
+        this.out(`Server Type:       ${serverTypeColor(c, report.run.serverType)}${c.bold}${report.run.serverType}${c.reset} ` +
+            `(${report.run.serverImplementation})`);
 
         this.out(`\n${c.bold}Level Breakdown:${c.reset}`);
         this.out('------------------------------------------------');
@@ -3391,6 +3490,8 @@ class SyDBApiTest {
             '                      Results are saved one file per iteration in ~/.sydb_api_test/results',
             '                      (override with the SYDB_TEST_RESULTS_DIR environment variable)',
             '  --view[=TYPE]       List the saved results; TYPE filters: reqs, level1, level2, level3, all',
+            '                      Every run detects the server type (C or NODEJS, same source as --monit) and the',
+            '                      SERVER column of --view shows which SyDB produced each saved result',
             '',
             'OUTPUT:',
             '  --log[=FILE]        Write a JSON summary with numbered steps (default file name:',
