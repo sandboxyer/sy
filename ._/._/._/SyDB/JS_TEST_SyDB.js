@@ -547,7 +547,7 @@ function viewGlobalResultsInteractive(typeFilter, color) {
             '',
             `${c.bold}Auto refresh${c.reset}`,
             `  auto SECONDS           reload the results every SECONDS (${AUTO_MIN_SECONDS}-${AUTO_MAX_SECONDS}); follows new results when you are on the last page`,
-            '  auto off               disable auto refresh (default)',
+            `  auto off               disable auto refresh (it is ON by default, every ${AUTO_DEFAULT_SECONDS}s)`,
             '  auto on                enable it again with the last interval used',
             '  auto                   show the current auto refresh status',
             '',
@@ -1010,6 +1010,7 @@ function viewGlobalResultsInteractive(typeFilter, color) {
         rl.on('close', finish);
         process.stdin.on('keypress', onKey);
         out.on('resize', render);
+        setAuto(state.autoLast);
         render();
     });
 }
