@@ -178,21 +178,74 @@ function viewGlobalResults(typeFilter, color) {
         return;
     }
     console.log('');
-    console.log(c.bold + '#'.padStart(4) + '  ' + 'DATE'.padEnd(20) + 'TYPE'.padEnd(8) + 'SERVER'.padEnd(9) + 'ITER'.padStart(5) + '  ' +
-        'VERDICT'.padEnd(20) + 'DURATION'.padStart(10) + '  RESULT' + c.reset);
+    // One fixed-width line per result: every throughput step (BASELINE/INSERT/READ/MIXED) is its own column,
+    // so --long runs never wrap onto a second line and results with only some steps stay aligned ('-' = not run).
+    const PHASE_ORDER = ['BASELINE', 'INSERT', 'READ', 'MIXED'];
+    const PHASE_WIDTH = 8;
+    const SEP = ' │ ';
+    const phaseOf = (record, name) => (record.phases ? record.phases.find((p) => p.phase === name) : undefined);
+    const rpsText = (value) => throughputFormat(Math.round(Number(value) || 0));
+    const formatDuration = (ms) => {
+        const total = Number(ms) || 0;
+        if (total < 1000) return `${total}ms`;
+        const sec = total / 1000;
+        if (sec < 60) return `${sec.toFixed(1)}s`;
+        const minutes = Math.floor(sec / 60);
+        if (minutes < 60) return `${minutes}m ${String(Math.floor(sec % 60)).padStart(2, '0')}s`;
+        return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, '0')}m`;
+    };
+
+    const infoHeader = ['#'.padStart(4), 'DATE'.padEnd(16), 'TYPE'.padEnd(6), 'SERVER'.padEnd(7),
+        'ITER'.padStart(4), 'VERDICT'.padEnd(8), 'TIME'.padStart(8)].join(' ');
+    const phaseHeader = PHASE_ORDER.map((name) => name.padStart(PHASE_WIDTH)).join(' ');
+    const resultHeader = ['PASSED'.padStart(9), 'FAILED'.padStart(6)].join(' ');
+    const phaseTitle = 'REQ/S PER STEP';
+    const phaseTitleCentered = phaseTitle.padStart(Math.floor((phaseHeader.length + phaseTitle.length) / 2)).padEnd(phaseHeader.length);
+
+    console.log(`${c.cyan}${' '.repeat(infoHeader.length)}${SEP}${phaseTitleCentered}${SEP}${' '.repeat(resultHeader.length)}${c.reset}`);
+    console.log(`${c.bold}${infoHeader}${SEP}${phaseHeader}${SEP}${resultHeader}${c.reset}`);
+    console.log(`${c.cyan}${'─'.repeat(infoHeader.length)}─┼─${'─'.repeat(phaseHeader.length)}─┼─${'─'.repeat(resultHeader.length)}${c.reset}`);
+
     records.forEach((record, index) => {
         const color2 = record.verdict === 'PASS' ? c.green : (record.verdict === 'PASS_WITH_WARNINGS' ? c.yellow : c.red);
-        const result = record.phases
-            ? record.phases.map((p) => `${p.phase} ${throughputFormat(p.requestsPerSecond)} req/s`).join(' | ')
-            : `${record.passed}/${record.total} passed, ${record.failed} failed`;
+        const verdictText = record.verdict === 'PASS_WITH_WARNINGS' ? 'WARNINGS' : String(record.verdict).replace(/_/g, ' ').slice(0, 8);
         const recordServerType = serverTypeOfRecord(record);
-        console.log(String(index + 1).padStart(4) + '  ' + String(record.savedAt).replace('T', ' ').slice(0, 19).padEnd(20) +
-            String(record.type).padEnd(8) +
-            `${serverTypeColor(c, recordServerType)}${recordServerType.padEnd(9)}${c.reset}` +
-            String(record.iteration).padStart(5) + '  ' +
-            `${color2}${String(record.verdict).replace(/_/g, ' ').padEnd(20)}${c.reset}` +
-            `${record.durationMs} ms`.padStart(10) + `  ${result}`);
+        const phaseCells = PHASE_ORDER.map((name) => {
+            const p = phaseOf(record, name);
+            if (!p) return '-'.padStart(PHASE_WIDTH);
+            return `${p.failed > 0 ? c.yellow : c.green}${rpsText(p.requestsPerSecond).padStart(PHASE_WIDTH)}${c.reset}`;
+        }).join(' ');
+        const failedText = String(record.failed === undefined ? '-' : record.failed).padStart(6);
+        console.log(
+            String(index + 1).padStart(4) + ' ' +
+            String(record.savedAt).replace('T', ' ').slice(0, 16).padEnd(16) + ' ' +
+            String(record.type).padEnd(6) + ' ' +
+            `${serverTypeColor(c, recordServerType)}${recordServerType.slice(0, 7).padEnd(7)}${c.reset}` + ' ' +
+            String(record.iteration).padStart(4) + ' ' +
+            `${color2}${verdictText.padEnd(8)}${c.reset}` + ' ' +
+            formatDuration(record.durationMs).padStart(8) +
+            SEP + phaseCells + SEP +
+            `${record.passed}/${record.total}`.padStart(9) + ' ' +
+            `${record.failed > 0 ? c.red : ''}${failedText}${record.failed > 0 ? c.reset : ''}`
+        );
     });
+
+    // AVG / BEST of every throughput step over the listed results (only when at least one has throughput data)
+    if (records.some((record) => record.phases)) {
+        const statCells = (pick) => PHASE_ORDER.map((name) => {
+            const values = records.map((record) => phaseOf(record, name)).filter(Boolean).map((p) => Number(p.requestsPerSecond) || 0);
+            if (values.length === 0) return '-'.padStart(PHASE_WIDTH);
+            return `${c.bold}${rpsText(pick(values)).padStart(PHASE_WIDTH)}${c.reset}`;
+        }).join(' ');
+        const blank = ' '.repeat(resultHeader.length);
+        console.log(`${c.cyan}${'─'.repeat(infoHeader.length)}─┼─${'─'.repeat(phaseHeader.length)}─┼─${'─'.repeat(resultHeader.length)}${c.reset}`);
+        console.log(`${c.bold}${'AVG'.padStart(infoHeader.length)}${c.reset}${SEP}` +
+            `${statCells((values) => values.reduce((a, b) => a + b, 0) / values.length)}${SEP}${blank}`);
+        console.log(`${c.bold}${'BEST'.padStart(infoHeader.length)}${c.reset}${SEP}` +
+            `${statCells((values) => Math.max(...values))}${SEP}${blank}`);
+    }
+    console.log(`${c.cyan}req/s = successful requests per second (rounded) | '-' = step not run in that result | ` +
+        `${c.yellow}yellow${c.cyan} = some requests failed in that step${c.reset}`);
     console.log(`\n${records.length} result(s). Types: ${RESULT_TYPES.join(', ')} (use --view=TYPE to filter)`);
     const serverCounts = {};
     for (const record of records) {
