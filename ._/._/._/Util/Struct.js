@@ -5433,7 +5433,6 @@ async function interactiveMode(initialState = null) {
                 `${MAGENTA}E${RESET} edit prompt | ${MAGENTA}P${RESET} parse | ${MAGENTA}R${RESET} ref | ` +
                 `${MAGENTA}F${RESET} files | ${GREEN}G${RESET} generate | ${BLUE}B/Esc${RESET} back`
             );
-            console.log(`${MAGENTA}(Tip: press C in the browser for the full wizard with advanced options.)${RESET}`);
         };
 
         // The generic file-list sub-view (Space toggles, I imports,
@@ -5685,6 +5684,11 @@ async function interactiveMode(initialState = null) {
                 filesToParse = [];
             }
         };
+
+        // Forward declaration so runGenerateFromFlow can detach the
+        // active flow key listener before starting generation. The
+        // actual handler is assigned inside the Promise below.
+        let onFlowKey;
 
         // ------------------------------------------------------------
         //  Generate from the flow view (the exact same options the
@@ -6016,7 +6020,7 @@ async function interactiveMode(initialState = null) {
             };
 
             // --- Main flow-config key handler ---
-            const onFlowKey = async (key) => {
+            onFlowKey = async (key) => {
                 const rowList = getRowsList();
                 const currentIdx = rowList.indexOf(focusedRow);
 
