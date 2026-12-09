@@ -1787,8 +1787,52 @@ async function saveLastState(state) {
     try {
         const savePath = path.join(os.tmpdir(), 'struct_last.json');
         await fs.writeFile(savePath, JSON.stringify(state, null, 2), 'utf8');
+        // A successful generation ends the "in progress" session; clear
+        // the real-time resume file so `-r` starts fresh next time.
+        await clearInProgressState();
     } catch {
         // "last" is best-effort - never abort a generation.
+    }
+}
+
+// ============================================================
+//  REAL-TIME "IN PROGRESS" SESSION STATE
+//
+//  Unlike `struct_last.json` (written only when a generation
+//  finishes), this file is updated CONTINUOUSLY while the user
+//  navigates the interactive flow - file selection changes, each
+//  wizard step, and each L-view (flow configuration) edit. The
+//  `node Struct.js -r` command reads it and returns to the EXACT
+//  point where the user left off, even if the process was killed
+//  in the middle of a wizard or the L view.
+//
+//  Purely additive: uses its own file (struct_inprogress.json)
+//  and never touches struct_last.json / save-name behavior.
+// ============================================================
+async function saveInProgressState(state) {
+    try {
+        const savePath = path.join(os.tmpdir(), 'struct_inprogress.json');
+        await fs.writeFile(savePath, JSON.stringify(state, null, 2), 'utf8');
+    } catch {
+        // In-progress tracking is best-effort - never abort a session.
+    }
+}
+
+async function loadInProgressState() {
+    try {
+        const savePath = path.join(os.tmpdir(), 'struct_inprogress.json');
+        return JSON.parse(await fs.readFile(savePath, 'utf8'));
+    } catch {
+        return null;
+    }
+}
+
+async function clearInProgressState() {
+    try {
+        const savePath = path.join(os.tmpdir(), 'struct_inprogress.json');
+        await fs.unlink(savePath);
+    } catch {
+        // Nothing to clear - ignore.
     }
 }
 
@@ -3243,6 +3287,56 @@ async function interactiveMode(initialState = null) {
     let flowSplitPartsCount = structDefaultSplit ? structDefaultSplit.splitPartsCount : 5;
     let flowSaveName = '';
 
+    // ============================================================
+    //  REAL-TIME IN-PROGRESS SAVE
+    //
+    //  Called from every render path (browser, wizard, flow view)
+    //  to persist the current session state to a global JSON file
+    //  in the system temp dir. `node Struct.js -r` reads it and
+    //  returns to the exact same point.
+    //
+    //  Saves are serialized through a promise chain so concurrent
+    //  writes to the same file never race.
+    // ============================================================
+    let inProgressChain = Promise.resolve();
+    function persistInProgress(state) {
+        inProgressChain = inProgressChain.then(async () => {
+            try { await saveInProgressState(state); } catch { /* ignore */ }
+        });
+        return inProgressChain;
+    }
+
+    function snapshotBaseState() {
+        const parsedState = {};
+        for (const [filePath, info] of parsedFiles.entries()) {
+            parsedState[filePath] = { selection: info.selection || null };
+        }
+        return {
+            version: 1,
+            files: [...selectedFiles],
+            parsed: parsedState,
+            referenceOnly: [...referenceOnlyFiles],
+        };
+    }
+
+    function buildBrowserState() {
+        return {
+            ...snapshotBaseState(),
+            includeInstructions: true,
+            userDemand: lastPromptText || '',
+            outputFormat: 'tagged',
+            deepthinkInstruction: false,
+            deepthinkBudget: 4000,
+            deepthinkStrategy: 'auto',
+            deepthinkCustomStrategy: '',
+            splitEnabled: false,
+            splitMode: 'tokens',
+            splitTokensPerPart: 30000,
+            splitPartsCount: 5,
+            context: 'browser',
+        };
+    }
+
     function getMaxEntries() {
         const terminalRows = process.stdout.rows || 24;
         const extraLines = parsedFiles.size > 0 ? 7 : 6;
@@ -3340,6 +3434,10 @@ async function interactiveMode(initialState = null) {
     }
 
     const render = () => {
+        // Persist the current browser state so `node Struct.js -r`
+        // can return to this exact file selection next run.
+        persistInProgress(buildBrowserState());
+
         clearScreen();
 
         const maxEntries = getMaxEntries();
@@ -3838,6 +3936,39 @@ async function interactiveMode(initialState = null) {
 
         // Render the entire wizard page with the focused row highlighted.
         const renderWizardPage = (focusedRow) => {
+            // Persist the wizard state so `-r` can resume at this exact
+            // row with all wizard answers intact.
+            {
+                const parsedState = {};
+                for (const [fp, info] of parsedFiles.entries()) {
+                    parsedState[fp] = { selection: info.selection || null };
+                }
+                persistInProgress({
+                    version: 1,
+                    files: [...selectedFiles],
+                    includeInstructions,
+                    userDemand,
+                    outputFormat,
+                    parsed: parsedState,
+                    referenceOnly: [...referenceOnlyFiles],
+                    deepthinkInstruction,
+                    deepthinkBudget,
+                    deepthinkStrategy,
+                    deepthinkCustomStrategy,
+                    splitEnabled,
+                    splitMode,
+                    splitTokensPerPart,
+                    splitPartsCount,
+                    context: 'wizard',
+                    wizard: {
+                        enabled: true,
+                        lastRow: focusedRow,
+                        parseChoice,
+                        refChoice,
+                    },
+                });
+            }
+
             clearScreen();
 
             console.log(`${BOLD}${GREEN}=== GENERATE STRUCT ===${RESET}`);
@@ -3950,8 +4081,13 @@ async function interactiveMode(initialState = null) {
                 }
             }
 
-            // The saved wizard always ended at SAVE - resume there.
-            currentRow = ROW.SAVE;
+            // Resume at the saved row when resuming from an in-progress
+            // session (fall back to SAVE for legacy saves that do not
+            // carry a specific row).
+            const validRows = Object.values(ROW);
+            currentRow = (resume.lastRow && validRows.includes(resume.lastRow))
+                ? resume.lastRow
+                : ROW.SAVE;
         }
 
         while (!exitGenerate && !generated) {
@@ -5100,7 +5236,7 @@ async function interactiveMode(initialState = null) {
     //  view stays focused on the PROMPT and the everyday flow
     //  options including parse and reference-only selection.
     // ========================================================
-    async function showSelectedFilesList() {
+    async function showSelectedFilesList(resumeState = null) {
         // Enter dedicated raw-mode view.
         process.stdin.removeListener('data', onKeypress);
         process.stdin.setRawMode(true);
@@ -5123,6 +5259,21 @@ async function interactiveMode(initialState = null) {
         let splitMode = structDefaultSplit ? structDefaultSplit.splitMode : 'tokens';
         let splitTokensPerPart = structDefaultSplit ? structDefaultSplit.splitTokensPerPart : 30000;
         let splitPartsCount = structDefaultSplit ? structDefaultSplit.splitPartsCount : 5;
+
+        // Restore from a resumed in-progress flow-view state (`-r`).
+        if (resumeState) {
+            if (typeof resumeState.promptText === 'string') promptText = resumeState.promptText;
+            if (typeof resumeState.includeInstructions === 'boolean') includeInstructions = resumeState.includeInstructions;
+            if (typeof resumeState.outputFormat === 'string') outputFormat = resumeState.outputFormat;
+            if (typeof resumeState.deepthinkInstruction === 'boolean') deepthinkInstruction = resumeState.deepthinkInstruction;
+            if (Number.isFinite(resumeState.deepthinkBudget) && resumeState.deepthinkBudget > 0) deepthinkBudget = resumeState.deepthinkBudget;
+            if (typeof resumeState.deepthinkStrategy === 'string') deepthinkStrategy = resumeState.deepthinkStrategy;
+            if (typeof resumeState.deepthinkCustomStrategy === 'string') deepthinkCustomStrategy = resumeState.deepthinkCustomStrategy;
+            if (typeof resumeState.splitEnabled === 'boolean') splitEnabled = resumeState.splitEnabled;
+            if (typeof resumeState.splitMode === 'string') splitMode = resumeState.splitMode;
+            if (Number.isFinite(resumeState.splitTokensPerPart) && resumeState.splitTokensPerPart > 0) splitTokensPerPart = resumeState.splitTokensPerPart;
+            if (Number.isFinite(resumeState.splitPartsCount) && resumeState.splitPartsCount > 0) splitPartsCount = resumeState.splitPartsCount;
+        }
 
         // CodeParser parse state. Mirrors the wizard's parseChoice /
         // filesToParse pair, but lives at the flow-view level so the
@@ -5158,6 +5309,13 @@ async function interactiveMode(initialState = null) {
         // Focused row. Order matters - it drives ↑/↓ navigation.
         // The prompt is ALWAYS the first row and the default focus.
         let focusedRow = 'prompt';
+        // Restore the focused row when resuming from an in-progress flow view.
+        if (resumeState && typeof resumeState.focusedRow === 'string') {
+            const validFlowRows = ['prompt', 'ai', 'format', 'deepthink', 'split', 'parse', 'parse-files', 'ref', 'ref-files', 'files', 'generate'];
+            if (validFlowRows.includes(resumeState.focusedRow)) {
+                focusedRow = resumeState.focusedRow;
+            }
+        }
 
         // File list sub-view state (generic files list).
         let inFileList = false;
@@ -5367,7 +5525,48 @@ async function interactiveMode(initialState = null) {
         };
 
         // The main flow-configuration render.
+        const saveFlowState = (currentFocus) => {
+            const parsedState = {};
+            for (const [fp, info] of parsedFiles.entries()) {
+                parsedState[fp] = { selection: info.selection || null };
+            }
+            persistInProgress({
+                version: 1,
+                files: [...selectedFiles],
+                includeInstructions,
+                userDemand: promptText,
+                outputFormat,
+                parsed: parsedState,
+                referenceOnly: [...referenceOnlyFiles],
+                deepthinkInstruction,
+                deepthinkBudget,
+                deepthinkStrategy,
+                deepthinkCustomStrategy,
+                splitEnabled,
+                splitMode,
+                splitTokensPerPart,
+                splitPartsCount,
+                context: 'flow',
+                flowViewResume: true,
+                flowViewState: {
+                    promptText,
+                    includeInstructions,
+                    outputFormat,
+                    deepthinkInstruction,
+                    deepthinkBudget,
+                    deepthinkStrategy,
+                    deepthinkCustomStrategy,
+                    splitEnabled,
+                    splitMode,
+                    splitTokensPerPart,
+                    splitPartsCount,
+                    focusedRow: currentFocus,
+                },
+            });
+        };
+
         const renderFlowConfig = () => {
+            saveFlowState(focusedRow);
             clearScreen();
             const cols = getCols();
 
@@ -5440,6 +5639,7 @@ async function interactiveMode(initialState = null) {
         // selected-files view - toggling here calls the SAME
         // selectFile/deselectFile helpers used everywhere else.
         const renderFileList = () => {
+            saveFlowState(focusedRow);
             clearScreen();
             const cols = getCols();
             const maxRows = Math.max(3, getRows() - 8);
@@ -5514,6 +5714,7 @@ async function interactiveMode(initialState = null) {
         // to be parsed. Enter on a row invokes the SAME runParserMenu()
         // the wizard uses, so the resulting state is identical.
         const renderParseFileList = () => {
+            saveFlowState(focusedRow);
             clearScreen();
             const cols = getCols();
             const maxRows = Math.max(3, getRows() - 8);
@@ -5565,6 +5766,7 @@ async function interactiveMode(initialState = null) {
         // Enter on a row toggles its reference-only mark using the
         // SAME referenceOnlyFiles set the wizard uses.
         const renderRefFileList = () => {
+            saveFlowState(focusedRow);
             clearScreen();
             const cols = getCols();
             const maxRows = Math.max(3, getRows() - 8);
@@ -8254,6 +8456,23 @@ async function main() {
             }
 
             await splitStructFile(structFileArg, tokensPerPart);
+            return;
+        }
+
+        // `node Struct.js -r` (or `--resume`) -> resume the LAST
+        // IN-PROGRESS session. Unlike `last` (which returns to the
+        // last COMPLETED generation), this returns to the exact point
+        // where the previous run was interrupted: same selected
+        // files, same wizard step, or same L-view (flow configuration)
+        // state. Backed by the real-time struct_inprogress.json
+        // updated throughout the interactive flow.
+        if (args[0] === '-r' || args[0] === '--resume') {
+            const inProgressState = await loadInProgressState();
+            if (!inProgressState) {
+                console.error('No in-progress session found. Start a session first.');
+                process.exit(1);
+            }
+            await interactiveMode(inProgressState);
             return;
         }
 
