@@ -459,17 +459,6 @@ function generatePathEnforcement(filePaths, outputFormat) {
 }
 
 // ============================================================
-//  Generate the "100% WORKING CODE" safety warning block.
-//
-//  This is a REINFORCEMENT / ATTENTION message that is injected
-//  at the top of every AI instruction template. Its sole purpose
-//  is to make very explicit to the AI that the current codebase
-//  is fully functional and that any regression is unacceptable.
-//
-//  Purely additive: this function only returns a string. It does
-//  not touch any existing behavior anywhere.
-// ============================================================
-// ============================================================
 //  DEEP-THINKING INSTRUCTION BUILDER
 //
 //  Produces the <thinking> enforcement block injected into the
@@ -3242,6 +3231,18 @@ async function interactiveMode(initialState = null) {
     // same content again, even if it was never saved/generated.
     let lastPromptText = '';
 
+    let flowIncludeInstructions = true;
+    let flowOutputFormat = 'tagged';
+    let flowDeepthinkInstruction = false;
+    let flowDeepthinkBudget = 4000;
+    let flowDeepthinkStrategy = 'auto';
+    let flowDeepthinkCustomStrategy = '';
+    let flowSplitEnabled = !!structDefaultSplit;
+    let flowSplitMode = structDefaultSplit ? structDefaultSplit.splitMode : 'tokens';
+    let flowSplitTokensPerPart = structDefaultSplit ? structDefaultSplit.splitTokensPerPart : 30000;
+    let flowSplitPartsCount = structDefaultSplit ? structDefaultSplit.splitPartsCount : 5;
+    let flowSaveName = '';
+
     function getMaxEntries() {
         const terminalRows = process.stdout.rows || 24;
         const extraLines = parsedFiles.size > 0 ? 7 : 6;
@@ -5050,144 +5051,375 @@ async function interactiveMode(initialState = null) {
     }
 
     // ========================================================
-    //  SELECTED FILES LIST view (INTERACTIVE)
+    //  FLOW CONFIGURATION VIEW
     //
     //  Triggered by the `l` key from the main browser view.
-    //  Shows a clean list of every currently selected file
-    //  (full absolute path) plus per-file tags for the parsed /
-    //  reference-only state, per-file token counts, and the
-    //  overall token total.
     //
-    //  NEW: the view is now INTERACTIVE - you can exclude a file
-    //  from the selection without leaving this clean list, then
-    //  re-include it if you change your mind.
+    //  This view is the L key's new single-page flow editor.
+    //  The USER REQUEST (the PROMPT) is the BIG main focus at
+    //  the top - it is rendered inside a bordered box and takes
+    //  the largest visual area of the screen.
     //
-    //  Keys:
-    //    ↑/↓, PgUp/PgDn  -> navigate
-    //    Space           -> toggle selected/excluded for the
-    //                       file under the cursor (calls the
-    //                       SAME selectFile/deselectFile helpers
-    //                       used everywhere else - no selection
-    //                       logic is changed)
-    //    Enter / Esc     -> return to the file browser
-    //    b / B / q / Q   -> return to the file browser
-    //    l / L           -> return to the file browser
+    //  Below the prompt box, the WHOLE flow process is exposed
+    //  as an easy-to-scan option list - every step that exists
+    //  in the step-by-step wizard is present here so nothing is
+    //  missing:
+    //     - Add AI instructions
+    //     - USER REQUEST (the big prompt box at the top)
+    //     - Output format
+    //     - Deep-thinking <thinking> block
+    //     - Split into multiple parts
+    //     - PARSE JS files with CodeParser (parse selection)
+    //     - MARK files as reference-only (ref selection)
+    //     - Selected files (sub-view: include/exclude with Space)
+    //     - Generate struct now
     //
-    //  A "snapshot" of the files selected when the view opened is
-    //  kept stable so excluded files stay visible (shown as
-    //  excluded) and can be re-included with Space. Leaving the
-    //  view leaves the real selection exactly as toggled.
+    //  Navigation:
+    //    ↑/↓                 -> move between rows
+    //    Enter on prompt     -> open the multi-line text editor
+    //    Enter on ai/format/
+    //          deepthink/
+    //          split         -> toggle or cycle that option
+    //    Enter on parse      -> toggle parse on/off
+    //    Enter on parse-files-> open the parse-file sub-view
+    //    Enter on ref        -> toggle reference-only on/off
+    //    Enter on ref-files  -> open the reference-file sub-view
+    //    Enter on files      -> enter file list sub-view
+    //    Enter on generate   -> generate right now
+    //    E                   -> edit the prompt (shortcut)
+    //    F                   -> jump to the file list sub-view
+    //    P                   -> parse selection shortcut
+    //    R                   -> reference-only shortcut
+    //    G                   -> generate right now (shortcut)
+    //    B / Esc             -> back to the browser
+    //    Ctrl+C              -> quit
     //
-    //  Purely additive: does NOT touch selection logic, parsing,
-    //  search, or the generate flow. Uses the same raw-mode +
-    //  dedicated-key-handler pattern as the find-results view,
-    //  then restores onKeypress and redraws when done.
+    //  Advanced tuning (custom deep-think budget, custom strategy,
+    //  split-mode, exact tokens-per-part, save name, ...) is still
+    //  available through the `C` wizard from the browser - the L
+    //  view stays focused on the PROMPT and the everyday flow
+    //  options including parse and reference-only selection.
     // ========================================================
     async function showSelectedFilesList() {
-        // Enter a dedicated raw-mode view (same pattern as find).
+        // Enter dedicated raw-mode view.
         process.stdin.removeListener('data', onKeypress);
         process.stdin.setRawMode(true);
         process.stdin.resume();
 
-        // Stable snapshot of the files selected when the view opened.
-        // Toggling only calls selectFile/deselectFile; the snapshot
-        // itself never changes, so an excluded file stays visible here
-        // and can be re-included.
-        let snapshot = [...selectedFiles].sort();
+        // ------------------------------------------------------------
+        //  FLOW CONFIGURATION STATE
+        //  The PROMPT is the star of this view - it starts with the
+        //  last typed prompt so cancelling / re-opening never loses
+        //  text.
+        // ------------------------------------------------------------
+        let promptText = lastPromptText || '';
+        let includeInstructions = true;
+        let outputFormat = 'tagged';
+        let deepthinkInstruction = false;
+        let deepthinkBudget = 4000;
+        let deepthinkStrategy = 'auto';
+        let deepthinkCustomStrategy = '';
+        let splitEnabled = !!structDefaultSplit;
+        let splitMode = structDefaultSplit ? structDefaultSplit.splitMode : 'tokens';
+        let splitTokensPerPart = structDefaultSplit ? structDefaultSplit.splitTokensPerPart : 30000;
+        let splitPartsCount = structDefaultSplit ? structDefaultSplit.splitPartsCount : 5;
 
-        let cursor = 0;
-        let scrollOffset = 0;
+        // CodeParser parse state. Mirrors the wizard's parseChoice /
+        // filesToParse pair, but lives at the flow-view level so the
+        // parse-file sub-view can edit it directly.
+        const jsFiles = [...selectedFiles].filter(isJavaScriptFile);
+        let parseChoice = 'no';
+        let filesToParse = [];
 
-        const getMaxRows = () => {
-            const rows = process.stdout.rows || 24;
-            // Masked files print one extra line each, plus one alert line.
-            const maskedHere = snapshot.filter(f => structPathMask.has(f)).length;
-            if (maskedHere > 0) {
-                return Math.max(1, Math.floor((rows - 9) / 2));
+        // Reference-only state. Mirrors the wizard's refChoice /
+        // filesToMarkRef pair.
+        let refChoice = 'no';
+        let filesToMarkRef = [];
+
+        // Track what THIS view added so undo is clean when it toggles
+        // off (or when files are re-picked).
+        const sessionParsedFiles = new Set();
+        const sessionRefFiles = new Set();
+
+        // Preset the parse / ref selections from what is ALREADY
+        // parsed / marked in the shared state, so entering the L view
+        // shows the correct current state instead of resetting it.
+        if (parsedFiles.size > 0) {
+            parseChoice = 'yes';
+            filesToParse = [...parsedFiles.keys()];
+            for (const f of filesToParse) sessionParsedFiles.add(f);
+        }
+        if (referenceOnlyFiles.size > 0) {
+            refChoice = 'yes';
+            filesToMarkRef = [...referenceOnlyFiles];
+            for (const f of filesToMarkRef) sessionRefFiles.add(f);
+        }
+
+        // Focused row. Order matters - it drives ↑/↓ navigation.
+        // The prompt is ALWAYS the first row and the default focus.
+        let focusedRow = 'prompt';
+
+        // File list sub-view state (generic files list).
+        let inFileList = false;
+        let fileListSnapshot = [...selectedFiles].sort();
+        let fileListCursor = 0;
+        let fileListScrollOffset = 0;
+
+        // Parse-file sub-view state (JS files available to parse).
+        let inParseFileList = false;
+        let parseFileListCursor = 0;
+        let parseFileListScrollOffset = 0;
+
+        // Reference-file sub-view state (all selected files).
+        let inRefFileList = false;
+        let refFileListSnapshot = [...selectedFiles].sort();
+        let refFileListCursor = 0;
+        let refFileListScrollOffset = 0;
+
+        const getCols = () => Math.max(40, process.stdout.columns || 80);
+        const getRows = () => process.stdout.rows || 24;
+
+        // ------------------------------------------------------------
+        //  Word-wrap helpers for the big prompt box.
+        // ------------------------------------------------------------
+        const wrapText = (text, width) => {
+            if (width <= 0) return [text || ''];
+            if (!text) return [''];
+            const words = text.split(' ');
+            const lines = [];
+            let current = '';
+            for (const word of words) {
+                if (word === '') {
+                    if (current) { lines.push(current); current = ''; }
+                    else lines.push('');
+                    continue;
+                }
+                const candidate = current ? current + ' ' + word : word;
+                if (candidate.length <= width) {
+                    current = candidate;
+                } else {
+                    if (current) lines.push(current);
+                    if (word.length > width) {
+                        let remaining = word;
+                        while (remaining.length > width) {
+                            lines.push(remaining.slice(0, width));
+                            remaining = remaining.slice(width);
+                        }
+                        current = remaining;
+                    } else {
+                        current = word;
+                    }
+                }
             }
-            return Math.max(1, rows - 8);
+            if (current) lines.push(current);
+            return lines.length > 0 ? lines : [''];
         };
 
-        const adjustScroll = (len) => {
-            const max = getMaxRows();
-
-            if (cursor < scrollOffset) scrollOffset = cursor;
-            if (cursor >= scrollOffset + max) scrollOffset = cursor - max + 1;
-
-            const maxScroll = Math.max(0, len - max);
-            if (scrollOffset > maxScroll) scrollOffset = maxScroll;
-            if (scrollOffset < 0) scrollOffset = 0;
+        const wrapPrompt = (text, width) => {
+            const result = [];
+            const explicitLines = String(text == null ? '' : text).split('\n');
+            for (const line of explicitLines) {
+                if (line === '') result.push('');
+                else result.push(...wrapText(line, width));
+            }
+            return result.length > 0 ? result : [''];
         };
 
-        const renderList = () => {
-            clearScreen();
-
-            const max = getMaxRows();
-            adjustScroll(snapshot.length);
-
-            const slice = snapshot.slice(scrollOffset, scrollOffset + max);
-            const stillSelected = snapshot.filter(f => selectedFiles.has(f)).length;
-            const excludedCount = snapshot.length - stillSelected;
-
-            console.log(`${BOLD}${GREEN}=== SELECTED FILES ===${RESET}`);
-            console.log(`${BOLD}${BLUE}Base directory:${RESET} ${YELLOW}${currentDirectory}${RESET}`);
-            console.log(
-                `${BOLD}In list: ${snapshot.length} | Still selected: ${stillSelected}${RESET}` +
-                (excludedCount > 0 ? ` | ${RED}Excluded: ${excludedCount}${RESET}` : '')
-            );
-            console.log('─'.repeat(process.stdout.columns || 80));
-            console.log(
-                `${BOLD}Keys:${RESET} ↑/↓ move, PgUp/PgDn page, ` +
-                `${RED}Space${RESET} exclude/include, ${BLUE}I${RESET} imports, ${GREEN}Enter/Esc${RESET} back`
-            );
-            console.log('─'.repeat(process.stdout.columns || 80));
-
-            if (snapshot.length === 0) {
-                console.log(`\n${YELLOW}(no files were selected when this view opened)${RESET}`);
+        // ------------------------------------------------------------
+        //  Row metadata - the whole flow at a glance.
+        //
+        //  Rows whose `visible()` returns false are skipped by
+        //  navigation. The parse rows are only shown when there are
+        //  JS files; the parse-files row only when parseChoice=yes;
+        //  the ref-files row only when refChoice=yes. This matches
+        //  the wizard's conditional row visibility exactly.
+        // ------------------------------------------------------------
+        const getRowsList = () => {
+            const rows = ['prompt', 'ai', 'format', 'deepthink', 'split'];
+            if (jsFiles.length > 0) {
+                rows.push('parse');
+                if (parseChoice === 'yes') rows.push('parse-files');
             }
+            rows.push('ref');
+            if (refChoice === 'yes') rows.push('ref-files');
+            rows.push('files');
+            rows.push('generate');
+            return rows;
+        };
 
-            slice.forEach((file, index) => {
-                const actualIndex = scrollOffset + index;
-                const isSelected = selectedFiles.has(file);
-                const prefix = isSelected ? `${GREEN}[✔]${RESET}` : `${RED}[✗]${RESET}`;
+        const rowLabel = (row) => {
+            switch (row) {
+                case 'prompt':      return 'USER REQUEST';
+                case 'ai':          return 'Add AI instructions';
+                case 'format':      return 'Output format';
+                case 'deepthink':   return 'Deep-thinking <thinking> block';
+                case 'split':       return 'Split struct into multiple parts';
+                case 'parse':       return 'Parse JS files with CodeParser';
+                case 'parse-files': return '  Which files to parse';
+                case 'ref':         return 'Mark files as reference-only';
+                case 'ref-files':   return '  Which files are reference-only';
+                case 'files':       return 'Selected files';
+                case 'generate':    return 'GENERATE STRUCT NOW';
+                default:            return '';
+            }
+        };
 
-                let tag = '';
+        const rowValue = (row) => {
+            switch (row) {
+                case 'prompt': {
+                    if (!promptText || promptText.trim() === '') return '(empty - press Enter or E to type)';
+                    const lines = promptText.split('\n');
+                    const first = lines[0];
+                    return lines.length > 1 ? `${first}  [+${lines.length - 1} more line(s)]` : first;
+                }
+                case 'ai':     return includeInstructions ? 'yes' : 'no';
+                case 'format':
+                    if (outputFormat === 'tagged') return 'Tagged replacements';
+                    if (outputFormat === 'both') return 'Both (full + tagged)';
+                    if (outputFormat === 'codeonly') return 'Full code only (no tags)';
+                    return 'Full files';
+                case 'deepthink':
+                    if (!deepthinkInstruction) return 'no';
+                    return `yes  (${formatNumber(deepthinkBudget)} tokens, strategy: ${deepthinkStrategy})`;
+                case 'split':
+                    if (!splitEnabled) return 'no';
+                    if (splitMode === 'tokens') return `yes  (${formatNumber(splitTokensPerPart)} tokens/part)`;
+                    return `yes  (${splitPartsCount} part(s))`;
+                case 'parse':
+                    if (jsFiles.length === 0) return '(no JS files selected)';
+                    return parseChoice === 'yes' ? 'yes' : 'no';
+                case 'parse-files': {
+                    if (filesToParse.length === 0) return 'none';
+                    return filesToParse.map(f => path.basename(f)).join(', ');
+                }
+                case 'ref':
+                    return refChoice === 'yes' ? 'yes' : 'no';
+                case 'ref-files': {
+                    if (filesToMarkRef.length === 0) return 'none';
+                    return filesToMarkRef.map(f => path.basename(f)).join(', ');
+                }
+                case 'files':
+                    return `${selectedFiles.size} file(s)  |  ${formatNumber(totalTokens)} tokens`;
+                case 'generate':
+                    return '(press Enter to generate now)';
+                default: return '';
+            }
+        };
 
-                if (parsedFiles.has(file)) {
-                    tag = ` ${MAGENTA}[PARSED]${RESET}`;
-                } else if (referenceOnlyFiles.has(file)) {
-                    tag = ` ${YELLOW}[REF-ONLY]${RESET}`;
+        // ------------------------------------------------------------
+        //  Renderers
+        // ------------------------------------------------------------
+
+        // The BIG prompt box - the main visual focus of the view.
+        const renderPromptBox = (cols) => {
+            const boxWidth = cols - 2;
+            const innerWidth = Math.max(1, boxWidth - 4);
+
+            // The prompt is given the LARGEST vertical share of the
+            // screen - roughly the top third, but at least 4 rows.
+            const maxVisible = Math.max(4, Math.min(wrappedPromptLineCountHint(), Math.floor(getRows() / 3)));
+
+            const focused = focusedRow === 'prompt';
+            const boxColor = focused ? `${BOLD}${YELLOW}` : `${RESET}`;
+            const endColor = RESET;
+
+            console.log(`${boxColor}╔${'═'.repeat(boxWidth - 2)}╗${endColor}`);
+
+            if (!promptText || promptText.trim() === '') {
+                const msg = '  (empty - press Enter or E to type your request)';
+                console.log(`${boxColor}║${msg.padEnd(boxWidth - 2)}║${endColor}`);
+                for (let i = 1; i < maxVisible; i++) {
+                    console.log(`${boxColor}║${' '.repeat(boxWidth - 2)}║${endColor}`);
+                }
+            } else {
+                const wrapped = wrapPrompt(promptText, innerWidth);
+                const visibleLines = Math.max(0, maxVisible - 1);
+                const shownLines = Math.min(wrapped.length, visibleLines);
+
+                for (let i = 0; i < shownLines; i++) {
+                    const line = wrapped[i] || '';
+                    console.log(`${boxColor}║ ${line.padEnd(innerWidth)} ║${endColor}`);
                 }
 
-                const tokenCount = selectedTokenCounts.get(file) || 0;
-                const tokenStr = isSelected
-                    ? `${BOLD}(${formatNumber(tokenCount)} tok)${RESET}`
-                    : `${MAGENTA}(excluded)${RESET}`;
-                const number = String(actualIndex + 1).padStart(3, ' ');
-                const line = `${prefix} ${number}. ${file} ${tokenStr}${tag}`;
+                if (wrapped.length > visibleLines) {
+                    const more = ` ... ${wrapped.length - visibleLines} more line(s) ...`;
+                    console.log(`${boxColor}║${more.padEnd(boxWidth - 2)}║${endColor}`);
+                } else {
+                    for (let i = shownLines; i < visibleLines; i++) {
+                        console.log(`${boxColor}║ ${' '.repeat(innerWidth)} ║${endColor}`);
+                    }
+                }
+            }
 
-                if (actualIndex === cursor) {
+            console.log(`${boxColor}╚${'═'.repeat(boxWidth - 2)}╝${endColor}`);
+        };
+
+        // Provide a hint of how many wrapped lines the prompt would
+        // have at the current width, so the box doesn't waste too
+        // much vertical space on short prompts but also grows to
+        // show more of longer prompts (up to the 1/3 screen cap).
+        const wrappedPromptLineCountHint = () => {
+            const cols = getCols();
+            const innerWidth = Math.max(1, cols - 2 - 4);
+            if (!promptText || promptText.trim() === '') return 4;
+            const wrapped = wrapPrompt(promptText, innerWidth);
+            return Math.max(4, Math.min(40, wrapped.length + 1));
+        };
+
+        // The main flow-configuration render.
+        const renderFlowConfig = () => {
+            clearScreen();
+            const cols = getCols();
+
+            console.log(`${BOLD}${GREEN}=== FLOW CONFIGURATION ===${RESET}`);
+            console.log(`${BOLD}${BLUE}Main focus: USER REQUEST${RESET}  ${MAGENTA}(the entire flow at a glance)${RESET}`);
+            console.log('─'.repeat(cols));
+
+            // Big prompt box.
+            renderPromptBox(cols);
+
+            // Option rows.
+            console.log('');
+            console.log(`${BOLD}Flow options (↑/↓ navigate, Enter to edit/toggle):${RESET}`);
+
+            const rowList = getRowsList();
+            for (const row of rowList) {
+                if (row === 'prompt') continue; // rendered above as the box
+
+                const isFocused = focusedRow === row;
+                const label = rowLabel(row);
+                const value = rowValue(row);
+
+                let bullet;
+                if (row === 'ai') bullet = includeInstructions ? '✔' : '·';
+                else if (row === 'format') bullet = '·';
+                else if (row === 'deepthink') bullet = deepthinkInstruction ? '✔' : '·';
+                else if (row === 'split') bullet = splitEnabled ? '✔' : '·';
+                else if (row === 'parse') bullet = parseChoice === 'yes' ? '✔' : '·';
+                else if (row === 'parse-files') bullet = '·';
+                else if (row === 'ref') bullet = refChoice === 'yes' ? '✔' : '·';
+                else if (row === 'ref-files') bullet = '·';
+                else if (row === 'files') bullet = '·';
+                else if (row === 'generate') bullet = '▶';
+                else bullet = '·';
+
+                let line;
+                if (row === 'generate') {
+                    line = `  ${GREEN}${BOLD}${bullet} ${label}${RESET}  ${value}`;
+                } else {
+                    line = `  [${bullet}] ${label}: ${BOLD}${value}${RESET}`;
+                }
+
+                if (isFocused) {
                     console.log(`${REVERSE}${line}${RESET}`);
                 } else {
                     console.log(line);
                 }
-
-                // Path mask: show the path that will be written in the struct.
-                if (structPathMask.has(file)) {
-                    console.log(`        ${YELLOW}↳ path in struct:${RESET} ${GREEN}${structPathMask.get(file)}${RESET} ${MAGENTA}(masked - tokens/content from the original file)${RESET}`);
-                }
-            });
-
-            if (snapshot.length > max) {
-                const page = Math.floor(scrollOffset / max) + 1;
-                const totalPages = Math.ceil(snapshot.length / max);
-                console.log(`─ ${BOLD}${page}${RESET}/${totalPages} ${snapshot.length} items`);
             }
 
-            console.log('─'.repeat(process.stdout.columns || 80));
-            console.log(
-                `${BOLD}Total selected: ${selectedFiles.size} file(s) | Tokens: ${formatNumber(totalTokens)}${RESET}`
-            );
+            console.log('');
+            console.log('─'.repeat(cols));
+            console.log(`${BOLD}Selection:${RESET} ${selectedFiles.size} file(s) | ${formatNumber(totalTokens)} tokens`);
 
             if (parsedFiles.size > 0) {
                 console.log(`${MAGENTA}${parsedFiles.size} file(s) will be PARSED (filtered content).${RESET}`);
@@ -5195,149 +5427,437 @@ async function interactiveMode(initialState = null) {
             if (referenceOnlyFiles.size > 0) {
                 console.log(`${YELLOW}${referenceOnlyFiles.size} file(s) marked REFERENCE-ONLY (do not modify).${RESET}`);
             }
-            {
-                const maskedSelected = snapshot.filter(f => selectedFiles.has(f) && structPathMask.has(f)).length;
-                if (maskedSelected > 0) {
-                    console.log(`${YELLOW}${BOLD}⚠ ${maskedSelected} file(s) will appear in the struct with a DIFFERENT path (mask). Tokens and content come from the original files.${RESET}`);
+
+            console.log(
+                `${BOLD}Keys:${RESET} ↑/↓ navigate | Enter edit | ` +
+                `${MAGENTA}E${RESET} edit prompt | ${MAGENTA}P${RESET} parse | ${MAGENTA}R${RESET} ref | ` +
+                `${MAGENTA}F${RESET} files | ${GREEN}G${RESET} generate | ${BLUE}B/Esc${RESET} back`
+            );
+            console.log(`${MAGENTA}(Tip: press C in the browser for the full wizard with advanced options.)${RESET}`);
+        };
+
+        // The generic file-list sub-view (Space toggles, I imports,
+        // Enter/Esc back). This is the SAME behaviour as the old
+        // selected-files view - toggling here calls the SAME
+        // selectFile/deselectFile helpers used everywhere else.
+        const renderFileList = () => {
+            clearScreen();
+            const cols = getCols();
+            const maxRows = Math.max(3, getRows() - 8);
+
+            fileListSnapshot = [...selectedFiles].sort();
+
+            if (fileListCursor >= fileListSnapshot.length) {
+                fileListCursor = Math.max(0, fileListSnapshot.length - 1);
+            }
+            if (fileListCursor < fileListScrollOffset) fileListScrollOffset = fileListCursor;
+            if (fileListCursor >= fileListScrollOffset + maxRows) fileListScrollOffset = fileListCursor - maxRows + 1;
+            const maxScroll = Math.max(0, fileListSnapshot.length - maxRows);
+            if (fileListScrollOffset > maxScroll) fileListScrollOffset = maxScroll;
+            if (fileListScrollOffset < 0) fileListScrollOffset = 0;
+
+            console.log(`${BOLD}${GREEN}=== SELECTED FILES ===${RESET}`);
+            console.log(`${BOLD}${BLUE}Base directory:${RESET} ${YELLOW}${currentDirectory}${RESET}`);
+            console.log(`${BOLD}Files: ${fileListSnapshot.length} | Tokens: ${formatNumber(totalTokens)}${RESET}`);
+            if (parsedFiles.size > 0) {
+                console.log(`${MAGENTA}${parsedFiles.size} file(s) will be PARSED (filtered).${RESET}`);
+            }
+            if (referenceOnlyFiles.size > 0) {
+                console.log(`${YELLOW}${referenceOnlyFiles.size} file(s) marked REFERENCE-ONLY.${RESET}`);
+            }
+            console.log('─'.repeat(cols));
+            console.log(`${BOLD}Keys:${RESET} ↑/↓ navigate | PgUp/PgDn page | ${RED}Space${RESET} toggle | ${BLUE}I${RESET} imports | ${GREEN}Enter/Esc${RESET} back`);
+            console.log('─'.repeat(cols));
+
+            if (fileListSnapshot.length === 0) {
+                console.log(`${YELLOW}(no files selected - return with Esc and select some files)${RESET}`);
+            } else {
+                const slice = fileListSnapshot.slice(fileListScrollOffset, fileListScrollOffset + maxRows);
+                slice.forEach((file, index) => {
+                    const actualIdx = fileListScrollOffset + index;
+                    const isSelected = selectedFiles.has(file);
+                    const prefix = isSelected ? `${GREEN}[✔]${RESET}` : `${RED}[✗]${RESET}`;
+
+                    let tag = '';
+                    if (parsedFiles.has(file)) {
+                        tag = ` ${MAGENTA}[PARSED]${RESET}`;
+                    } else if (referenceOnlyFiles.has(file)) {
+                        tag = ` ${YELLOW}[REF-ONLY]${RESET}`;
+                    }
+
+                    const tokenCount = selectedTokenCounts.get(file) || 0;
+                    const tokenStr = isSelected
+                        ? `${BOLD}(${formatNumber(tokenCount)} tok)${RESET}`
+                        : `${MAGENTA}(excluded)${RESET}`;
+                    const number = String(actualIdx + 1).padStart(3, ' ');
+                    const line = `${prefix} ${number}. ${file} ${tokenStr}${tag}`;
+
+                    if (actualIdx === fileListCursor) {
+                        console.log(`${REVERSE}${line}${RESET}`);
+                    } else {
+                        console.log(line);
+                    }
+
+                    if (structPathMask.has(file)) {
+                        console.log(`        ${YELLOW}↳ path in struct:${RESET} ${GREEN}${structPathMask.get(file)}${RESET} ${MAGENTA}(masked - tokens/content from the original file)${RESET}`);
+                    }
+                });
+
+                if (fileListSnapshot.length > maxRows) {
+                    const page = Math.floor(fileListScrollOffset / maxRows) + 1;
+                    const totalPages = Math.ceil(fileListSnapshot.length / maxRows);
+                    console.log(`─ ${BOLD}${page}${RESET}/${totalPages} ${fileListSnapshot.length} items`);
                 }
             }
         };
 
-        return new Promise(resolve => {
-            const onListKeypress = async (key) => {
-                // ---------- navigation ----------
-                if (key === '\u001b[A') {
-                    if (cursor > 0) cursor--;
-                    renderList();
-                    return;
-                }
+        // The parse-file sub-view - list of JavaScript files available
+        // to be parsed. Enter on a row invokes the SAME runParserMenu()
+        // the wizard uses, so the resulting state is identical.
+        const renderParseFileList = () => {
+            clearScreen();
+            const cols = getCols();
+            const maxRows = Math.max(3, getRows() - 8);
 
-                if (key === '\u001b[B') {
-                    if (cursor < snapshot.length - 1) cursor++;
-                    renderList();
-                    return;
-                }
+            if (parseFileListCursor >= jsFiles.length) {
+                parseFileListCursor = Math.max(0, jsFiles.length - 1);
+            }
+            if (parseFileListCursor < parseFileListScrollOffset) parseFileListScrollOffset = parseFileListCursor;
+            if (parseFileListCursor >= parseFileListScrollOffset + maxRows) parseFileListScrollOffset = parseFileListCursor - maxRows + 1;
+            const maxScroll = Math.max(0, jsFiles.length - maxRows);
+            if (parseFileListScrollOffset > maxScroll) parseFileListScrollOffset = maxScroll;
+            if (parseFileListScrollOffset < 0) parseFileListScrollOffset = 0;
 
-                if (key === '\u001b[5~') {
-                    cursor = Math.max(0, cursor - getMaxRows());
-                    renderList();
-                    return;
-                }
+            console.log(`${BOLD}${GREEN}=== PARSE JS FILES WITH CODEPARSER ===${RESET}`);
+            console.log(`${BOLD}${BLUE}JavaScript files available for parsing: ${jsFiles.length}${RESET}`);
+            console.log(`${BOLD}${MAGENTA}Already parsed: ${parsedFiles.size}${RESET}`);
+            console.log('─'.repeat(cols));
+            console.log(`${BOLD}Keys:${RESET} ↑/↓ navigate | PgUp/PgDn page | ${GREEN}Enter${RESET} parse this file | ${YELLOW}X${RESET} un-parse | ${BLUE}Esc${RESET} back`);
+            console.log('─'.repeat(cols));
 
-                if (key === '\u001b[6~') {
-                    cursor = Math.min(snapshot.length - 1, cursor + getMaxRows());
-                    renderList();
-                    return;
-                }
+            if (jsFiles.length === 0) {
+                console.log(`${YELLOW}(no JavaScript files in the current selection - return with Esc and add some)${RESET}`);
+            } else {
+                const slice = jsFiles.slice(parseFileListScrollOffset, parseFileListScrollOffset + maxRows);
+                slice.forEach((file, index) => {
+                    const actualIdx = parseFileListScrollOffset + index;
+                    const isParsed = parsedFiles.has(file);
+                    const prefix = isParsed ? `${MAGENTA}[🔍]${RESET}` : `${GREEN}[✔]${RESET}`;
+                    const tag = isParsed ? `  ${MAGENTA}(already parsed)${RESET}` : '';
+                    const number = String(actualIdx + 1).padStart(3, ' ');
+                    const line = `${prefix} ${number}. ${file}${tag}`;
 
-                // ---------- toggle exclude/include under cursor ----------
-                // Reuses the SAME selectFile/deselectFile helpers used
-                // everywhere else - selection state, token totals, parsed
-                // cache and reference-only marks stay fully consistent.
-                if (key === ' ') {
-                    const file = snapshot[cursor];
-                    if (file) {
-                        if (selectedFiles.has(file)) {
-                            deselectFile(file);
-                        } else {
-                            await selectFile(file);
-                        }
+                    if (actualIdx === parseFileListCursor) {
+                        console.log(`${REVERSE}${line}${RESET}`);
+                    } else {
+                        console.log(line);
                     }
-                    renderList();
+                });
+
+                if (jsFiles.length > maxRows) {
+                    const page = Math.floor(parseFileListScrollOffset / maxRows) + 1;
+                    const totalPages = Math.ceil(jsFiles.length / maxRows);
+                    console.log(`─ ${BOLD}${page}${RESET}/${totalPages} ${jsFiles.length} items`);
+                }
+            }
+        };
+
+        // The reference-file sub-view - list of every selected file.
+        // Enter on a row toggles its reference-only mark using the
+        // SAME referenceOnlyFiles set the wizard uses.
+        const renderRefFileList = () => {
+            clearScreen();
+            const cols = getCols();
+            const maxRows = Math.max(3, getRows() - 8);
+
+            refFileListSnapshot = [...selectedFiles].sort();
+
+            if (refFileListCursor >= refFileListSnapshot.length) {
+                refFileListCursor = Math.max(0, refFileListSnapshot.length - 1);
+            }
+            if (refFileListCursor < refFileListScrollOffset) refFileListScrollOffset = refFileListCursor;
+            if (refFileListCursor >= refFileListScrollOffset + maxRows) refFileListScrollOffset = refFileListCursor - maxRows + 1;
+            const maxScroll = Math.max(0, refFileListSnapshot.length - maxRows);
+            if (refFileListScrollOffset > maxScroll) refFileListScrollOffset = maxScroll;
+            if (refFileListScrollOffset < 0) refFileListScrollOffset = 0;
+
+            console.log(`${BOLD}${GREEN}=== MARK FILES AS REFERENCE-ONLY ===${RESET}`);
+            console.log(`${BOLD}${BLUE}Selected files: ${refFileListSnapshot.length}${RESET}`);
+            console.log(`${BOLD}${YELLOW}Currently marked reference-only: ${referenceOnlyFiles.size}${RESET}`);
+            console.log('─'.repeat(cols));
+            console.log(`${BOLD}Keys:${RESET} ↑/↓ navigate | PgUp/PgDn page | ${RED}Space${RESET} toggle ref-only | ${GREEN}A${RESET} mark all | ${GREEN}N${RESET} clear all | ${BLUE}Esc${RESET} back`);
+            console.log('─'.repeat(cols));
+
+            if (refFileListSnapshot.length === 0) {
+                console.log(`${YELLOW}(no files selected - return with Esc and select some files)${RESET}`);
+            } else {
+                const slice = refFileListSnapshot.slice(refFileListScrollOffset, refFileListScrollOffset + maxRows);
+                slice.forEach((file, index) => {
+                    const actualIdx = refFileListScrollOffset + index;
+                    const isRef = referenceOnlyFiles.has(file);
+                    const prefix = isRef ? `${YELLOW}[ℹ️]${RESET}` : '[ ]';
+
+                    let extraTag = '';
+                    if (parsedFiles.has(file)) {
+                        extraTag = ` ${MAGENTA}[PARSED]${RESET}`;
+                    }
+
+                    const number = String(actualIdx + 1).padStart(3, ' ');
+                    const line = `${prefix} ${number}. ${file}${extraTag}`;
+
+                    if (actualIdx === refFileListCursor) {
+                        console.log(`${REVERSE}${line}${RESET}`);
+                    } else {
+                        console.log(line);
+                    }
+                });
+
+                if (refFileListSnapshot.length > maxRows) {
+                    const page = Math.floor(refFileListScrollOffset / maxRows) + 1;
+                    const totalPages = Math.ceil(refFileListSnapshot.length / maxRows);
+                    console.log(`─ ${BOLD}${page}${RESET}/${totalPages} ${refFileListSnapshot.length} items`);
+                }
+            }
+        };
+
+        // ------------------------------------------------------------
+        //  Parse ONE file via the shared runParserMenu() and store
+        //  the result in the shared parsedFiles map (with the token
+        //  count update identical to the wizard).
+        // ------------------------------------------------------------
+        const parseOneFile = async (filePath) => {
+            // Skip if already parsed in THIS session (matches wizard).
+            if (sessionParsedFiles.has(filePath) && parsedFiles.has(filePath)) {
+                return;
+            }
+
+            console.log(`\n${YELLOW}${'='.repeat(50)}${RESET}`);
+            console.log(`${YELLOW}=== Parsing: ${path.basename(filePath)} ===${RESET}`);
+            console.log(`${YELLOW}${'='.repeat(50)}${RESET}`);
+
+            const parseResult = await runParserMenu(filePath);
+
+            if (parseResult) {
+                const originalContent = await fs.readFile(filePath, 'utf8');
+                parsedFiles.set(filePath, {
+                    parsedContent: parseResult.content,
+                    originalSize: originalContent.length,
+                    parsedSize: parseResult.content.length,
+                    stats: parseResult.stats,
+                    notes: parseResult.notes,
+                    validation: parseResult.validation,
+                    selection: parseResult.selection,
+                });
+                sessionParsedFiles.add(filePath);
+
+                // Update the selected token count so the browser header,
+                // selected-files view and the wizard previews reflect
+                // the PARSED (filtered) size instead of the original
+                // on-disk size - IDENTICAL to the wizard behaviour.
+                const parsedTokenCount = Math.max(1, Math.round(parseResult.content.length / 4));
+                const previousTokenCount = selectedTokenCounts.get(filePath) || 0;
+                selectedTokenCounts.set(filePath, parsedTokenCount);
+                totalTokens += (parsedTokenCount - previousTokenCount);
+
+                // Keep filesToParse in sync so the row summary is right.
+                if (!filesToParse.includes(filePath)) filesToParse.push(filePath);
+
+                console.log(`\n${GREEN}✓ ${path.basename(filePath)} parsed successfully${RESET}`);
+            }
+        };
+
+        // Un-parse one file (restore original token count).
+        const unparseOneFile = (filePath) => {
+            const info = parsedFiles.get(filePath);
+            parsedFiles.delete(filePath);
+            sessionParsedFiles.delete(filePath);
+            filesToParse = filesToParse.filter(f => f !== filePath);
+
+            if (info && Number.isFinite(info.originalSize) && info.originalSize > 0) {
+                const originalTokenCount = Math.max(1, Math.round(info.originalSize / 4));
+                const currentTokenCount = selectedTokenCounts.get(filePath) || 0;
+                selectedTokenCounts.set(filePath, originalTokenCount);
+                totalTokens += (originalTokenCount - currentTokenCount);
+            }
+
+            if (parsedFiles.size === 0) {
+                parseChoice = 'no';
+                filesToParse = [];
+            }
+        };
+
+        // ------------------------------------------------------------
+        //  Generate from the flow view (the exact same options the
+        //  wizard would produce, using the values currently shown).
+        // ------------------------------------------------------------
+        const runGenerateFromFlow = async () => {
+            if (selectedFiles.size === 0) {
+                console.log(`\n${YELLOW}No files selected - nothing to generate.${RESET}`);
+                await new Promise(r => setTimeout(r, 800));
+                renderFlowConfig();
+                return;
+            }
+
+            process.stdin.removeListener('data', onFlowKey);
+            process.stdin.setRawMode(false);
+
+            console.log(`\n${GREEN}${BOLD}=== GENERATING STRUCT ===${RESET}\n`);
+            console.log(`Selected files:  ${selectedFiles.size}`);
+            console.log(`AI instructions: ${includeInstructions ? 'yes' : 'no'}`);
+            console.log(`Output format:   ${outputFormat}`);
+            console.log(`Deep-thinking:   ${deepthinkInstruction ? 'yes' : 'no'}`);
+            console.log(`Split:           ${splitEnabled ? 'yes' : 'no'}`);
+            console.log(`Parsed files:    ${parsedFiles.size}`);
+            console.log(`Reference-only:  ${referenceOnlyFiles.size}\n`);
+
+            await generateStruct([...selectedFiles], 'struct.txt', {
+                includeInstructions,
+                userDemand: promptText.trim(),
+                outputFormat,
+                parsedFiles,
+                referenceOnlyFiles,
+                deepthinkInstruction,
+                deepthinkBudget,
+                deepthinkStrategy,
+                deepthinkCustomStrategy,
+                splitEnabled,
+                splitMode,
+                splitTokensPerPart,
+                splitPartsCount,
+            });
+
+            // Serialize only the parser SELECTIONS - the actual parsed
+            // content is regenerated from disk when the save is loaded.
+            const parsedState = {};
+            for (const [filePath, info] of parsedFiles.entries()) {
+                parsedState[filePath] = { selection: info.selection || null };
+            }
+
+            await saveLastState({
+                version: 1,
+                files: [...selectedFiles],
+                includeInstructions,
+                userDemand: promptText.trim(),
+                outputFormat,
+                parsed: parsedState,
+                referenceOnly: [...referenceOnlyFiles],
+                deepthinkInstruction,
+                deepthinkBudget,
+                deepthinkStrategy,
+                deepthinkCustomStrategy,
+                splitEnabled,
+                splitMode,
+                splitTokensPerPart,
+                splitPartsCount,
+            });
+
+            // Remember the prompt across invocations.
+            if (promptText) lastPromptText = promptText;
+
+            cleanupAndExit(0);
+        };
+
+        // ------------------------------------------------------------
+        //  Key handlers
+        // ------------------------------------------------------------
+        return new Promise(resolve => {
+            // --- Generic file list sub-view key handler ---
+            const onFileListKey = async (key) => {
+                const maxRows = Math.max(3, getRows() - 8);
+
+                if (key === '\u001b[A') {
+                    if (fileListCursor > 0) fileListCursor--;
+                    renderFileList();
+                    return;
+                }
+                if (key === '\u001b[B') {
+                    if (fileListCursor < fileListSnapshot.length - 1) fileListCursor++;
+                    renderFileList();
+                    return;
+                }
+                if (key === '\u001b[5~') {
+                    fileListCursor = Math.max(0, fileListCursor - maxRows);
+                    renderFileList();
+                    return;
+                }
+                if (key === '\u001b[6~') {
+                    fileListCursor = Math.min(fileListSnapshot.length - 1, fileListCursor + maxRows);
+                    renderFileList();
                     return;
                 }
 
-                // ---------- select with imports for all selected files ----------
+                if (key === ' ') {
+                    const file = fileListSnapshot[fileListCursor];
+                    if (file) {
+                        if (selectedFiles.has(file)) deselectFile(file);
+                        else await selectFile(file);
+                    }
+                    renderFileList();
+                    return;
+                }
+
                 if (key === 'I') {
                     if (selectedFiles.size === 0) {
-                        renderList();
+                        renderFileList();
                         return;
                     }
 
-                    process.stdin.removeListener('data', onListKeypress);
+                    process.stdin.removeListener('data', onFileListKey);
                     process.stdin.setRawMode(false);
 
-                    console.log(`\n${YELLOW}${BOLD}=== SELECT WITH IMPORTS (ALL SELECTED FILES) ===${RESET}`);
-                    console.log(`Files selected: ${selectedFiles.size}`);
-                    console.log(`Selects every file AND every file it imports (recursively).`);
-                    console.log(`Depth 1 = direct imports only. Press Enter for default (1).`);
-                    console.log(`Type "all" for the full import graph (unlimited depth).\n`);
-
+                    console.log(`\n${YELLOW}=== SELECT WITH IMPORTS (ALL SELECTED FILES) ===${RESET}`);
                     const depthAnswer = await askQuestion('Import depth (default 1, or "all"):');
 
                     let maxDepth = 1;
                     const trimmedDepth = depthAnswer.trim().toLowerCase();
-
                     if (trimmedDepth === 'all') {
                         maxDepth = Infinity;
                     } else if (trimmedDepth !== '') {
-                        const parsed = parseInt(trimmedDepth, 10);
-                        if (!isNaN(parsed) && parsed >= 0) {
-                            maxDepth = parsed;
-                        }
+                        const p = parseInt(trimmedDepth, 10);
+                        if (!isNaN(p) && p >= 0) maxDepth = p;
                     }
 
-                    const depthLabel = maxDepth === Infinity ? 'all' : String(maxDepth);
-                    console.log(`\nCollecting imports for ${selectedFiles.size} file(s) (depth: ${depthLabel})...`);
-
+                    const filesToExpand = [...selectedFiles];
                     let totalFound = 0;
                     let newlySelected = 0;
-                    const newSnapshotFiles = [];
-                    const filesToExpand = [...selectedFiles];
 
                     for (const filePath of filesToExpand) {
                         if (!isJavaScriptFile(filePath)) continue;
-
-                        let importedFiles = [];
                         try {
-                            importedFiles = await collectImportedFiles(filePath, maxDepth);
-                        } catch (err) {
-                            console.log(`${RED}Error collecting imports for ${path.basename(filePath)}: ${err.message}${RESET}`);
-                            continue;
-                        }
-
-                        totalFound += importedFiles.length;
-
-                        for (const importedFile of importedFiles) {
-                            if (!selectedFiles.has(importedFile)) {
-                                await selectFile(importedFile);
-                                if (!snapshot.includes(importedFile)) {
-                                    newSnapshotFiles.push(importedFile);
+                            const importedFiles = await collectImportedFiles(filePath, maxDepth);
+                            totalFound += importedFiles.length;
+                            for (const f of importedFiles) {
+                                if (!selectedFiles.has(f)) {
+                                    await selectFile(f);
+                                    newlySelected++;
                                 }
-                                newlySelected++;
                             }
+                        } catch (err) {
+                            console.log(`${RED}Error: ${err.message}${RESET}`);
                         }
                     }
 
-                    // Add newly imported files to the snapshot so they
-                    // appear in the list (they were not present when the
-                    // view opened).
-                    if (newSnapshotFiles.length > 0) {
-                        snapshot.push(...newSnapshotFiles);
-                    }
-
-                    console.log(
-                        `${GREEN}✓ Found ${totalFound} import file(s), ` +
-                        `added ${newlySelected} new selection(s).${RESET}`
-                    );
+                    console.log(`${GREEN}✓ Found ${totalFound} import file(s), added ${newlySelected} new selection(s).${RESET}`);
                     await askQuestion('Press Enter to return...');
 
                     process.stdin.setRawMode(true);
                     process.stdin.resume();
-                    process.stdin.on('data', onListKeypress);
-                    renderList();
+                    process.stdin.on('data', onFileListKey);
+                    renderFileList();
                     return;
                 }
 
-                // ---------- return to the file browser ----------
                 if (
                     key === '\r' || key === '\n' || key === '\u001b' ||
                     key === 'b' || key === 'B' ||
                     key === 'q' || key === 'Q' ||
                     key === 'l' || key === 'L'
                 ) {
-                    process.stdin.removeListener('data', onListKeypress);
-                    resolve();
+                    inFileList = false;
+                    process.stdin.removeListener('data', onFileListKey);
+                    process.stdin.on('data', onFlowKey);
+                    focusedRow = 'files';
+                    renderFlowConfig();
                     return;
                 }
 
@@ -5346,11 +5866,385 @@ async function interactiveMode(initialState = null) {
                 }
             };
 
-            process.stdin.on('data', onListKeypress);
-            renderList();
+            // --- Parse-file sub-view key handler ---
+            const onParseFileListKey = async (key) => {
+                const maxRows = Math.max(3, getRows() - 8);
+
+                if (key === '\u001b[A') {
+                    if (parseFileListCursor > 0) parseFileListCursor--;
+                    renderParseFileList();
+                    return;
+                }
+                if (key === '\u001b[B') {
+                    if (parseFileListCursor < jsFiles.length - 1) parseFileListCursor++;
+                    renderParseFileList();
+                    return;
+                }
+                if (key === '\u001b[5~') {
+                    parseFileListCursor = Math.max(0, parseFileListCursor - maxRows);
+                    renderParseFileList();
+                    return;
+                }
+                if (key === '\u001b[6~') {
+                    parseFileListCursor = Math.min(jsFiles.length - 1, parseFileListCursor + maxRows);
+                    renderParseFileList();
+                    return;
+                }
+
+                if (key === '\r' || key === '\n') {
+                    const file = jsFiles[parseFileListCursor];
+                    if (file) {
+                        process.stdin.removeListener('data', onParseFileListKey);
+                        process.stdin.setRawMode(false);
+
+                        await parseOneFile(file);
+
+                        await askQuestion('Press Enter to return...');
+                        process.stdin.setRawMode(true);
+                        process.stdin.resume();
+                        process.stdin.on('data', onParseFileListKey);
+                        renderParseFileList();
+                    }
+                    return;
+                }
+
+                if (key === 'x' || key === 'X') {
+                    const file = jsFiles[parseFileListCursor];
+                    if (file && parsedFiles.has(file)) {
+                        unparseOneFile(file);
+                        renderParseFileList();
+                    }
+                    return;
+                }
+
+                if (key === '\u001b' || key === 'b' || key === 'B' || key === 'q' || key === 'Q') {
+                    inParseFileList = false;
+                    process.stdin.removeListener('data', onParseFileListKey);
+                    process.stdin.on('data', onFlowKey);
+                    focusedRow = 'parse-files';
+                    renderFlowConfig();
+                    return;
+                }
+
+                if (key === '\u0003') {
+                    cleanupAndExit(0);
+                }
+            };
+
+            // --- Reference-file sub-view key handler ---
+            const onRefFileListKey = async (key) => {
+                const maxRows = Math.max(3, getRows() - 8);
+
+                if (key === '\u001b[A') {
+                    if (refFileListCursor > 0) refFileListCursor--;
+                    renderRefFileList();
+                    return;
+                }
+                if (key === '\u001b[B') {
+                    if (refFileListCursor < refFileListSnapshot.length - 1) refFileListCursor++;
+                    renderRefFileList();
+                    return;
+                }
+                if (key === '\u001b[5~') {
+                    refFileListCursor = Math.max(0, refFileListCursor - maxRows);
+                    renderRefFileList();
+                    return;
+                }
+                if (key === '\u001b[6~') {
+                    refFileListCursor = Math.min(refFileListSnapshot.length - 1, refFileListCursor + maxRows);
+                    renderRefFileList();
+                    return;
+                }
+
+                if (key === ' ') {
+                    const file = refFileListSnapshot[refFileListCursor];
+                    if (file) {
+                        if (referenceOnlyFiles.has(file)) {
+                            referenceOnlyFiles.delete(file);
+                            sessionRefFiles.delete(file);
+                            filesToMarkRef = filesToMarkRef.filter(f => f !== file);
+                        } else {
+                            referenceOnlyFiles.add(file);
+                            sessionRefFiles.add(file);
+                            if (!filesToMarkRef.includes(file)) filesToMarkRef.push(file);
+                        }
+                        if (referenceOnlyFiles.size === 0) {
+                            refChoice = 'no';
+                            filesToMarkRef = [];
+                        }
+                    }
+                    renderRefFileList();
+                    return;
+                }
+
+                if (key === 'a' || key === 'A') {
+                    for (const file of refFileListSnapshot) {
+                        if (!referenceOnlyFiles.has(file)) {
+                            referenceOnlyFiles.add(file);
+                            sessionRefFiles.add(file);
+                            if (!filesToMarkRef.includes(file)) filesToMarkRef.push(file);
+                        }
+                    }
+                    if (filesToMarkRef.length > 0) refChoice = 'yes';
+                    renderRefFileList();
+                    return;
+                }
+
+                if (key === 'n' || key === 'N') {
+                    for (const file of refFileListSnapshot) {
+                        referenceOnlyFiles.delete(file);
+                        sessionRefFiles.delete(file);
+                    }
+                    filesToMarkRef = [];
+                    refChoice = 'no';
+                    renderRefFileList();
+                    return;
+                }
+
+                if (key === '\r' || key === '\n' || key === '\u001b' || key === 'b' || key === 'B' || key === 'q' || key === 'Q') {
+                    inRefFileList = false;
+                    process.stdin.removeListener('data', onRefFileListKey);
+                    process.stdin.on('data', onFlowKey);
+                    focusedRow = 'ref-files';
+                    renderFlowConfig();
+                    return;
+                }
+
+                if (key === '\u0003') {
+                    cleanupAndExit(0);
+                }
+            };
+
+            // --- Main flow-config key handler ---
+            const onFlowKey = async (key) => {
+                const rowList = getRowsList();
+                const currentIdx = rowList.indexOf(focusedRow);
+
+                // ---------- Navigation ----------
+                if (key === '\u001b[A') {
+                    if (currentIdx > 0) focusedRow = rowList[currentIdx - 1];
+                    renderFlowConfig();
+                    return;
+                }
+                if (key === '\u001b[B') {
+                    if (currentIdx < rowList.length - 1) focusedRow = rowList[currentIdx + 1];
+                    renderFlowConfig();
+                    return;
+                }
+
+                // ---------- Enter: activate the focused row ----------
+                if (key === '\r' || key === '\n') {
+                    if (focusedRow === 'prompt') {
+                        process.stdin.removeListener('data', onFlowKey);
+                        const editResult = await openTextEditor(promptText, 'USER REQUEST');
+                        if (editResult.type === 'save' || typeof editResult.value === 'string') {
+                            promptText = editResult.value;
+                            lastPromptText = promptText;
+                        }
+                        process.stdin.setRawMode(true);
+                        process.stdin.resume();
+                        process.stdin.on('data', onFlowKey);
+                        renderFlowConfig();
+                        return;
+                    }
+
+                    if (focusedRow === 'ai') {
+                        includeInstructions = !includeInstructions;
+                        renderFlowConfig();
+                        return;
+                    }
+
+                    if (focusedRow === 'format') {
+                        if (outputFormat === 'tagged') outputFormat = 'full';
+                        else if (outputFormat === 'full') outputFormat = 'both';
+                        else if (outputFormat === 'both') outputFormat = 'codeonly';
+                        else outputFormat = 'tagged';
+                        renderFlowConfig();
+                        return;
+                    }
+
+                    if (focusedRow === 'deepthink') {
+                        deepthinkInstruction = !deepthinkInstruction;
+                        if (!deepthinkInstruction) {
+                            deepthinkBudget = 4000;
+                            deepthinkStrategy = 'auto';
+                            deepthinkCustomStrategy = '';
+                        }
+                        renderFlowConfig();
+                        return;
+                    }
+
+                    if (focusedRow === 'split') {
+                        splitEnabled = !splitEnabled;
+                        if (!splitEnabled) {
+                            splitMode = 'tokens';
+                            splitTokensPerPart = 30000;
+                            splitPartsCount = 5;
+                        }
+                        renderFlowConfig();
+                        return;
+                    }
+
+                    if (focusedRow === 'parse') {
+                        // Toggle the whole parse step on/off. Turning it
+                        // off clears all parsed files (matching the wizard
+                        // where parseChoice=no -> no parsed files).
+                        if (parseChoice === 'yes') {
+                            // Un-parse every file this view parsed.
+                            for (const f of [...sessionParsedFiles]) {
+                                unparseOneFile(f);
+                            }
+                            parseChoice = 'no';
+                            filesToParse = [];
+                        } else {
+                            // Just enable the step - the parse-files row
+                            // appears next so the user can pick files.
+                            parseChoice = 'yes';
+                        }
+                        renderFlowConfig();
+                        return;
+                    }
+
+                    if (focusedRow === 'parse-files') {
+                        inParseFileList = true;
+                        parseFileListCursor = 0;
+                        parseFileListScrollOffset = 0;
+                        process.stdin.removeListener('data', onFlowKey);
+                        process.stdin.on('data', onParseFileListKey);
+                        renderParseFileList();
+                        return;
+                    }
+
+                    if (focusedRow === 'ref') {
+                        refChoice = refChoice === 'yes' ? 'no' : 'yes';
+                        if (refChoice === 'no') {
+                            // Clear every mark this view added.
+                            for (const f of [...sessionRefFiles]) {
+                                referenceOnlyFiles.delete(f);
+                            }
+                            sessionRefFiles.clear();
+                            filesToMarkRef = [];
+                        }
+                        renderFlowConfig();
+                        return;
+                    }
+
+                    if (focusedRow === 'ref-files') {
+                        inRefFileList = true;
+                        refFileListSnapshot = [...selectedFiles].sort();
+                        refFileListCursor = 0;
+                        refFileListScrollOffset = 0;
+                        process.stdin.removeListener('data', onFlowKey);
+                        process.stdin.on('data', onRefFileListKey);
+                        renderRefFileList();
+                        return;
+                    }
+
+                    if (focusedRow === 'files') {
+                        inFileList = true;
+                        fileListSnapshot = [...selectedFiles].sort();
+                        fileListCursor = 0;
+                        fileListScrollOffset = 0;
+                        process.stdin.removeListener('data', onFlowKey);
+                        process.stdin.on('data', onFileListKey);
+                        renderFileList();
+                        return;
+                    }
+
+                    if (focusedRow === 'generate') {
+                        await runGenerateFromFlow();
+                        return;
+                    }
+
+                    return;
+                }
+
+                // ---------- E: edit the prompt directly ----------
+                if (key === 'e' || key === 'E') {
+                    process.stdin.removeListener('data', onFlowKey);
+                    const editResult = await openTextEditor(promptText, 'USER REQUEST');
+                    if (editResult.type === 'save' || typeof editResult.value === 'string') {
+                        promptText = editResult.value;
+                        lastPromptText = promptText;
+                    }
+                    process.stdin.setRawMode(true);
+                    process.stdin.resume();
+                    process.stdin.on('data', onFlowKey);
+                    renderFlowConfig();
+                    return;
+                }
+
+                // ---------- P: jump to the parse-file sub-view ----------
+                if (key === 'p' || key === 'P') {
+                    if (jsFiles.length === 0) {
+                        renderFlowConfig();
+                        return;
+                    }
+                    // Automatically enable parse if it isn't yet.
+                    if (parseChoice !== 'yes') {
+                        parseChoice = 'yes';
+                    }
+                    inParseFileList = true;
+                    parseFileListCursor = 0;
+                    parseFileListScrollOffset = 0;
+                    process.stdin.removeListener('data', onFlowKey);
+                    process.stdin.on('data', onParseFileListKey);
+                    renderParseFileList();
+                    return;
+                }
+
+                // ---------- R: jump to the reference-file sub-view ----------
+                if (key === 'r' || key === 'R') {
+                    if (selectedFiles.size === 0) {
+                        renderFlowConfig();
+                        return;
+                    }
+                    inRefFileList = true;
+                    refFileListSnapshot = [...selectedFiles].sort();
+                    refFileListCursor = 0;
+                    refFileListScrollOffset = 0;
+                    process.stdin.removeListener('data', onFlowKey);
+                    process.stdin.on('data', onRefFileListKey);
+                    renderRefFileList();
+                    return;
+                }
+
+                // ---------- F: jump to the file list ----------
+                if (key === 'f' || key === 'F') {
+                    inFileList = true;
+                    fileListSnapshot = [...selectedFiles].sort();
+                    fileListCursor = 0;
+                    fileListScrollOffset = 0;
+                    process.stdin.removeListener('data', onFlowKey);
+                    process.stdin.on('data', onFileListKey);
+                    renderFileList();
+                    return;
+                }
+
+                // ---------- G: generate right now ----------
+                if (key === 'g' || key === 'G') {
+                    await runGenerateFromFlow();
+                    return;
+                }
+
+                // ---------- B / Esc: back to the browser ----------
+                if (key === 'b' || key === 'B' || key === '\u001b') {
+                    process.stdin.removeListener('data', onFlowKey);
+                    resolve();
+                    return;
+                }
+
+                // ---------- Ctrl+C: quit ----------
+                if (key === '\u0003') {
+                    cleanupAndExit(0);
+                }
+            };
+
+            process.stdin.on('data', onFlowKey);
+            renderFlowConfig();
         }).then(() => {
-            // Restore browser key handler and redraw - exactly like
-            // the existing find/imports handlers do when they return.
+            // Restore the browser key handler and redraw - exactly
+            // like the existing find/imports handlers do on return.
             process.stdin.setRawMode(true);
             process.stdin.resume();
             process.stdin.on('data', onKeypress);
@@ -5400,6 +6294,7 @@ async function interactiveMode(initialState = null) {
             const marker = b.isCurrent ? ` ${GREEN}(current)${RESET}` : '';
             console.log(`  ${i + 1}. ${b.name}${marker}`);
         });
+
         const branchChoice = await askQuestion(`\nSelect branch (1-${branches.length}, empty to cancel):`);
         if (!branchChoice || branchChoice.trim() === '') return;
         const branchIdx = parseInt(branchChoice, 10);
@@ -6096,7 +6991,9 @@ async function interactiveMode(initialState = null) {
         }
 
         if (key === 'l' || key === 'L') {
-            // NEW: show a clean preview of all currently selected files.
+            // FLOW CONFIGURATION view - the prompt is the main focus
+            // and every flow option (including parse & reference-only
+            // selection) is editable below it.
             await showSelectedFilesList();
             return;
         }
