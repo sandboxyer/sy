@@ -36,6 +36,7 @@ import http from 'http';
 import os from 'os';
 import net from 'net';
 import crypto from 'crypto';
+import readline from 'readline';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 
@@ -255,6 +256,762 @@ function viewGlobalResults(typeFilter, color) {
     console.log(`Server types: ${Object.entries(serverCounts).map(([name, count]) =>
         `${serverTypeColor(c, name)}${name}${c.reset} x${count}`).join(', ')}  ` +
         '(C = native SyDB.c, NODEJS = JS_SyDB.js, UNKNOWN = not identified / saved by an older version)');
+}
+
+// ==================== INTERACTIVE RESULT VIEWER (--view on a terminal) ====================
+// Same table and colors as viewGlobalResults, plus: frozen header (always visible while scrolling), pagination,
+// a complete readline command prompt, a "clearall" command (with warning + confirmation) and a configurable
+// auto refresh ("auto"). It always opens on a terminal, even with no saved results yet (empty table, waiting for
+// results). Non-interactive output (pipes, redirects) keeps using viewGlobalResults.
+
+function viewGlobalResultsInteractive(typeFilter, color) {
+    return new Promise((resolve) => {
+        const c = makePalette(color);
+        const out = process.stdout;
+        const PHASE_ORDER = ['BASELINE', 'INSERT', 'READ', 'MIXED'];
+        const PHASE_WIDTH = 8;
+        const SEP = ' │ ';
+        const SORT_KEYS = ['date', 'type', 'server', 'iter', 'verdict', 'time', 'baseline', 'insert', 'read', 'mixed', 'passed', 'failed'];
+        const SERVERS = ['C', 'NODEJS', 'REDIS', 'UNKNOWN'];
+        const VERDICTS = ['PASS', 'WARNINGS', 'FAIL'];
+        const COMMANDS = ['next', 'prev', 'first', 'last', 'goto', 'size', 'type', 'server', 'verdict', 'find', 'sort',
+            'detail', 'refresh', 'auto', 'clearall', 'reset', 'help', 'quit'];
+        const AUTO_MIN_SECONDS = 2;
+        const AUTO_MAX_SECONDS = 3600;
+        const AUTO_DEFAULT_SECONDS = 5;
+
+        const phaseOf = (record, name) => (record.phases ? record.phases.find((p) => p.phase === name) : undefined);
+        const rpsText = (value) => throughputFormat(Math.round(Number(value) || 0));
+        const verdictTextOf = (record) => (record.verdict === 'PASS_WITH_WARNINGS'
+            ? 'WARNINGS' : String(record.verdict).replace(/_/g, ' ').slice(0, 8));
+        const formatDuration = (ms) => {
+            const total = Number(ms) || 0;
+            if (total < 1000) return `${total}ms`;
+            const sec = total / 1000;
+            if (sec < 60) return `${sec.toFixed(1)}s`;
+            const minutes = Math.floor(sec / 60);
+            if (minutes < 60) return `${minutes}m ${String(Math.floor(sec % 60)).padStart(2, '0')}s`;
+            return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, '0')}m`;
+        };
+
+        // ---------- table pieces (same layout and colors as viewGlobalResults) ----------
+        const infoHeader = ['#'.padStart(4), 'DATE'.padEnd(16), 'TYPE'.padEnd(6), 'SERVER'.padEnd(7),
+            'ITER'.padStart(4), 'VERDICT'.padEnd(8), 'TIME'.padStart(8)].join(' ');
+        const phaseHeader = PHASE_ORDER.map((name) => name.padStart(PHASE_WIDTH)).join(' ');
+        const resultHeader = ['PASSED'.padStart(9), 'FAILED'.padStart(6)].join(' ');
+        const phaseTitle = 'REQ/S PER STEP';
+        const phaseTitleCentered = phaseTitle.padStart(Math.floor((phaseHeader.length + phaseTitle.length) / 2)).padEnd(phaseHeader.length);
+        const tableSeparator = `${c.cyan}${'─'.repeat(infoHeader.length)}─┼─${'─'.repeat(phaseHeader.length)}─┼─${'─'.repeat(resultHeader.length)}${c.reset}`;
+
+        const rowLine = (record, index) => {
+            const color2 = record.verdict === 'PASS' ? c.green : (record.verdict === 'PASS_WITH_WARNINGS' ? c.yellow : c.red);
+            const verdictText = verdictTextOf(record);
+            const recordServerType = serverTypeOfRecord(record);
+            const phaseCells = PHASE_ORDER.map((name) => {
+                const p = phaseOf(record, name);
+                if (!p) return '-'.padStart(PHASE_WIDTH);
+                return `${p.failed > 0 ? c.yellow : c.green}${rpsText(p.requestsPerSecond).padStart(PHASE_WIDTH)}${c.reset}`;
+            }).join(' ');
+            const failedText = String(record.failed === undefined ? '-' : record.failed).padStart(6);
+            return (
+                String(index + 1).padStart(4) + ' ' +
+                String(record.savedAt).replace('T', ' ').slice(0, 16).padEnd(16) + ' ' +
+                String(record.type).padEnd(6) + ' ' +
+                `${serverTypeColor(c, recordServerType)}${recordServerType.slice(0, 7).padEnd(7)}${c.reset}` + ' ' +
+                String(record.iteration).padStart(4) + ' ' +
+                `${color2}${verdictText.padEnd(8)}${c.reset}` + ' ' +
+                formatDuration(record.durationMs).padStart(8) +
+                SEP + phaseCells + SEP +
+                `${record.passed}/${record.total}`.padStart(9) + ' ' +
+                `${record.failed > 0 ? c.red : ''}${failedText}${record.failed > 0 ? c.reset : ''}`
+            );
+        };
+
+        const statLines = (records) => {
+            const statCells = (pick) => PHASE_ORDER.map((name) => {
+                const values = records.map((record) => phaseOf(record, name)).filter(Boolean).map((p) => Number(p.requestsPerSecond) || 0);
+                if (values.length === 0) return '-'.padStart(PHASE_WIDTH);
+                return `${c.bold}${rpsText(pick(values)).padStart(PHASE_WIDTH)}${c.reset}`;
+            }).join(' ');
+            const blank = ' '.repeat(resultHeader.length);
+            return [
+                tableSeparator,
+                `${c.bold}${'AVG'.padStart(infoHeader.length)}${c.reset}${SEP}` +
+                    `${statCells((values) => values.reduce((a, b) => a + b, 0) / values.length)}${SEP}${blank}`,
+                `${c.bold}${'BEST'.padStart(infoHeader.length)}${c.reset}${SEP}` +
+                    `${statCells((values) => Math.max(...values))}${SEP}${blank}`
+            ];
+        };
+
+        // Truncates a line to the terminal width without cutting ANSI color sequences
+        const fit = (text, width) => {
+            let visible = 0;
+            let result = '';
+            let i = 0;
+            while (i < text.length) {
+                if (text[i] === '\x1b') {
+                    const match = /^\x1b\[[0-9;]*m/.exec(text.slice(i, i + 24));
+                    if (match) {
+                        result += match[0];
+                        i += match[0].length;
+                        continue;
+                    }
+                }
+                if (visible >= width) return result + c.reset;
+                result += text[i];
+                visible++;
+                i++;
+            }
+            return result;
+        };
+
+        // ---------- state ----------
+        const rpsValue = (name) => (record) => {
+            const p = phaseOf(record, name);
+            return p ? (Number(p.requestsPerSecond) || 0) : -1;
+        };
+        const SORT_VALUE = {
+            date: (r) => String(r.savedAt),
+            type: (r) => String(r.type),
+            server: (r) => serverTypeOfRecord(r),
+            iter: (r) => Number(r.iteration) || 0,
+            verdict: (r) => verdictTextOf(r),
+            time: (r) => Number(r.durationMs) || 0,
+            baseline: rpsValue('BASELINE'),
+            insert: rpsValue('INSERT'),
+            read: rpsValue('READ'),
+            mixed: rpsValue('MIXED'),
+            passed: (r) => Number(r.passed) || 0,
+            failed: (r) => Number(r.failed) || 0
+        };
+
+        const state = {
+            all: [],
+            list: [],
+            type: typeFilter || null,
+            server: null,
+            verdict: null,
+            search: '',
+            sortKey: 'date',
+            sortDir: 'asc',
+            page: 0,
+            pageSize: 0, // 0 = fit the terminal
+            lastPageSize: 0,
+            offset: 0,
+            scroll: 0,
+            toEnd: true,
+            overlay: null,
+            message: '',
+            auto: 0, // auto refresh interval in seconds, 0 = disabled
+            autoLast: AUTO_DEFAULT_SECONDS,
+            autoTimer: null
+        };
+        let closed = false;
+        let rl = null;
+
+        const load = () => {
+            state.all = listGlobalResults(null);
+        };
+
+        const apply = () => {
+            const needle = state.search.toLowerCase();
+            const list = state.all.filter((record) => {
+                if (state.type && record.type !== state.type) return false;
+                if (state.server && serverTypeOfRecord(record).toUpperCase() !== state.server) return false;
+                if (state.verdict && verdictTextOf(record).toUpperCase() !== state.verdict) return false;
+                if (needle) {
+                    const haystack = [record.savedAt, record.type, serverTypeOfRecord(record), verdictTextOf(record)].join(' ').toLowerCase();
+                    if (!haystack.includes(needle)) return false;
+                }
+                return true;
+            });
+            const value = SORT_VALUE[state.sortKey];
+            const sign = state.sortDir === 'desc' ? -1 : 1;
+            list.sort((a, b) => {
+                const x = value(a);
+                const y = value(b);
+                return (x < y ? -1 : (x > y ? 1 : 0)) * sign;
+            });
+            state.list = list;
+        };
+
+        // Text shown when the table has no rows: either nothing saved yet, or everything is filtered out
+        const emptyText = () => (state.all.length === 0
+            ? 'No saved results yet - waiting for results (auto S = refresh automatically, r = reload, run a test with --long)'
+            : 'No results match the current filters (use "reset" to clear them)');
+
+        const refilter = () => {
+            apply();
+            state.toEnd = true;
+            state.offset = 0;
+            if (state.list.length === 0) state.message = emptyText();
+        };
+
+        // ---------- layout ----------
+        const layout = () => {
+            const rows = Math.max(12, out.rows || 24);
+            const cols = Math.max(40, out.columns || 80);
+            const statsHeight = state.list.some((r) => r.phases) ? 3 : 0;
+            const listVh = Math.max(3, rows - 5 - statsHeight - 2 - 1);
+            const overlayVh = Math.max(3, rows - 2 - 2 - 1);
+            return {
+                rows,
+                cols,
+                statsHeight,
+                vh: state.overlay ? overlayVh : listVh,
+                pageSize: state.pageSize > 0 ? state.pageSize : listVh
+            };
+        };
+
+        const pagesFor = (pageSize) => Math.max(1, Math.ceil(state.list.length / pageSize));
+
+        // ---------- detail / help / confirmation overlays ----------
+        const detailLines = (record, index) => {
+            const serverType = serverTypeOfRecord(record);
+            const verdictColor = record.verdict === 'PASS' ? c.green : (record.verdict === 'PASS_WITH_WARNINGS' ? c.yellow : c.red);
+            const lines = [
+                `${c.bold}Result #${index + 1}${c.reset}`,
+                `  Date:      ${record.savedAt}`,
+                `  Type:      ${record.type}   (iteration ${record.iteration})`,
+                `  Server:    ${serverTypeColor(c, serverType)}${serverType}${c.reset}` +
+                    `${record.serverImplementation ? ` - ${record.serverImplementation}` : ''}`,
+                `  Verdict:   ${verdictColor}${verdictTextOf(record)}${c.reset}`,
+                `  Duration:  ${formatDuration(record.durationMs)}`,
+                `  Steps:     ${record.passed}/${record.total} passed, ${record.failed} failed`,
+                `  File:      ${record.file || '-'}`
+            ];
+
+            const throughput = record.report && record.report.throughput && Array.isArray(record.report.throughput.phases)
+                ? record.report.throughput.phases : (record.phases || null);
+            if (throughput && throughput.length > 0) {
+                lines.push('');
+                lines.push(`${c.bold}Throughput${c.reset}`);
+                for (const p of throughput) {
+                    const latency = p.latencyMs
+                        ? `  avg ${p.latencyMs.avg} ms  p95 ${p.latencyMs.p95} ms  p99 ${p.latencyMs.p99} ms` : '';
+                    lines.push(`  ${String(p.phase).padEnd(9)} ${throughputFormat(p.requestsPerSecond).padStart(12)} req/s` +
+                        `  failed ${throughputFormat(p.failed || 0)}${latency}`);
+                }
+            }
+
+            const levels = record.report && record.report.summary && Array.isArray(record.report.summary.levels)
+                ? record.report.summary.levels : null;
+            if (levels && levels.length > 0) {
+                lines.push('');
+                lines.push(`${c.bold}Levels${c.reset}`);
+                for (const level of levels) {
+                    lines.push(`  Level ${level.level} ${String(level.name).padEnd(14)} ${level.passed}/${level.total} passed, ` +
+                        `${level.failed} failed, ${level.warned} warn, ${level.skipped} skip (${formatDuration(level.durationMs)})`);
+                }
+            }
+            return lines;
+        };
+
+        const confirmLines = (records) => {
+            const counts = {};
+            for (const record of records) counts[record.type] = (counts[record.type] || 0) + 1;
+            const byType = Object.entries(counts).map(([name, count]) => `${name} x${count}`).join(', ');
+            return [
+                `${c.red}${c.bold}WARNING - THIS ACTION CANNOT BE UNDONE${c.reset}`,
+                '',
+                `  This will permanently DELETE ${c.bold}${records.length}${c.reset} saved result file(s) from:`,
+                `  ${globalResultsDir()}`,
+                '',
+                `  By type: ${byType}`,
+                '  Filters do not matter: ALL saved results are removed, not only the rows currently visible.',
+                '',
+                `${c.yellow}  Type ${c.bold}yes${c.reset}${c.yellow} and press Enter to confirm. Anything else (or just Enter) cancels.${c.reset}`
+            ];
+        };
+
+        const HELP_LINES = [
+            `${c.bold}Navigation${c.reset}`,
+            '  n / next / Enter       next page                p / prev      previous page',
+            '  f / first              first page               l / last      last page',
+            '  g N / goto N           go to page N             PgUp / PgDn   previous / next page',
+            '  Up / Down              scroll one row (flips to the previous / next page at the edges)',
+            '',
+            `${c.bold}Page size${c.reset}`,
+            '  size N                 show N rows per page (rows beyond the screen scroll under the frozen header)',
+            '  size auto              fit the page to the terminal height (default)',
+            '',
+            `${c.bold}Filters (combine freely)${c.reset}`,
+            '  type TYPE              reqs, level1, level2, level3, all   ("type any" clears)',
+            '  server NAME            c, nodejs, redis, unknown           ("server any" clears)',
+            '  verdict NAME           pass, warnings, fail                ("verdict any" clears)',
+            '  find TEXT              text found in date / type / server / verdict ("find" clears)',
+            '  reset                  clear every filter and the sort',
+            '',
+            `${c.bold}Sorting${c.reset}`,
+            '  sort KEY [asc|desc]    KEY: date type server iter verdict time baseline insert read mixed passed failed',
+            '',
+            `${c.bold}Auto refresh${c.reset}`,
+            `  auto SECONDS           reload the results every SECONDS (${AUTO_MIN_SECONDS}-${AUTO_MAX_SECONDS}); follows new results when you are on the last page`,
+            '  auto off               disable auto refresh (default)',
+            '  auto on                enable it again with the last interval used',
+            '  auto                   show the current auto refresh status',
+            '',
+            `${c.bold}Clear all${c.reset}`,
+            '  clearall               permanently delete ALL saved results (asks for confirmation: type yes)',
+            '',
+            `${c.bold}Other${c.reset}`,
+            '  d N / detail N         full detail of result number N (Enter or "b" to go back)',
+            '  r / refresh            reload the results from disk now',
+            '  h / help / ?           this help',
+            '  q / quit / exit        leave the viewer (also Ctrl+C / Ctrl+D). Tab completes commands.'
+        ];
+
+        // ---------- rendering (header and footer are repainted at fixed rows: they never scroll away) ----------
+        const render = () => {
+            if (closed) return;
+            const L = layout();
+            const { rows, cols, pageSize } = L;
+
+            if (state.lastPageSize && state.lastPageSize !== pageSize && !state.toEnd) {
+                const top = state.page * state.lastPageSize + state.offset;
+                state.page = Math.floor(top / pageSize);
+                state.offset = top % pageSize;
+            }
+            state.lastPageSize = pageSize;
+
+            const pages = pagesFor(pageSize);
+            if (state.toEnd) {
+                state.page = pages - 1;
+                state.offset = 0;
+                state.toEnd = false;
+            }
+            state.page = Math.min(Math.max(state.page, 0), pages - 1);
+            const start = state.page * pageSize;
+            const pageRows = state.list.slice(start, start + pageSize);
+            state.offset = Math.min(Math.max(state.offset, 0), Math.max(0, pageRows.length - L.vh));
+
+            let head;
+            let body;
+            let foot;
+            const messageText = state.message ? ` ${c.yellow}${state.message}${c.reset}` : '';
+
+            if (state.overlay) {
+                const overlay = state.overlay;
+                const lines = overlay.lines;
+                const titleColor = overlay.color || c.cyan;
+                state.scroll = Math.min(Math.max(state.scroll, 0), Math.max(0, lines.length - L.vh));
+                head = [`${titleColor}${c.bold}${overlay.title}${c.reset}`, `${titleColor}${'─'.repeat(cols)}${c.reset}`];
+                body = lines.slice(state.scroll, state.scroll + L.vh);
+                const last = Math.min(lines.length, state.scroll + L.vh);
+                foot = [
+                    `${c.cyan}Lines ${lines.length === 0 ? 0 : state.scroll + 1}-${last} of ${lines.length}${c.reset}${messageText}`,
+                    `${c.cyan}${overlay.footer || 'Enter / b = back | q = quit | Up/Down/PgUp/PgDn = scroll'}${c.reset}`
+                ];
+            } else {
+                const typeText = state.type ? ` (type: ${state.type})` : ' (all types)';
+                head = [
+                    `${c.cyan}${c.bold}SyDB saved test results${typeText}${c.reset}`,
+                    `Directory: ${globalResultsDir()}`,
+                    `${c.cyan}${' '.repeat(infoHeader.length)}${SEP}${phaseTitleCentered}${SEP}${' '.repeat(resultHeader.length)}${c.reset}`,
+                    `${c.bold}${infoHeader}${SEP}${phaseHeader}${SEP}${resultHeader}${c.reset}`,
+                    tableSeparator
+                ];
+                body = pageRows.map((record, i) => rowLine(record, start + i)).slice(state.offset, state.offset + L.vh);
+                if (state.list.length === 0) body = [`${c.yellow}  ${emptyText()}${c.reset}`];
+
+                const filters = [];
+                if (state.type) filters.push(`type=${state.type}`);
+                if (state.server) filters.push(`server=${state.server}`);
+                if (state.verdict) filters.push(`verdict=${state.verdict}`);
+                if (state.search) filters.push(`find="${state.search}"`);
+                const total = state.list.length;
+                const from = total === 0 ? 0 : start + 1;
+                const to = start + pageRows.length;
+                const stats = L.statsHeight > 0 ? statLines(state.list) : [];
+                foot = stats.concat([
+                    `${c.cyan}Page ${state.page + 1}/${pages} | ${from}-${to} of ${total}` +
+                        `${total !== state.all.length ? ` (${state.all.length} saved)` : ''} | sort: ${state.sortKey} ${state.sortDir}` +
+                        `${filters.length ? ` | ${filters.join(' ')}` : ''}` +
+                        ` | auto: ${state.auto > 0 ? `${state.auto}s` : 'off'}` +
+                        `${pageRows.length > L.vh ? ` | rows ${state.offset + 1}-${Math.min(pageRows.length, state.offset + L.vh)} of page` : ''}${c.reset}${messageText}`,
+                    `${c.cyan}n/p/f/l/g N | size N | type server verdict find sort | d N | r reload | auto S|off | clearall | h help | q quit${c.reset}`
+                ]);
+            }
+
+            while (body.length < L.vh) body.push('');
+            const screen = head.concat(body, foot);
+            let buffer = '';
+            screen.forEach((line, i) => {
+                buffer += `\x1b[${i + 1};1H\x1b[2K${fit(line, cols)}`;
+            });
+            buffer += `\x1b[${rows};1H\x1b[2K`;
+            out.write(buffer);
+            rl.prompt(true);
+        };
+
+        // ---------- navigation helpers ----------
+        const gotoPage = (page) => {
+            const pages = pagesFor(layout().pageSize);
+            state.page = Math.min(Math.max(page, 0), pages - 1);
+            state.offset = 0;
+        };
+
+        const stepList = (direction) => {
+            const L = layout();
+            const pages = pagesFor(L.pageSize);
+            const count = Math.min(L.pageSize, state.list.length - state.page * L.pageSize);
+            const maxOffset = Math.max(0, count - L.vh);
+            if (direction > 0) {
+                if (state.offset < maxOffset) state.offset++;
+                else if (state.page < pages - 1) {
+                    state.page++;
+                    state.offset = 0;
+                }
+            } else if (state.offset > 0) {
+                state.offset--;
+            } else if (state.page > 0) {
+                state.page--;
+                state.offset = Math.max(0, L.pageSize - L.vh);
+            }
+        };
+
+        const closeOverlay = () => {
+            state.overlay = null;
+            state.scroll = 0;
+        };
+
+        // ---------- auto refresh ----------
+        const setAuto = (seconds) => {
+            if (state.autoTimer) {
+                clearInterval(state.autoTimer);
+                state.autoTimer = null;
+            }
+            state.auto = seconds;
+            if (seconds > 0) state.autoTimer = setInterval(autoTick, seconds * 1000);
+        };
+
+        // Reloads the results from disk; repaints only when the set of saved files changed
+        function autoTick() {
+            if (closed || state.overlay) return;
+            const signature = () => state.all.map((record) => record.file).join('|');
+            const before = signature();
+            const beforeCount = state.all.length;
+            const wasLastPage = state.page >= pagesFor(layout().pageSize) - 1;
+            load();
+            if (signature() === before) return;
+            apply();
+            const delta = state.all.length - beforeCount;
+            if (wasLastPage && delta > 0) state.toEnd = true;
+            state.message = `Auto refresh: ${state.all.length} saved result(s) (${delta >= 0 ? '+' : ''}${delta})`;
+            render();
+        }
+
+        // ---------- clear all (after the confirmation screen) ----------
+        const clearFiles = (files) => {
+            let removed = 0;
+            let failed = 0;
+            for (const file of files) {
+                try {
+                    fs.unlinkSync(file);
+                    removed++;
+                } catch (error) {
+                    if (error && error.code === 'ENOENT') removed++;
+                    else failed++;
+                }
+            }
+            load();
+            refilter();
+            state.message = `Cleared ${removed} saved result(s)${failed > 0 ? `, ${failed} could not be deleted` : ''}`;
+        };
+
+        // ---------- command interpreter ----------
+        const run = (line) => {
+            const text = String(line).trim();
+            const parts = text.split(/\s+/);
+            const cmd = (parts[0] || '').toLowerCase();
+            const arg = parts.slice(1).join(' ');
+            state.message = '';
+            const L = layout();
+            const pages = pagesFor(L.pageSize);
+
+            // Clear-all confirmation: only the exact answer "yes" deletes, anything else cancels
+            if (state.overlay && state.overlay.confirm) {
+                const files = state.overlay.files;
+                closeOverlay();
+                if (text.toLowerCase() === 'yes') clearFiles(files);
+                else state.message = 'Clear all cancelled - nothing was deleted';
+                return;
+            }
+
+            if (state.overlay) {
+                if (cmd === '' || cmd === 'b' || cmd === 'back') {
+                    closeOverlay();
+                    return;
+                }
+                if (!['q', 'quit', 'exit', 'h', 'help', '?', 'd', 'detail'].includes(cmd)) closeOverlay();
+            }
+
+            switch (cmd) {
+                case '':
+                case 'n':
+                case 'next':
+                    if (state.page >= pages - 1) state.message = 'Already on the last page';
+                    else gotoPage(state.page + 1);
+                    break;
+                case 'p':
+                case 'prev':
+                case 'previous':
+                    if (state.page <= 0) state.message = 'Already on the first page';
+                    else gotoPage(state.page - 1);
+                    break;
+                case 'f':
+                case 'first':
+                    gotoPage(0);
+                    break;
+                case 'l':
+                case 'last':
+                    state.toEnd = true;
+                    break;
+                case 'g':
+                case 'goto':
+                case 'page': {
+                    const number = parseInt(arg, 10);
+                    if (!Number.isInteger(number) || number < 1 || number > pages) state.message = `Usage: goto N (1-${pages})`;
+                    else gotoPage(number - 1);
+                    break;
+                }
+                case 's':
+                case 'size': {
+                    const value = arg.toLowerCase();
+                    if (value === '') {
+                        state.message = `Page size: ${L.pageSize}${state.pageSize === 0 ? ' (auto)' : ''}. Usage: size N | size auto`;
+                    } else if (value === 'auto') {
+                        state.pageSize = 0;
+                    } else {
+                        const number = parseInt(value, 10);
+                        if (!Number.isInteger(number) || number < 1 || number > 500) state.message = 'Usage: size N (1-500) | size auto';
+                        else state.pageSize = number;
+                    }
+                    break;
+                }
+                case 'type': {
+                    const value = arg.toLowerCase();
+                    if (value === '' || value === 'any' || value === 'none') {
+                        state.type = null;
+                        refilter();
+                    } else if (RESULT_TYPES.includes(value)) {
+                        state.type = value;
+                        refilter();
+                    } else {
+                        state.message = `Usage: type ${RESULT_TYPES.join('|')}|any`;
+                    }
+                    break;
+                }
+                case 'server': {
+                    const value = arg.toUpperCase();
+                    if (value === '' || value === 'ANY' || value === 'NONE') {
+                        state.server = null;
+                        refilter();
+                    } else if (SERVERS.includes(value)) {
+                        state.server = value;
+                        refilter();
+                    } else {
+                        state.message = `Usage: server ${SERVERS.join('|').toLowerCase()}|any`;
+                    }
+                    break;
+                }
+                case 'verdict': {
+                    let value = arg.toUpperCase();
+                    if (value.startsWith('WARN')) value = 'WARNINGS';
+                    if (value === '' || value === 'ANY' || value === 'NONE') {
+                        state.verdict = null;
+                        refilter();
+                    } else if (VERDICTS.includes(value)) {
+                        state.verdict = value;
+                        refilter();
+                    } else {
+                        state.message = `Usage: verdict ${VERDICTS.join('|').toLowerCase()}|any`;
+                    }
+                    break;
+                }
+                case 'find':
+                case 'search':
+                case 'grep':
+                    state.search = arg;
+                    refilter();
+                    break;
+                case 'sort': {
+                    const key = (parts[1] || '').toLowerCase();
+                    if (!SORT_KEYS.includes(key)) {
+                        state.message = `Usage: sort KEY [asc|desc]  KEY: ${SORT_KEYS.join(' ')}`;
+                        break;
+                    }
+                    const direction = (parts[2] || (['date', 'type', 'server', 'verdict'].includes(key) ? 'asc' : 'desc')).toLowerCase();
+                    if (direction !== 'asc' && direction !== 'desc') {
+                        state.message = 'Usage: sort KEY [asc|desc]';
+                        break;
+                    }
+                    state.sortKey = key;
+                    state.sortDir = direction;
+                    apply();
+                    gotoPage(0);
+                    break;
+                }
+                case 'reset':
+                case 'clear':
+                    state.type = null;
+                    state.server = null;
+                    state.verdict = null;
+                    state.search = '';
+                    state.sortKey = 'date';
+                    state.sortDir = 'asc';
+                    refilter();
+                    break;
+                case 'clearall':
+                case 'deleteall': {
+                    load();
+                    if (state.all.length === 0) {
+                        apply();
+                        state.message = 'There are no saved results to clear';
+                    } else {
+                        state.overlay = {
+                            title: 'CLEAR ALL SAVED RESULTS',
+                            color: c.red,
+                            footer: 'Type yes + Enter to DELETE everything | anything else cancels',
+                            confirm: true,
+                            files: state.all.map((record) => record.file),
+                            lines: confirmLines(state.all)
+                        };
+                        state.scroll = 0;
+                    }
+                    break;
+                }
+                case 'auto':
+                case 'watch': {
+                    const value = arg.toLowerCase();
+                    if (value === '') {
+                        state.message = state.auto > 0
+                            ? `Auto refresh is ON: every ${state.auto}s. Usage: auto SECONDS | auto off`
+                            : `Auto refresh is OFF. Usage: auto SECONDS (${AUTO_MIN_SECONDS}-${AUTO_MAX_SECONDS}) | auto on`;
+                    } else if (value === 'off' || value === '0' || value === 'stop' || value === 'disable') {
+                        setAuto(0);
+                        state.message = 'Auto refresh disabled';
+                    } else if (value === 'on' || value === 'enable') {
+                        setAuto(state.autoLast);
+                        state.message = `Auto refresh enabled: every ${state.autoLast}s`;
+                    } else {
+                        const seconds = Number(value.replace(/s$/, ''));
+                        if (!Number.isInteger(seconds) || seconds < AUTO_MIN_SECONDS || seconds > AUTO_MAX_SECONDS) {
+                            state.message = `Usage: auto SECONDS (${AUTO_MIN_SECONDS}-${AUTO_MAX_SECONDS}) | auto on | auto off`;
+                        } else {
+                            state.autoLast = seconds;
+                            setAuto(seconds);
+                            state.message = `Auto refresh enabled: every ${seconds}s`;
+                        }
+                    }
+                    break;
+                }
+                case 'd':
+                case 'detail': {
+                    const number = parseInt(arg, 10);
+                    if (!Number.isInteger(number) || number < 1 || number > state.list.length) {
+                        state.message = `Usage: detail N (1-${state.list.length})`;
+                    } else {
+                        state.overlay = { title: `RESULT #${number} DETAIL`, lines: detailLines(state.list[number - 1], number - 1) };
+                        state.scroll = 0;
+                    }
+                    break;
+                }
+                case 'r':
+                case 'refresh':
+                    load();
+                    refilter();
+                    if (state.list.length > 0) state.message = `Reloaded: ${state.all.length} saved result(s)`;
+                    break;
+                case 'h':
+                case 'help':
+                case '?':
+                    state.overlay = { title: 'HELP - SyDB results viewer', lines: HELP_LINES };
+                    state.scroll = 0;
+                    break;
+                case 'q':
+                case 'quit':
+                case 'exit':
+                    rl.close();
+                    break;
+                default:
+                    state.message = `Unknown command: ${cmd} (type h for help)`;
+            }
+        };
+
+        const completer = (line) => {
+            const parts = line.split(/\s+/);
+            if (parts.length <= 1) {
+                const hits = COMMANDS.filter((name) => name.startsWith(line.toLowerCase()));
+                return [hits.length > 0 ? hits : COMMANDS, line];
+            }
+            const options = {
+                type: [...RESULT_TYPES, 'any'],
+                server: [...SERVERS.map((name) => name.toLowerCase()), 'any'],
+                verdict: [...VERDICTS.map((name) => name.toLowerCase()), 'any'],
+                sort: [...SORT_KEYS, 'asc', 'desc'],
+                size: ['auto'],
+                auto: ['on', 'off']
+            }[parts[0].toLowerCase()];
+            const partial = parts[parts.length - 1];
+            if (!options) return [[], partial];
+            return [options.filter((name) => name.startsWith(partial.toLowerCase())), partial];
+        };
+
+        const onKey = (str, key) => {
+            if (closed || !key) return;
+            const L = layout();
+            if (key.name === 'pagedown') {
+                if (state.overlay) state.scroll += L.vh;
+                else gotoPage(state.page + 1);
+            } else if (key.name === 'pageup') {
+                if (state.overlay) state.scroll -= L.vh;
+                else gotoPage(state.page - 1);
+            } else if (key.name === 'down') {
+                if (state.overlay) state.scroll++;
+                else stepList(1);
+            } else if (key.name === 'up') {
+                if (state.overlay) state.scroll--;
+                else stepList(-1);
+            } else {
+                return;
+            }
+            state.message = '';
+            render();
+        };
+
+        const finish = () => {
+            if (closed) return;
+            closed = true;
+            setAuto(0);
+            out.removeListener('resize', render);
+            process.stdin.removeListener('keypress', onKey);
+            out.write('\x1b[?1049l');
+            resolve();
+        };
+
+        // ---------- start ----------
+        load();
+        apply();
+        out.write('\x1b[?1049h');
+        rl = readline.createInterface({
+            input: process.stdin,
+            output: out,
+            terminal: true,
+            historySize: 0,
+            completer,
+            prompt: `${c.cyan}view>${c.reset} `
+        });
+        rl.on('line', (line) => {
+            run(line);
+            if (!closed) render();
+        });
+        rl.on('SIGINT', () => rl.close());
+        rl.on('close', finish);
+        process.stdin.on('keypress', onKey);
+        out.on('resize', render);
+        render();
+    });
 }
 
 const TEST_DB_PREFIXES = [
@@ -4840,6 +5597,9 @@ class SyDBApiTest {
             '                      Results are saved one file per iteration in ~/.sydb_api_test/results',
             '                      (override with the SYDB_TEST_RESULTS_DIR environment variable)',
             '  --view[=TYPE]       List the saved results; TYPE filters: reqs, level1, level2, level3, all',
+            '                      On a terminal it opens an interactive viewer (frozen header, pagination,',
+            '                      command prompt with auto refresh and clear-all: type h inside for help);',
+            '                      it opens even with no saved results yet; piped output stays a plain table',
             '                      Every run detects the server type (C or NODEJS, same source as --monit) and the',
             '                      SERVER column of --view shows which SyDB produced each saved result',
             '',
@@ -5120,8 +5880,13 @@ class SyDBApiTest {
         }
 
         if (options.view !== undefined) {
-            viewGlobalResults(typeof options.view === 'string' ? options.view : null,
-                options.color === undefined ? Boolean(process.stdout.isTTY) : Boolean(options.color));
+            const viewType = typeof options.view === 'string' ? options.view : null;
+            const viewColor = options.color === undefined ? Boolean(process.stdout.isTTY) : Boolean(options.color);
+            if (process.stdin.isTTY && process.stdout.isTTY) {
+                await viewGlobalResultsInteractive(viewType, viewColor);
+            } else {
+                viewGlobalResults(viewType, viewColor);
+            }
             return 0;
         }
 
