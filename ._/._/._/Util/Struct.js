@@ -6181,6 +6181,15 @@ async function interactiveMode(initialState = null) {
                 // ---------- P: jump to the parse-file sub-view ----------
                 if (key === 'p' || key === 'P') {
                     if (jsFiles.length === 0) {
+                        process.stdin.removeListener('data', onFlowKey);
+                        process.stdin.setRawMode(false);
+                        console.log(`\n${YELLOW}${BOLD}⚠️  WARNING: No JavaScript/TypeScript files in the current selection.${RESET}`);
+                        console.log(`${YELLOW}The CodeParser has no files to parse, so there is nothing to select.${RESET}`);
+                        console.log(`${YELLOW}Select at least one .js/.jsx/.ts/.tsx/.mjs/.cjs file and try again.${RESET}`);
+                        await askQuestion('Press Enter to return...');
+                        process.stdin.setRawMode(true);
+                        process.stdin.resume();
+                        process.stdin.on('data', onFlowKey);
                         renderFlowConfig();
                         return;
                     }
