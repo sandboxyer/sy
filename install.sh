@@ -453,6 +453,19 @@ apply_env_presets() {
         fi
     fi
     
+    # ---- Auto-persist FORCE_DEV when --dev was passed on the command line ----
+    # If --dev was explicitly provided (DEV_MODE=true) and FORCE_DEV is not yet
+    # enabled, remember it as a system-level preset so future installs also run
+    # in dev mode. No-op when FORCE_DEV was already true (nothing to change).
+    if [ "$DEV_MODE" = "true" ] && [ "$FORCE_DEV" != "true" ]; then
+        FORCE_DEV=true
+        if save_env_config; then
+            log_message "--dev detected -> saved FORCE_DEV=true to $ENV_CONFIG_FILE for future installs"
+        else
+            log_message "--dev detected but could not persist FORCE_DEV=true (permission denied?)"
+        fi
+    fi
+    
     # ---- Add future presets here ----
 }
 
