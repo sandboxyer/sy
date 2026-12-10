@@ -13558,15 +13558,18 @@ this.DropDownManager = {
       delete buttonConfig.alertId;
 
       if (!this.AlertStorage.has(id)) {
-        this.AlertStorage.set(id, []);
+        this.AlertStorage.set(id, new Map());
       }
 
       const alerts = this.AlertStorage.get(id);
       const now = Date.now();
-      const activeAlerts = alerts.filter(alert => alert.expiry > now);
+      for (const [aName, aVal] of alerts) {
+        if (aVal.expiry <= now) alerts.delete(aName);
+      }
       
-      if (activeAlerts.length >= this.AlertConfig.maxAlerts) {
-        activeAlerts.shift();
+      if (alerts.size >= this.AlertConfig.maxAlerts) {
+        const oldestKey = alerts.keys().next().value;
+        if (oldestKey !== undefined) alerts.delete(oldestKey);
       }
 
       const currentButtons = this.Builds.get(id).Buttons;
@@ -13582,7 +13585,7 @@ this.DropDownManager = {
         }
       };
 
-      activeAlerts.push({
+      alerts.set(alertId, {
         type: 'button',
         data: {
           nameOrConfig,
@@ -13593,7 +13596,7 @@ this.DropDownManager = {
         alertId
       });
 
-      this.AlertStorage.set(id, activeAlerts);
+      this.AlertStorage.set(id, alerts);
       this.Button(id, nameOrConfig, buttonConfig);
     }
 
@@ -14197,7 +14200,7 @@ this.DropDownManager = {
       GetSelected: (id, instanceName = 'fileBrowser') => {
         const storageKey = `fileBrowser_${instanceName}`;
         const storage = this.Storages.Get(id, storageKey);
-        return storage?.selectedFiles || [];
+        return storage?.selectedFiles ? [...storage.selectedFiles] : [];
       },
 
       /**
