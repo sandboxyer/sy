@@ -43411,6 +43411,718 @@ async function _syappRunSelfTest() {
       console.log('      ' + C.dim(`${verifiedControls} controls audited`));
     });
 
+    // =========================================================
+    // METHOD-BY-METHOD CONTRACT TESTS (pattern driven)
+    // =========================================================
+    // Every public `this.X` of SyAPP_Func is discovered with the SAME
+    // discovery the SelfBuilder uses (_sbDiscoverMethods) plus plain-object
+    // namespaces (Storages, Admin, ...). Each one needs a SPEC with exact,
+    // predictable expectations. A method WITHOUT a spec (e.g. one you just
+    // added to the constructor) is AUTO-PROBED: it is called with the
+    // standard shapes (id) / (id,'probe') / (id,'probe',{}) on fresh
+    // sessions and the build output is audited for corruption, hangs and
+    // non-determinism. SYAPP_TEST_STRICT=1 turns "no spec" into a failure.
+    // =========================================================
+    const mSTRICT = process.env.SYAPP_TEST_STRICT === '1';
+    const mQuiet = async (fn) => {
+      const l = console.log, e = console.error;
+      console.log = () => {}; console.error = () => {};
+      try { return await fn(); } finally { console.log = l; console.error = e; }
+    };
+    const mB = async (body, ap, sess) => {
+      const f = mkFunc(body);
+      const s = sess || mkSess();
+      const o = await run(f, s, ap || {});
+      return { f, s, o };
+    };
+    const mStruct = (o) => {
+      ok(o && o.hud_obj, 'no hud_obj');
+      ok(Array.isArray(o.hud_obj.options), 'options is not an array');
+      ok(typeof o.hud_obj.title === 'string', 'title is not a string');
+      audit(o);
+    };
+    const mSig = (o) => JSON.stringify({
+      t: strip(o.hud_obj.title), pt: strip(o.hud_obj.pinnedTopTitle || ''), pb: strip(o.hud_obj.pinnedTitle || ''),
+      o: (o.hud_obj.options || []).map(function sg(b) {
+        if (!b) return null;
+        if (b.type === 'options') return { g: b.value.map(sg) };
+        if (b.type === 'grid') return { grid: b.cells.map(c => c.items.map(sg)) };
+        return {
+          ty: b.type || 'btn', n: strip(b.name || b.text || b.label || ''),
+          p: b.metadata && b.metadata.props,
+          pin: !!(b.pinned || (b.metadata && b.metadata.pinned)),
+          pt: !!(b.pinnedTop || (b.metadata && b.metadata.pinnedTop))
+        };
+      })
+    });
+    const mParams = (fn) => {
+      try {
+        const s = Function.prototype.toString.call(fn);
+        const m = s.match(/^(?:async\s*)?(?:function\s*[\w$]*\s*)?\(([^)]*)\)/) || s.match(/^(?:async\s*)?([\w$]+)\s*=>/);
+        if (!m) return [];
+        return m[1].split(',').map(x => x.trim().replace(/=.*$/, '').trim()).filter(Boolean);
+      } catch (_) { return []; }
+    };
+    const mRegIds = () => {
+      try { return new Set(SyPM._loadRegistry().map(p => p.id)); } catch (_) { return new Set(); }
+    };
+    const mRegBefore = mRegIds();
+
+    const mProbe = new SyAPP_Func('__cov_probe__');
+    const mDiscovered = _sbDiscoverMethods();
+    const mNamespaces = {};
+    for (const key of Object.getOwnPropertyNames(mProbe)) {
+      if (key.startsWith('_')) continue;
+      let v; try { v = mProbe[key]; } catch (_) { continue; }
+      if (v && typeof v === 'object' && Object.getPrototypeOf(v) === Object.prototype) {
+        const fns = Object.keys(v).filter(k => typeof v[k] === 'function');
+        if (fns.length > 0) mNamespaces[key] = fns;
+      }
+    }
+
+    const SPEC_LIST = [];
+    const spec = (names, g, fn) => SPEC_LIST.push({ names: [].concat(names), g, fn });
+    const NS_SPECS = {};
+    const nsSpec = (ns, members, fn) => { NS_SPECS[ns] = { members, fn }; };
+
+    // ---------------- Core ----------------
+    spec('Build', 'Core', async () => {
+      const { f, o } = await mB((f, id) => f.Text(id, 'x'));
+      eq(Object.keys(o).sort(), ['goto_now', 'hud_obj', 'input_obj', 'routes', 'wait_input']);
+      eq(f.Builds.size, 0, 'Builds map must be cleaned after a successful build');
+      eq(o.hud_obj.pinnedTopSeparator, 'line'); eq(o.hud_obj.pinnedBottomSeparator, 'line');
+      eq(o.wait_input, false);
+      let msg = null;
+      try { await mB(() => { throw new Error('boom'); }); } catch (e) { msg = e.message; }
+      eq(msg, 'boom');
+      let n = 0;
+      const g = mkFunc((g, id) => g.Text(id, 't'));
+      g.OnFunctionEnter('i', () => n++);
+      const s = mkSess();
+      await run(g, s); await run(g, s, { _isRefresh: true });
+      eq(n, 1, 'refresh builds must not run enter hooks');
+    });
+    spec('DiscoverRoutes', 'Core', async () => {
+      const f = mkFunc((f, id) => { f.Get(id, 'x', () => {}); });
+      const r = await f.DiscoverRoutes();
+      eq(r.GET.length, 1); eq(r.GET[0].path, '/x');
+      const g = mkFunc(() => { throw new Error('bad'); });
+      eq(await mQuiet(() => g.DiscoverRoutes()), { GET: [], POST: [], PUT: [], DELETE: [] });
+    });
+    spec('ProcessAlerts', 'Core', async () => {
+      const f = mkFunc(() => {});
+      eq(f.ProcessAlerts('ghost'), undefined);
+    });
+    spec('WaitLog', 'Core', async () => {
+      const f = mkFunc(() => {});
+      const t0 = Date.now();
+      await mQuiet(() => f.WaitLog('m', 30));
+      ok(Date.now() - t0 >= 20, 'WaitLog must wait');
+    });
+    spec('TextColor', 'Core', async () => {
+      const f = mkFunc(() => {});
+      ok(f.TextColor === ColorText);
+    });
+
+    // ---------------- UI ----------------
+    spec('Text', 'UI', async () => {
+      let { o } = await mB((f, id) => { f.Text(id, 'a'); f.Text(id, 'b'); f.Text(id, ''); f.Text(id, 'z'); });
+      eq(o.hud_obj.title, 'a\nb\n\nz');
+      ({ o } = await mB((f, id) => {
+        f.Text(id, 'p1', { pinned: true }); f.Text(id, 'p2', { pinned: true, separator: 'none' });
+        f.Text(id, 't', { pinnedTop: true });
+      }));
+      eq(o.hud_obj.pinnedTitle, 'p1\np2'); eq(o.hud_obj.pinnedTopTitle, 't');
+      eq(o.hud_obj.pinnedBottomSeparator, 'none'); eq(o.hud_obj.title, '');
+      eq(mkFunc(() => {}).Text('ghost', 'x'), undefined);
+    });
+    spec('Button', 'UI', async () => {
+      const { f, o } = await mB((f, id) => {
+        f.Button(id, 'S');
+        f.Button(id, 'S2', { props: { a: 1 }, path: 'p', resetSelection: true, jumpTo: 2 });
+        f.Button(id, { name: 'O' });
+        f.Button(id, 'M', {}, { props: { z: 1 } });
+      });
+      const ops = o.hud_obj.options;
+      eq(ops.length, 4); audit(o);
+      eq(ops[0].metadata.path, f.Name); eq(ops[0].metadata.props, {});
+      eq([ops[1].metadata.path, ops[1].metadata.props, ops[1].metadata.resetSelection, ops[1].metadata.jumpTo], ['p', { a: 1 }, true, 2]);
+      eq(trimName(ops[2]), 'O'); eq(ops[3].metadata.props, { z: 1 });
+      eq(mkFunc(() => {}).Button('ghost', 'x'), undefined);
+    });
+    spec('Buttons', 'UI', async () => {
+      const { o } = await mB((f, id) => {
+        f.Buttons(id, [{ name: 'a' }, { name: 'b' }]);
+        f.Buttons(id, { name: 'c' });
+        f.Buttons(id, []);
+        f.Buttons(id, [null, { name: 'd' }]);
+      });
+      eq(o.hud_obj.options.map(g => g.type + ':' + g.value.length), ['options:2', 'options:1', 'options:1']);
+    });
+    spec('SideButton', 'UI', async () => {
+      const { o } = await mB((f, id) => {
+        f.SideButton(id, { name: 's1' }); f.SideButton(id, { name: 's2' });
+        f.Button(id, { name: 'mid' });
+        f.SideButton(id, { name: 's3' });
+      });
+      eq(o.hud_obj.options.map(x => x.type === 'options' ? 'g' + x.value.length : 'b'), ['g2', 'b', 'g1']);
+    });
+    spec('Field', 'UI', async () => {
+      let cb = null;
+      const f = mkFunc((f, id) => f.Field(id, 'fx', { label: 'L', initialValue: 'iv', maxWidth: 12, onChange: v => { cb = v; } }));
+      const s = mkSess();
+      let o = await run(f, s);
+      const fld = o.hud_obj.options[0];
+      eq([fld.type, fld.value, fld.label, fld.pinned, fld.pinnedTop], ['field', 'iv', 'L', false, false]);
+      eq(f._syappInstance.HUD.fieldMaxWidth, 12);
+      fld.onChange('new');
+      eq(cb, 'new'); eq(f.Storages.Get(s.UniqueID, 'field_fx'), 'new');
+      o = await run(f, s);
+      eq(o.hud_obj.options[0].value, 'new');
+    });
+    spec('TextButton', 'UI', async () => {
+      const mk = async (cfg) => (await mB((f, id) => f.TextButton(id, 't', cfg))).o.hud_obj.options[0];
+      eq((await mk({ lines: 1 })).lines, 2); eq((await mk({ lines: 99 })).lines, 50);
+      eq((await mk({})).lines, 4); eq((await mk({ lines: 0 })).lines, 4);
+      const tv = await mk({ editable: true, label: 'LB', initialValue: 'abc' });
+      ok(tv.editable && typeof tv.openEditor === 'function'); eq(tv.label, 'LB'); eq(tv.value, 'abc');
+      let iv = 'A';
+      const f = mkFunc((f, id) => f.TextButton(id, 't', { initialValue: iv }));
+      const s = mkSess();
+      let o = await run(f, s); eq(o.hud_obj.options[0].value, 'A');
+      iv = 'B';
+      o = await run(f, s); eq(o.hud_obj.options[0].value, 'B', 'changed initialValue must re-seed');
+    });
+    spec(['Alert', 'RemoveAlert', 'ClearAlerts', 'SetAlertConfig'], 'UI', async () => {
+      let mode = 'add', n1 = null, n2 = null;
+      const f = mkFunc((f, id) => {
+        if (mode === 'add') { n1 = f.Alert(id, 'hi', { duration: 5000 }); n2 = f.Alert(id, 'hi', { duration: 5000 }); }
+        if (mode === 'named') n1 = f.Alert(id, 'nm', { name: 'custom', duration: 5000 });
+        if (mode === 'rm') f.RemoveAlert(id, n1);
+        if (mode === 'clr') f.ClearAlerts(id);
+      });
+      const s = mkSess();
+      let o = await run(f, s);
+      ok(/^alert_/.test(n1)); eq(n1, n2); eq(o.hud_obj.title, 'hi');
+      mode = 'none'; o = await run(f, s); eq(o.hud_obj.title, 'hi', 'alert persists through rebuilds');
+      mode = 'rm'; o = await run(f, s); eq(o.hud_obj.title, '');
+      mode = 'add'; await run(f, s);
+      mode = 'clr'; o = await run(f, s); eq(o.hud_obj.title, '');
+      const g = mkFunc((g, id) => { n1 = g.Alert(id, 'nm', { name: 'custom', duration: 5000 }); });
+      await run(g, mkSess()); eq(n1, 'custom');
+      eq(f.Alert('ghost', 'x'), null);
+      f.SetAlertConfig({ defaultDuration: 123, maxAlerts: 7, allowDuplicates: true });
+      eq(f.AlertConfig, { defaultDuration: 123, maxAlerts: 7, allowDuplicates: true });
+      f.SetAlertConfig({});
+      eq(f.AlertConfig, { defaultDuration: 5000, maxAlerts: 100, allowDuplicates: false });
+    });
+    spec('AlertButton', 'UI', async () => {
+      const { o } = await mB((f, id) => { f.AlertButton(id, { name: 'AB' }); f.AlertButton(id, 'Str', { duration: 50 }); });
+      ok(findBtn(o, 'AB') && findBtn(o, 'Str'));
+      audit(o);
+    });
+    spec(['PinnedTop', 'PinnedBottom'], 'UI', async () => {
+      const { o } = await mB(async (f, id) => {
+        await f.PinnedTop(id, async () => {
+          f.Text(id, 't1');
+          await f.PinnedBottom(id, async () => { f.Text(id, 'b1'); });
+          f.Text(id, 't2');
+          f.Text(id, 'x', { pinned: true });
+        });
+        f.Text(id, 'body');
+      });
+      eq(o.hud_obj.title, 'body'); eq(o.hud_obj.pinnedTopTitle, 't1\nt2'); eq(o.hud_obj.pinnedTitle, 'b1\nx');
+    });
+    spec('DropDown', 'UI', async () => {
+      const { o } = await mB(async (f, id) => {
+        await f.DropDown(id, 'h', async () => { f.Button(id, 'x'); f.Button(id, 'y'); },
+          { horizontal: true, up_buttontext: 'U', down_buttontext: 'D' });
+      }, { droprun: 'dropdown-h' });
+      eq(o.hud_obj.options.length, 1); eq(o.hud_obj.options[0].value.length, 3);
+      ok(trimName(o.hud_obj.options[0].value[0]).includes('D'));
+    });
+    spec('Grid', 'UI', async () => {
+      const { o } = await mB(async (f, id) => {
+        await f.Grid(id, 'g', [
+          async () => { f.Text(id, 't'); f.Buttons(id, [{ name: 'a' }, { name: 'b' }]); },
+          { items: [{ name: 'raw' }] },
+          async () => { throw new Error('x'); }
+        ], { maxCellRatio: 2, gap: 'x' });
+        f.Text(id, 'after');
+      });
+      const gr = o.hud_obj.options.find(x => x.type === 'grid');
+      eq(gr.cells.length, 3);
+      eq(gr.cells[0].items.map(i => i.type || 'btn'), ['cellText', 'btn', 'btn']);
+      eq(gr.cells[1].items[0].name, 'raw');
+      ok(String(gr.cells[2].items[0].name).startsWith('[cell error'));
+      eq(gr.config, { maxCellRatio: 0.2, gap: 2 });
+      eq(o.hud_obj.title, 'after', '_cellItems must be released after Grid');
+    });
+    spec('Args', 'UI', async () => {
+      const f = mkFunc(() => {});
+      f._syappInstance._processArgs = ['1', '2'];
+      let got = null;
+      await f.Args('x', async (a) => { got = a; }, { initMode: true, required: [{ name: 'a' }] });
+      eq([got[0], got[1], got.a, got.length], ['1', '2', '1', 2]);
+      await f.Args('x', 'not a function', { initMode: true });
+    });
+
+    // ---------------- Nav ----------------
+    spec(['Page'], 'Nav', async () => {
+      const f = mkFunc(async (f, id) => {
+        await f.Page(id, '', async () => { f.Text(id, 'DEF'); });
+        await f.Page(id, 'a', async () => { f.Text(id, 'A'); }, { pagelabel: 'Lbl' });
+      });
+      const s = mkSess();
+      eq((await run(f, s)).hud_obj.title, 'DEF');
+      eq(strip((await run(f, s, { page: 'a' })).hud_obj.title), '• Lbl\nA');
+    });
+    spec(['LockPage', 'UnlockPage', 'IsPageLocked'], 'Nav', async () => {
+      const f = mkFunc(() => {});
+      f.LockPage('u', 'pg'); ok(f.IsPageLocked('u', 'pg'));
+      f.UnlockPage('u', 'pg'); ok(!f.IsPageLocked('u', 'pg'));
+      f.LockPage('u', 'pg', 'k1'); ok(f.IsPageLocked('u', 'pg', 'k1')); ok(!f.IsPageLocked('u', 'pg'));
+      ok(!f.IsPageLocked(undefined, 'pg'));
+    });
+    spec('SetPage', 'Nav', async () => {
+      const { s } = await mB((f, id) => { f.SetPage(id, 'p2', true); }, { page: 'p1' });
+      eq([s.ActualProps.page, s.ActualProps._unlock, s.ActualProps._previousPage], ['p2', 'page-lock-p2', 'p1']);
+      eq(mkFunc(() => {}).SetPage('ghost', 'x'), undefined);
+    });
+    spec('GotoNow', 'Nav', async () => {
+      let { o } = await mB((f, id) => { ok(f.GotoNow(id, 't', { props: { a: 1 } }) === true); f.Text(id, 'x'); });
+      eq(o.goto_now, { path: 't', props: { a: 1 } }); eq(o.hud_obj.options, []);
+      ({ o } = await mB((f, id) => { f.Text(id, 'a'); f.GotoNow(id, 'z', { breakbuild: true }); f.Text(id, 'never'); }));
+      eq(o.goto_now.path, 'z'); eq(o.hud_obj.title, '');
+      eq(mkFunc(() => {}).GotoNow('ghost', 'x'), false);
+    });
+    spec('WaitInput', 'Nav', async () => {
+      let { o, f } = await mB((f, id) => f.WaitInput(id, { question: 'Q?', path: 'x', props: { a: 1 }, password: true }));
+      eq([o.wait_input, o.input_obj.question, o.input_obj.path, o.input_obj.props, o.input_obj.password], [true, 'Q?', 'x', { a: 1 }, true]);
+      ({ o, f } = await mB((f, id) => f.WaitInput(id)));
+      eq([o.input_obj.path, o.input_obj.question, o.input_obj.password], [f.Name, '', false]);
+    });
+    spec(['Get', 'Post', 'Put', 'Delete'], 'Nav', async () => {
+      const { o } = await mB((f, id) => {
+        f.Get(id, '', () => {}); f.Get(id, 'a', () => {});
+        f.Get(id, '/b', () => {}, { stream: true, input_model: { n: 'number' }, baseRoute: true });
+        f.Post(id, 'p', () => {}); f.Put(id, 'u', () => {}); f.Delete(id, 'd', () => {});
+      });
+      eq(o.routes.GET.map(r => r.path), ['/', '/a', '/b']);
+      eq([o.routes.GET[2].stream, o.routes.GET[2].baseRoute, o.routes.GET[2].input_model], [true, true, { n: 'number' }]);
+      eq(o.routes.GET[0].validation_options, { includeMissingKeys: true });
+      eq([o.routes.POST[0].path, o.routes.POST[0].method], ['/p', 'POST']);
+      eq([o.routes.PUT[0].path, o.routes.DELETE[0].path], ['/u', '/d']);
+      mkFunc(() => {}).Get('ghost', 'x', () => {});
+    });
+
+    // ---------------- Hooks (table driven) ----------------
+    const LIFE = [
+      ['OnFunctionFirstEnter', 'function', 'enter', true, '_executeFunctionEnterHooks'],
+      ['OnFunctionEnter', 'function', 'enter', false, '_executeFunctionEnterHooks'],
+      ['OnFunctionLeave', 'function', 'leave', false, '_executeFunctionLeaveHooks'],
+      ['OnFunctionFirstLeave', 'function', 'leave', true, '_executeFunctionLeaveHooks'],
+      ['OnSessionEnter', 'session', 'enter', true, '_executeSessionEnterHooks'],
+      ['OnSessionEveryEnter', 'session', 'enter', false, '_executeSessionEnterHooks'],
+      ['OnSessionLeave', 'session', 'leave', false, '_executeSessionLeaveHooks'],
+      ['OnSessionFirstLeave', 'session', 'leave', true, '_executeSessionLeaveHooks'],
+      ['OnPageEnter', 'page', 'enter', true, '_executePageEnterHooks'],
+      ['OnPageEveryEnter', 'page', 'enter', false, '_executePageEnterHooks'],
+      ['OnPageLeave', 'page', 'leave', false, '_executePageLeaveHooks'],
+      ['OnPageFirstLeave', 'page', 'leave', true, '_executePageLeaveHooks']
+    ];
+    for (const [name, kind, level, once, exName] of LIFE) {
+      spec(name, 'Hooks', async () => {
+        let n = 0;
+        const h = () => { n++; };
+        const f = mkFunc(() => {});
+        const lead = kind === 'page' ? ['u', 'pg'] : ['u'];
+        ok(f[name](...lead, h) === f, 'must return this for chaining');
+        ok(f[name](...lead, 'not a function') === f);
+        const list = kind === 'page' ? f._lifecycleHooks.page[level].get('pg') : f._lifecycleHooks[kind][level];
+        eq(list.length, 1, 'non-function handler must not register'); eq(list[0].once, once);
+        const exec = (p) => kind === 'page' ? f[exName]('pg', p) : f[exName](p);
+        const props = { session: { UniqueID: 'u1' } };
+        await exec(props); await exec(props);
+        eq(n, once ? 1 : 2);
+        if (kind !== 'function') { await exec({ session: { UniqueID: 'u2' } }); eq(n, once ? 2 : 3); }
+        const g = mkFunc(() => {});
+        g[name](...lead, () => { throw new Error('hook'); });
+        await mQuiet(() => (kind === 'page' ? g[exName]('pg', props) : g[exName](props)));
+      });
+    }
+
+    // ---------------- Widgets ----------------
+    spec('EmbOutput', 'Widgets', async () => {
+      const file = path.join(tmpDir, 'emb_out.json');
+      const prev = process.env.SYAPP_EMB_OUTPUT_FILE;
+      try {
+        delete process.env.SYAPP_EMB_OUTPUT_FILE;
+        eq(mkFunc(() => {}).EmbOutput('i', 'v'), false);
+        process.env.SYAPP_EMB_OUTPUT_FILE = file;
+        const f = mkFunc(() => {});
+        ok(f.EmbOutput('i', 'v')); eq(JSON.parse(fs.readFileSync(file, 'utf8')).value, 'v');
+        ok(!f.EmbOutput('i', 'v')); ok(f.EmbOutput('i', 'w'));
+        eq(JSON.parse(fs.readFileSync(file, 'utf8')).value, 'w');
+      } finally {
+        if (prev === undefined) delete process.env.SYAPP_EMB_OUTPUT_FILE; else process.env.SYAPP_EMB_OUTPUT_FILE = prev;
+      }
+    });
+    spec('TextEditor', 'Widgets', async () => {
+      let v = null;
+      const { o } = await mB(async (f, id) => { v = await f.TextEditor(id, 'te', { label: 'Notes', initialValue: 'init' }); });
+      eq(v, 'init'); eq(findBtn(o, 'Notes').metadata.props, { __textEditor_te: true });
+      const r2 = await mB(async (f, id) => { await f.TextEditor(id, 'te2', { buttonText: 'BT', pinned: true }); });
+      ok(findBtn(r2.o, 'BT').metadata.pinned === true);
+    });
+    spec('Cells', 'Widgets', async () => {
+      let st = null;
+      const f = mkFunc(async (f, id) => { st = await f.Cells(id, 'sh', { rows: 5, cols: 3, label: 'LBL' }); });
+      const s = mkSess();
+      const o = await run(f, s);
+      eq([st.rows, st.cols, st.cursorRow], [5, 3, 0]);
+      eq(findBtn(o, 'LBL').metadata.props, { __cells_open_sh: true });
+      const g = mkFunc(async (g, id) => { st = await g.Cells(id, 'sh', { rows: 10 }); });
+      st = null; await run(g, s);
+      eq(st.rows, 10);
+    });
+    spec('Flow', 'Widgets', async () => {
+      let st = null;
+      const { o } = await mB(async (f, id) => { st = await f.Flow(id, 'fl', { label: 'L' }); });
+      eq([st.nodes.length, st.edges.length], [3, 3]);
+      eq(findBtn(o, 'L').metadata.props, { __flow_open_fl: true });
+    });
+    spec('File', 'Widgets', async () => {
+      const d = path.join(tmpDir, 'fb');
+      fs.mkdirSync(path.join(d, 'sub'), { recursive: true });
+      fs.writeFileSync(path.join(d, 'a.txt'), '1'); fs.writeFileSync(path.join(d, 'b.md'), '2');
+      let ret = null;
+      const f = mkFunc(async (f, id) => { ret = await f.File(id, { name: 'ft', startPath: d, itemsPerPage: 10 }); });
+      const s = mkSess();
+      let o = await run(f, s);
+      eq(ret, []); ok(findBtn(o, 'Browse'));
+      o = await run(f, s, { droprun: 'dropdown-fileBrowser_ft_browser' });
+      const n = names(o.hud_obj.options).map(x => x.trim()).join('|');
+      ok(n.includes('a.txt') && n.includes('b.md') && n.includes('sub'), 'listing: ' + n);
+      const a = path.join(d, 'a.txt');
+      await run(f, s, { fileBrowser_ft_select: a }); eq(ret, [a]);
+      await run(f, s, { fileBrowser_ft_select: a }); eq(ret, [], 'second select toggles off');
+      await run(f, s, { fileBrowser_ft_navigate: path.join(d, 'sub') });
+      eq(f.FileManager.GetCurrentPath(s.UniqueID, 'ft'), path.join(d, 'sub'));
+      const g = mkFunc(async (g, id) => { await g.File(id, { name: 'ff', startPath: d, filter: (p, dir) => dir || p.endsWith('.txt') }); });
+      o = await run(g, mkSess(), { droprun: 'dropdown-fileBrowser_ff_browser' });
+      const n2 = names(o.hud_obj.options).join('|');
+      ok(n2.includes('a.txt') && !n2.includes('b.md'), 'filter must hide b.md');
+      const h = mkFunc(async (h, id) => { await h.File(id, { name: 'fd', startPath: d, directoriesOnly: true }); });
+      o = await run(h, mkSess(), { droprun: 'dropdown-fileBrowser_fd_browser' });
+      const n3 = names(o.hud_obj.options).join('|');
+      ok(n3.includes('sub') && !n3.includes('a.txt'), 'directoriesOnly must hide files');
+    });
+    spec('JSON', 'Widgets', async () => {
+      const dj = path.join(tmpDir, 'jsonw'); fs.mkdirSync(dj, { recursive: true });
+      const jp = path.join(dj, 'd.json');
+      fs.writeFileSync(jp, JSON.stringify([{ a: 1, b: 'x' }, { a: 2, b: 'y' }, { a: 3, b: 'z' }]));
+      const f = mkFunc(async (f, id) => { await f.JSON(id, { name: 'jj', startPath: dj }); });
+      const s = mkSess();
+      let o = await run(f, s);
+      ok(strip(o.hud_obj.title).includes('file browser')); audit(o);
+      await run(f, s, { fileBrowser_jsonBrowser_jj_filepicker_select: jp });
+      o = await run(f, s);
+      ok(strip(o.hud_obj.title).includes('Array (3 items)'), 'title: ' + strip(o.hud_obj.title));
+      ok(names(o.hud_obj.options).some(x => x.includes('#2')));
+      audit(o);
+    });
+    spec('JavaScript', 'Widgets', async () => {
+      let st = null;
+      const { o } = await mB(async (f, id) => { st = await f.JavaScript(id, '', { name: 'jt' }); });
+      eq(st.source, 'none'); ok(findBtn(o, 'javascript'));
+    });
+    spec('Emb', 'Widgets', async () => {
+      let ret = 1;
+      const body = (cfg) => async (f, id) => { ret = await f.Emb(id, cfg); };
+      let { o } = await mB(body({ name: 'et' }));
+      eq(ret, null); ok(findBtn(o, '◈ Embed'));
+      ({ o } = await mB(body({ name: 'et', dropdown: { up_buttontext: 'MYEMB' } })));
+      ok(findBtn(o, 'MYEMB'));
+      ({ o } = await mB(body({ name: 'et' }), { droprun: 'dropdown-emb_et_mgmt' }));
+      const n = names(o.hud_obj.options).join('|');
+      ok(n.includes('Self Build') && n.includes('Pick File') && n.includes('File path') && n.includes('Paste code'), n);
+      ({ o } = await mB(body({ name: 'et' }), { droprun: 'dropdown-emb_et_mgmt', __emb_et_pickfile: true }));
+      ok(findBtn(o, 'Choose a Func'));
+      audit(o);
+    });
+    spec('Embs', 'Widgets', async () => {
+      let st = null;
+      const body = async (f, id) => { st = await f.Embs(id, { name: 'ems' }); };
+      let { o } = await mB(body);
+      ok(findBtn(o, '◈ Embs (0)')); eq(st.items.length, 0);
+      ({ o } = await mB(body, { droprun: 'dropdown-embs_ems_dd', __embs_ems_new: 1 }));
+      eq(st.items.length, 1); ok(findBtn(o, 'Emb 1'));
+      audit(o);
+    });
+    spec('ReadLine', 'Widgets', async () => {
+      let st = null;
+      const body = async (f, id) => { st = await f.ReadLine(id, { name: 'rl' }); };
+      const f = mkFunc(body); const s = mkSess();
+      let o = await run(f, s);
+      ok(findBtn(o, '⌨ ReadLine')); eq([st.filePath, st.command], [null, null]);
+      o = await run(f, s, { __rl_rl_cmd: 'start' });
+      eq(o.wait_input, true); ok(String(o.input_obj.question).includes('Command line'));
+      o = await run(f, s, { __rl_rl_cmd: 'commit', inputValue: 'echo hi' });
+      eq(st.command, 'echo hi'); ok(findBtn(o, 'echo hi'));
+    });
+    spec('Connection', 'Widgets', async () => {
+      let st = null;
+      const f = mkFunc(async (f, id) => { st = await f.Connection(id, { name: 'cx', defaultPort: 9100 }); });
+      const s = mkSess();
+      let o = await run(f, s);
+      eq([st.url, st.port, st.error], ['localhost', 9100, null]); ok(findBtn(o, 'Connection'));
+      o = await run(f, s, { droprun: 'dropdown-connection_cx_dd' });
+      const fields = o.hud_obj.options.filter(x => x.type === 'field');
+      eq(fields.map(x => x.label), ['🌐 URL', '🔌 Port']);
+      ok(findBtn(o, 'Enter Func').metadata.props.__skipLoadScreen);
+      fields[0].onChange(' host '); eq(st.url, 'host');
+      fields[1].onChange('abc'); eq(st.port, 9100);
+      fields[1].onChange('8080'); eq(st.port, 8080);
+    });
+    spec('Chart', 'Widgets', async () => {
+      const rows = Array.from({ length: 6 }, (_, i) => ({ timestamp: 1700000000000 + i * 86400000, revenue: i * 10, cost: i }));
+      let ret = null;
+      const f = mkFunc(async (f, id) => { ret = await f.Chart(id, rows, { name: 'cx', height: 5 }); });
+      const s = mkSess();
+      let o = await run(f, s);
+      eq(ret.length, 6); ok(findBtn(o, 'Chart: cx'));
+      const g = mkFunc(async (g, id) => { ret = await g.Chart(id, null, { name: 'ce' }); });
+      await run(g, mkSess()); eq(ret.length, 24, 'null data must fall back to the example dataset');
+      const before = flat(o.hud_obj.options).length;
+      o = await run(f, s, { chart_cx_toggle: 1 });
+      ok(flat(o.hud_obj.options).length > before + 4, 'open chart must render rows');
+      ok(findBtn(o, 'revenue ✓') && findBtn(o, 'Config') && findBtn(o, 'Load') && findBtn(o, 'Reset'));
+      o = await run(f, s, { chart_cx_toggleY: 'cost' });
+      ok(findBtn(o, 'cost ✓') && findBtn(o, 'revenue ✓'));
+      audit(o);
+    });
+    spec(['Image', 'Video'], 'Widgets', async () => {
+      const f0 = mkFunc(() => {});
+      eq(f0._mediaCleanInput('  "a b"  '), 'a b'); eq(f0._mediaFmtBytes(2048), '2.0 KB');
+      eq(f0._mediaFmtTime(61000), '01:01'); eq(f0._mediaBar(0.5, 10), '█████░░░░░');
+      eq(f0._mediaNormalize('u', { name: 'a b' }).name, 'a_b');
+      eq(f0._mediaNormalize({ path: '/x/y.png' }).source, '/x/y.png');
+      for (const [m, label] of [['Image', 'image'], ['Video', 'video']]) {
+        let st = null;
+        let { o } = await mB(async (f, id) => { st = await f[m](id, ''); });
+        eq(st.status, 'idle'); ok(names(o.hud_obj.options).some(x => x.includes('No ' + label + ' source')));
+        ({ o } = await mB(async (f, id) => { st = await f[m](id, '', { config: true }); }));
+        ok(!names(o.hud_obj.options).some(x => x.includes('No ' + label + ' source')));
+        ok(o.hud_obj.options.some(x => x.type === 'field') && findBtn(o, 'Browse ' + label));
+        audit(o);
+      }
+    });
+
+    // ---------------- Namespaces ----------------
+    nsSpec('Storages', ['Set', 'Get', 'Has', 'Delete', 'DeleteUser', 'GetAll', 'Update', 'SetMany', 'ClearUser', 'Count', 'GetUsers', 'GetAllData', 'Clear'], async () => {
+      const S = mkFunc(() => {}).Storages;
+      eq(S.Get('u', 'k'), undefined); eq(S.GetAll('u'), null);
+      eq([S.Has('u', 'k'), S.Delete('u', 'k'), S.DeleteUser('u'), S.ClearUser('u')], [false, false, false, false]);
+      ok(S.Set('u', 'k', 1)); eq(S.SetMany('u', { a: 1, b: 2 }), 2);
+      eq(S.Update('u', (u) => { u.k = 5; return 'r'; }), 'r'); eq(S.Get('u', 'k'), 5);
+      S.Set('w', 'z', 0);
+      eq(S.Count(), 2); eq(S.GetUsers().sort(), ['u', 'w']);
+      eq(S.GetAllData(), { u: { k: 5, a: 1, b: 2 }, w: { z: 0 } });
+      const copy = S.GetAll('u'); copy.k = 99; eq(S.Get('u', 'k'), 5, 'GetAll must return a copy');
+      ok(S.Delete('u', 'a')); ok(S.ClearUser('u')); eq(S.GetAll('u'), {});
+      ok(S.DeleteUser('u')); S.Clear(); eq(S.Count(), 0);
+    });
+    nsSpec('DropDownManager', ['Open', 'Close', 'Toggle', 'IsOpen', 'CloseAll', 'GetStates', 'List', 'CountOpen', 'Count', 'Reset', 'ResetAll', 'GetInfo', 'CloseAllExcept', 'Exists', 'SetMany'], async () => {
+      const r = {};
+      await mB((f, id) => {
+        const M = f.DropDownManager;
+        r.open1 = M.Open(id, 'z'); r.open2 = M.Open(id, 'z'); r.isOpen = M.IsOpen(id, 'z');
+        r.tog = M.Toggle(id, 'z'); r.exists = M.Exists(id, 'z'); r.nonexist = M.Exists(id, 'q');
+        r.closeMissing = M.Close(id, 'nope');
+        r.setMany = M.SetMany(id, ['a', 'b', 'c'], true);
+        r.countOpen = M.CountOpen(id); r.count = M.Count(id); r.list = M.List(id).sort();
+        r.states = Object.keys(M.GetStates(id)).sort(); r.info = M.GetInfo(id);
+        r.closeExcept = M.CloseAllExcept(id, ['a']); r.closeAll = M.CloseAll(id);
+        r.reset = M.Reset(id, 'a'); r.resetAll = M.ResetAll(id); r.countAfter = M.Count(id);
+      });
+      eq([r.open1, r.open2, r.isOpen, r.tog, r.exists, r.nonexist, r.closeMissing], [true, false, true, false, true, false, false]);
+      eq([r.setMany, r.countOpen, r.count], [3, 3, 4]);
+      eq(r.list, ['a', 'b', 'c', 'z']); eq(r.states, ['a', 'b', 'c', 'z']);
+      eq([r.info.total, r.info.open, r.info.closed], [4, 3, 1]);
+      eq([r.closeExcept, r.closeAll, r.reset, r.resetAll, r.countAfter], [2, 1, true, 3, 0]);
+    });
+    nsSpec('FileManager', ['GetSelected', 'ClearSelection', 'RemoveFile', 'SetFile', 'AddFile', 'IsSelected', 'GetCurrentPath', 'GetCount', 'GetCurrentPage', 'Reset', 'GetSelectedRelative', 'SetDisplayName', 'GetDisplayName', 'GetSelectedDirectories', 'GetSelectedFilesOnly'], async () => {
+      const d = path.join(tmpDir, 'fmx'); fs.mkdirSync(path.join(d, 'sub'), { recursive: true });
+      const a = path.join(d, 'a.txt'), b = path.join(d, 'b.txt'), sub = path.join(d, 'sub');
+      fs.writeFileSync(a, '1'); fs.writeFileSync(b, '2');
+      const r = {};
+      await mB(async (f, id) => {
+        await f.File(id, { name: 'fm', startPath: d });
+        const M = f.FileManager;
+        r.dn0 = M.GetDisplayName(id, 'fm');
+        M.AddFile(id, a, 'fm'); M.AddFile(id, a, 'fm'); r.add = M.GetSelected(id, 'fm');
+        M.AddFile(id, b, 'fm'); r.count = M.GetCount(id, 'fm'); r.isSel = M.IsSelected(id, a, 'fm');
+        M.RemoveFile(id, a, 'fm'); r.rm = M.GetSelected(id, 'fm');
+        M.SetFile(id, a, 'fm'); r.set = M.GetSelected(id, 'fm');
+        M.AddFile(id, sub, 'fm');
+        r.dirs = M.GetSelectedDirectories(id, 'fm'); r.files = M.GetSelectedFilesOnly(id, 'fm');
+        r.rel = M.GetSelectedRelative(id, d, 'fm'); r.cur = M.GetCurrentPath(id, 'fm'); r.page = M.GetCurrentPage(id, 'fm');
+        M.SetDisplayName(id, 'Zed', 'fm'); r.dn = M.GetDisplayName(id, 'fm');
+        M.ClearSelection(id, 'fm'); r.clear = M.GetSelected(id, 'fm');
+        M.Reset(id, 'fm'); r.reset = M.GetSelected(id, 'fm'); r.curReset = M.GetCurrentPath(id, 'fm');
+      });
+      eq(r.dn0, 'Browse: fmx'); eq(r.add, [a]); eq([r.count, r.isSel], [2, true]); eq(r.rm, [b]); eq(r.set, [a]);
+      eq(r.dirs, [sub]); eq(r.files, [a]); eq(r.rel, ['a.txt', 'sub']); eq([r.cur, r.page], [d, 0]);
+      eq([r.dn, r.clear, r.reset, r.curReset], ['Zed', [], [], '']);
+    });
+    nsSpec('Pagination', ['Button', 'Reset', 'GetState', 'SetPage'], async () => {
+      const r = {};
+      const { o } = await mB(async (f, id) => {
+        r.ret = await f.Pagination.Button(id, 'pt', [{ n: 'a' }, { n: 'b' }, { n: 'c' }], {
+          items_per_page: 2,
+          button: { text: [{ type: 'key', value: 'n' }], props: [{ props_key: 'k', type: 'key', value: 'n' }] }
+        });
+        r.st = f.Pagination.GetState(id, 'pt');
+        r.set2 = f.Pagination.SetPage(id, 'pt', 2); r.st2 = f.Pagination.GetState(id, 'pt');
+        r.set3 = f.Pagination.SetPage(id, 'pt', 3);
+        r.reset1 = f.Pagination.Reset(id, 'pt'); r.reset2 = f.Pagination.Reset(id, 'pt');
+        r.empty = await f.Pagination.Button(id, 'pe', [], {});
+        r.stNone = f.Pagination.GetState(id, 'nope');
+      });
+      eq([r.ret.actual_page, r.ret.total_pages, r.ret.items_on_page, r.ret.total_items, r.ret.start_index, r.ret.end_index], [1, 2, 2, 3, 0, 2]);
+      eq([r.st.actual_page, r.st.total_pages, r.set2, r.st2.actual_page, r.set3, r.reset1, r.reset2], [1, 2, true, 2, false, true, false]);
+      eq(r.empty, { actual_page: 0, total_pages: 0, items_on_page: 0, total_items: 0 });
+      eq(r.stNone, { actual_page: 1, total_pages: 0 });
+      const itemBtns = names(o.hud_obj.options).map(x => x.trim()).filter(x => x === 'a' || x === 'b');
+      eq(itemBtns, ['a', 'b']);
+      eq(findBtn(o, 'a').metadata.props.k, 'a');
+    });
+    nsSpec('Admin', ['IsAdmin', 'GetConfig', 'UpdateConfig', 'GetStats', 'GetSessions', 'AddAdmin', 'RemoveAdmin', 'GetHTTPConfig', 'UpdateHTTPConfig', 'GetFunctionInfo', 'Help'], async () => {
+      const f = mkFunc(() => {});
+      const denied = { success: false, error: 'Not authorized' };
+      eq(f.Admin.IsAdmin('x'), false);
+      eq([f.Admin.GetConfig('x'), f.Admin.GetStats('x'), f.Admin.GetSessions('x'), f.Admin.GetHTTPConfig('x'), f.Admin.GetFunctionInfo('x', 'n')], [null, null, null, null, null]);
+      eq([f.Admin.UpdateConfig('x', {}), f.Admin.AddAdmin('x', 'n'), f.Admin.RemoveAdmin('x', 'n'), f.Admin.UpdateHTTPConfig('x', {})], [denied, denied, denied, denied]);
+      const calls = [];
+      f._syappInstance._adminManager = {
+        isAdmin: (i) => i === 'adm', getConfig: () => ({ c: 1 }), getStats: () => ({ s: 1 }), getSessions: () => [1],
+        getHTTPConfig: () => ({ h: 1 }), getFunctionInfo: (n) => ({ fn: n }),
+        queueUpdate: (i, op, d) => { calls.push([i, op, d]); return { success: true }; }
+      };
+      ok(f.Admin.IsAdmin('adm')); eq(f.Admin.GetConfig('adm'), { c: 1 }); eq(f.Admin.GetStats('adm'), { s: 1 });
+      eq(f.Admin.GetSessions('adm'), [1]); eq(f.Admin.GetHTTPConfig('adm'), { h: 1 }); eq(f.Admin.GetFunctionInfo('adm', 'q'), { fn: 'q' });
+      eq(f.Admin.GetStats('other'), denied);
+      f.Admin.UpdateConfig('adm', { x: 1 }); f.Admin.AddAdmin('adm', 'n'); f.Admin.RemoveAdmin('adm', 'n'); f.Admin.UpdateHTTPConfig('adm', { p: 1 });
+      eq(calls, [['adm', 'updateConfig', { x: 1 }], ['adm', 'addAdmin', { adminId: 'n' }], ['adm', 'removeAdmin', { adminId: 'n' }], ['adm', 'updateHTTPConfig', { p: 1 }]]);
+      ok(f.Admin.Help().commands.IsAdmin);
+    });
+
+    // ---------------- Auto probe (pattern for methods without a spec) ----------------
+    const mAutoProbe = async (name, inject) => {
+      const holder = mkFunc(() => {});
+      if (inject) inject(holder);
+      ok(typeof holder[name] === 'function', name + ' is not a function');
+      const firstParam = mParams(holder[name])[0];
+      const out = { threw: [], sigs: [], titles: [] };
+      const shape = async (idx) => {
+        let threw = null;
+        const f = mkFunc(async (f2, id) => {
+          const lead = firstParam === 'id' ? [id] : [];
+          const extra = [[], ['probe'], ['probe', {}]][idx];
+          try {
+            const r = f2[name].apply(f2, lead.concat(extra));
+            if (r && typeof r.then === 'function') {
+              await Promise.race([r, new Promise((_, rej) => { const tm = setTimeout(() => rej(new Error('timeout 4000ms')), 4000); if (tm.unref) tm.unref(); })]);
+            }
+          } catch (e) {
+            if (e && e.message === 'GOTO_NOW_BREAK') return;
+            threw = e && e.message ? e.message : String(e);
+          }
+        });
+        if (inject) inject(f);
+        let o;
+        try { o = await mQuiet(() => run(f, mkSess())); }
+        catch (e) { throw new Error('build corrupted after ' + name + ': ' + (e && e.message)); }
+        mStruct(o);
+        if (threw) out.threw.push('shape' + idx + ': ' + threw);
+        out.titles.push(strip(o.hud_obj.title));
+        return o;
+      };
+      await shape(0);
+      const a = await shape(1);
+      await shape(2);
+      const b = await shape(1);
+      out.det = mSig(a) === mSig(b);
+      return out;
+    };
+
+    // ---------------- Execute everything ----------------
+    const mSpecced = new Set();
+    for (const sp of SPEC_LIST) for (const n of sp.names) mSpecced.add(n);
+    const mGroups = ['Core', 'UI', 'Nav', 'Hooks', 'Widgets'];
+    for (const g of mGroups) {
+      for (const sp of SPEC_LIST.filter(x => x.g === g)) {
+        await t('Method:' + g, 'this.' + sp.names.join(' / this.'), async () => {
+          for (const n of sp.names) ok(mDiscovered.includes(n), 'spec exists for "' + n + '" but SyAPP_Func no longer exposes it (stale spec)');
+          await sp.fn();
+        });
+      }
+    }
+    for (const ns of Object.keys(NS_SPECS)) {
+      await t('Namespace', 'this.' + ns + '.* (' + NS_SPECS[ns].members.length + ' members)', async () => {
+        ok(mNamespaces[ns], 'namespace "' + ns + '" no longer exists (stale spec)');
+        for (const m of NS_SPECS[ns].members) ok(typeof mProbe[ns][m] === 'function', ns + '.' + m + ' missing (stale spec)');
+        await NS_SPECS[ns].fn();
+      });
+    }
+
+    const mUnspecced = mDiscovered.filter(n => !mSpecced.has(n));
+    const mAutoWarn = [];
+    for (const n of mUnspecced) {
+      await t('Method:Auto', 'this.' + n + ' (no spec — auto-probed)', async () => {
+        const r = await mAutoProbe(n);
+        if (r.threw.length) mAutoWarn.push(n + ' threw: ' + r.threw[0]);
+        if (!r.det) mAutoWarn.push(n + ' is NOT deterministic for identical input');
+      });
+    }
+    await t('Method:Auto', 'harness self-check: a NEW well-behaved method passes the probe', async () => {
+      const r = await mAutoProbe('NewThing', (f) => { f.NewThing = (id, x) => { f.Text(id, 'new:' + (x || '')); }; });
+      eq(r.titles.slice(0, 2), ['new:', 'new:probe']); ok(r.det); eq(r.threw, []);
+    });
+    await t('Method:Auto', 'harness self-check: a NEW method corrupting the build is caught', async () => {
+      let caught = false;
+      try { await mAutoProbe('BadThing', (f) => { f.BadThing = (id) => { f.Builds.get(id).Buttons.push({ name: 5 }); }; }); }
+      catch (_) { caught = true; }
+      ok(caught, 'corrupted output was NOT detected');
+    });
+
+    await t('Coverage', 'public interface inventory is classified', async () => {
+      const uncoveredMembers = [];
+      for (const ns of Object.keys(mNamespaces)) {
+        for (const m of mNamespaces[ns]) {
+          if (!NS_SPECS[ns] || !NS_SPECS[ns].members.includes(m)) uncoveredMembers.push(ns + '.' + m);
+        }
+      }
+      const notInBuilder = mDiscovered.filter(n => !(n in _SB_METHOD_TO_ITEMTYPE) && !_SB_DEFAULT_NEW_BLACKLIST.includes(n));
+      console.log('      ' + C.dim(
+        mDiscovered.length + ' methods (' + mSpecced.size + ' specced, ' + mUnspecced.length + ' auto-probed), ' +
+        Object.keys(mNamespaces).length + ' namespaces'));
+      if (mUnspecced.length) console.log('      ' + C.yellow('NEW methods without spec: ' + mUnspecced.join(', ') + ' → add spec(...) in SyAPP.js --test'));
+      if (uncoveredMembers.length) console.log('      ' + C.yellow('Namespace members without spec: ' + uncoveredMembers.join(', ')));
+      for (const w of mAutoWarn) console.log('      ' + C.yellow('warn: ' + w));
+      if (notInBuilder.length) console.log('      ' + C.yellow('SelfBuilder falls back to a generic "code" item for: ' + notInBuilder.join(', ')));
+      if (mSTRICT) {
+        ok(mUnspecced.length === 0, 'unspecced methods (SYAPP_TEST_STRICT=1): ' + mUnspecced.join(', '));
+        ok(uncoveredMembers.length === 0, 'unspecced namespace members (SYAPP_TEST_STRICT=1): ' + uncoveredMembers.join(', '));
+      }
+    });
+    await t('Coverage', 'probes leaked no background processes', async () => {
+      const leaked = [...mRegIds()].filter(i => !mRegBefore.has(i));
+      for (const lid of leaked) { try { SyPM.hardKill(lid, { lockId: false, lockName: false }); } catch (_) {} }
+      eq(leaked, [], 'leaked registry entries (killed): ' + leaked.join(','));
+    });
+
     await t('Bundler', 'imports parsing, natives, main-check', () => {
       const b = new ModuleBundler(url.fileURLToPath(import.meta.url));
       ok(b.isNativeModule('fs') && b.isNativeModule('node:path') && !b.isNativeModule('./x'));
