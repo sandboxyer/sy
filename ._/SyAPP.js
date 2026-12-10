@@ -11422,6 +11422,259 @@ function _jsRunClass(filePath, cls, meth, args = {}, options = {}) {
   });
 }
 
+// ============================================================
+// JS PLAYGROUND HOST — persistent external "head" process
+// ============================================================
+// Instances, variables and the loaded module live in ONE long-running
+// node child per playground. The parent talks to it with newline
+// delimited JSON. The host never writes user output to the protocol
+// channel: stdout/stderr are captured per request (or forwarded as
+// async 'log' events), so a stray console.log can never corrupt it.
+
+const _JS_HOST_SRC = String.raw`
+const readline=require('readline'),url=require('url'),util=require('util');
+const out=process.stdout.write.bind(process.stdout);
+const send=(m)=>{try{out(JSON.stringify(m)+'\n')}catch(e){out(JSON.stringify({rid:m.rid,ok:false,error:'serialize: '+e.message})+'\n')}};
+let capture=null;
+const stray=(c)=>{const s=String(c);if(capture)capture.push(s);else send({ev:'log',text:s});return true};
+process.stdout.write=function(c,e,cb){stray(c);const f=typeof e==='function'?e:cb;if(typeof f==='function')f();return true};
+process.stderr.write=process.stdout.write;
+const AsyncFunction=Object.getPrototypeOf(async function(){}).constructor;
+const vars=Object.create(null);let last;const ex=Object.create(null);
+const STOP=[Object.prototype,Array.prototype,Map.prototype,Set.prototype,Date.prototype,Promise.prototype,RegExp.prototype,Error.prototype,Function.prototype,WeakMap.prototype,WeakSet.prototype];
+const pv=(v,n)=>{try{return util.inspect(v,{depth:0,breakLength:Infinity,maxArrayLength:5,maxStringLength:200}).replace(/\s+/g,' ').slice(0,n||70)}catch(_){return '[unprintable]'}};
+const full=(v)=>{if(typeof v==='string')return v;try{return util.inspect(v,{depth:4,breakLength:80,maxArrayLength:60,maxStringLength:4000,colors:false})}catch(e){return '[unprintable] '+e.message}};
+const tof=(v)=>v===null?'null':Array.isArray(v)?'array':typeof v;
+const isObj=(v)=>v!==null&&(typeof v==='object'||typeof v==='function');
+const ctorName=(v)=>{try{return (isObj(v)&&v.constructor&&v.constructor.name)||''}catch(_){return ''}};
+const summary=()=>Object.keys(vars).slice(0,80).map(n=>{const v=vars[n];return{name:n,type:tof(v),ctor:ctorName(v),obj:isObj(v),preview:pv(v,50)}});
+const splitTop=(s)=>{const o=[];let d=0,b='',q=null;for(let i=0;i<s.length;i++){const c=s[i];if(q){b+=c;if(c==='\\'){b+=s[++i]||''}else if(c===q)q=null;continue}if(c==='"'||c==="'"||c==='\x60'){q=c;b+=c;continue}if('([{'.indexOf(c)>=0)d++;else if(')]}'.indexOf(c)>=0)d--;if(c===','&&d===0){o.push(b);b=''}else b+=c}if(b.trim())o.push(b);return o};
+const paramsOf=(fn,isClass)=>{try{let s=Function.prototype.toString.call(fn);
+ if(isClass){const m=/constructor\s*\(/.exec(s);if(!m)return [];s=s.slice(m.index+11)}
+ else{const a=/^\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*=>/.exec(s);if(a)return [a[1]]}
+ const i=s.indexOf('(');if(i<0)return [];let d=0,j=i;
+ for(;j<s.length;j++){const c=s[j];if(c==='('||c==='['||c==='{')d++;else if(c===')'||c===']'||c==='}'){d--;if(d===0)break}}
+ return splitTop(s.slice(i+1,j)).map((p,k)=>{p=p.trim();let rest=false;if(p.indexOf('...')===0){rest=true;p=p.slice(3).trim()}
+  if(p[0]==='{')p='options';else if(p[0]==='[')p='list';else{const m=/^[A-Za-z_$][\w$]*/.exec(p);p=m?m[0]:('arg'+(k+1))}
+  return (rest?'...':'')+p})}catch(_){return []}};
+const membersOf=(obj,stop,skip)=>{const seen=new Set(),res=[];let o=obj;
+ while(o&&stop.indexOf(o)<0){for(const k of Object.getOwnPropertyNames(o)){if(seen.has(k)||skip.indexOf(k)>=0)continue;seen.add(k);let d;try{d=Object.getOwnPropertyDescriptor(o,k)}catch(_){continue}
+  if(d&&typeof d.value==='function')res.push({name:k,kind:'method',params:paramsOf(d.value,false),async:!!(d.value.constructor&&d.value.constructor.name==='AsyncFunction')});
+  else res.push({name:k,kind:(d&&(d.get||d.set))?'accessor':'prop'})}
+  o=Object.getPrototypeOf(o)}
+ return res};
+const describe=(k,v)=>{
+ if(typeof v==='function'){
+  const isCls=/^\s*class\b/.test(Function.prototype.toString.call(v));
+  if(isCls)return{key:k,label:v.name||k,kind:'class',ctorParams:paramsOf(v,true),
+   statics:membersOf(v,[Function.prototype,Object.prototype],['length','name','prototype','caller','arguments']).filter(m=>m.kind==='method'),
+   methods:membersOf(v.prototype,STOP,['constructor']).filter(m=>m.kind==='method')};
+  return{key:k,label:v.name||k,kind:'function',params:paramsOf(v,false),async:!!(v.constructor&&v.constructor.name==='AsyncFunction')}}
+ return{key:k,label:k,kind:'value',type:tof(v),preview:pv(v,60)}};
+const coerce=(v)=>{const t=v.trim();if(t==='')return undefined;if(t==='true')return true;if(t==='false')return false;if(t==='null')return null;if(t==='undefined')return undefined;if(/^-?\d+(\.\d+)?$/.test(t))return Number(t);if(/^[\[{"]/.test(t)){try{return JSON.parse(t)}catch(_){}}return v};
+function evalExpr(e){return new AsyncFunction('vars','last','with(vars){return ('+e+'\n)}')(vars,last)}
+async function arg(a){if(typeof a!=='string')return a;const t=a.trim();
+ if(t[0]==='='){return await evalExpr(t.slice(1))}
+ const m=/^\$([A-Za-z_$][\w$]*)((?:\.[\w$]+)*)$/.exec(t);
+ if(m){let v;if(m[1]==='last')v=last;else{if(!(m[1] in vars))throw new Error('Unknown variable: $'+m[1]);v=vars[m[1]]}
+  for(const k of m[2].split('.').filter(Boolean)){if(v==null)throw new Error('Cannot read '+k+' of '+v);v=v[k]}return v}
+ return coerce(a)}
+async function args(r){const o=[];for(const a of (r.argv||[]))o.push(await arg(a));
+ if(r.spread&&o.length&&Array.isArray(o[o.length-1])){const t=o.pop();o.push(...t)}
+ while(o.length&&o[o.length-1]===undefined)o.pop();return o}
+function result(v,r){last=v;if(r&&r.as)vars[r.as]=v;return{text:full(v),type:tof(v),ctor:ctorName(v),obj:isObj(v)}}
+const handlers={
+ async load(r){
+  const m=await import(url.pathToFileURL(r.file).href+'?t='+Date.now());
+  for(const k of Object.keys(ex))delete ex[k];
+  const entries=[];for(const k of Object.keys(m)){if(k!=='default')entries.push([k,m[k]])}
+  if(m.default!==undefined){const dv=m.default;
+   if(entries.some(e=>e[1]===dv)){}
+   else if(isObj(dv)&&typeof dv!=='function'&&entries.length===0&&Object.getPrototypeOf(dv)===Object.prototype){for(const k of Object.keys(dv))entries.push([k,dv[k]])}
+   else entries.push(['default',dv])}
+  const list=[];for(const [k,v] of entries){ex[k]=v;list.push(describe(k,v))}
+  return{exports:list}},
+ async new(r){const C=ex[r.cls];if(typeof C!=='function')throw new Error('Class not found: '+r.cls);
+  const a=await args(r);return result(new C(...a),r)},
+ async call(r){const t=r.target;let fn,self;
+  if(t.kind==='static'){const C=ex[t.cls];if(!C)throw new Error('Class not found: '+t.cls);fn=C[t.method];self=C}
+  else if(t.kind==='inst'){if(!(t.name in vars))throw new Error('Unknown variable: '+t.name);self=vars[t.name];fn=self==null?undefined:self[t.method]}
+  else{fn=ex[t.name];self=undefined}
+  if(typeof fn!=='function')throw new Error('Not a function: '+(t.method||t.name));
+  const a=await args(r);let v=fn.apply(self,a);if(v&&typeof v.then==='function')v=await v;return result(v,r)},
+ async inspect(r){if(!(r.name in vars))throw new Error('Unknown variable: '+r.name);const v=vars[r.name];
+  const props=[];if(isObj(v)&&typeof v!=='function'){let ks=[];try{ks=Object.keys(v)}catch(_){}
+   for(const k of ks.slice(0,60)){let p;try{p=pv(v[k],60)}catch(e){p='[error]'}props.push({k,type:tof(v[k]),preview:p})}}
+  const methods=isObj(v)?membersOf(v,STOP,['constructor']).filter(m=>m.kind==='method'):[];
+  return{inspect:{name:r.name,type:tof(v),ctor:ctorName(v),text:full(v),props,methods}}},
+ async set(r){const t=vars[r.name];if(!isObj(t))throw new Error('Not an object: '+r.name);t[r.prop]=await arg(r.expr);return{text:r.name+'.'+r.prop+' = '+pv(t[r.prop],80),type:'set'}},
+ async setvar(r){const v=await arg(r.expr);vars[r.name]=v;last=v;return{text:r.name+' = '+pv(v,80),type:tof(v),obj:isObj(v)}},
+ async delvar(r){delete vars[r.name];return{text:'deleted '+r.name,type:'delete'}},
+ async reset(){for(const k of Object.keys(vars))delete vars[k];last=undefined;return{text:'all variables cleared',type:'reset'}},
+ async eval(r){const set=(n,v)=>{vars[n]=v};const f=new AsyncFunction('vars','last','set','with(vars){'+r.code+'\n}');
+  const v=await f(vars,last,set);if(v===undefined)return{text:'(done)',type:'undefined'};return result(v,{})}
+};
+let chain=Promise.resolve();
+readline.createInterface({input:process.stdin}).on('line',(line)=>{chain=chain.then(()=>handle(line))}).on('close',()=>process.exit(0));
+async function handle(line){let r;try{r=JSON.parse(line)}catch(_){return}
+ const t0=Date.now();capture=[];let res;
+ try{
+  if(r.when&&r.op!=='load'){const okw=await evalExpr(r.when);if(!okw)res={ok:true,skipped:true,text:'(skipped: when is false)',type:'skipped'}}
+  if(!res){const h=handlers[r.op];if(!h)throw new Error('Unknown op '+r.op);res=Object.assign({ok:true},await h(r))}
+ }catch(e){res={ok:false,error:(e&&e.message)?e.message:String(e),stack:e&&e.stack?String(e.stack).split('\n').slice(0,8).join('\n'):null}}
+ const logs=capture.join('');capture=null;res.rid=r.rid;res.logs=logs.slice(-8000);res.ms=Date.now()-t0;
+ try{res.vars=summary()}catch(_){res.vars=[]}
+ send(res)}
+const onErr=(e)=>{const t='[uncaught] '+((e&&e.stack)||e)+'\n';if(capture)capture.push(t);else send({ev:'log',text:t})};
+process.on('uncaughtException',onErr);process.on('unhandledRejection',onErr);
+`;
+
+const _jsHosts = new Map();
+let _jsHostExitHooked = false;
+
+function _jsHostKill(h) {
+  if (!h) return;
+  h.alive = false;
+  try { h.child.kill('SIGKILL'); } catch (_) {}
+}
+
+function _jsHostStart(key, cwd) {
+  let h = _jsHosts.get(key);
+  if (h && h.alive) return h;
+  const child = spawn(process.execPath, ['-e', _JS_HOST_SRC], {
+    cwd: cwd || process.cwd(),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, FORCE_COLOR: '0' }
+  });
+  h = { child, alive: true, buf: '', pending: new Map(), rid: 0, stray: '', pid: child.pid, startedAt: Date.now() };
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdin.on('error', () => {});
+  child.stdout.on('data', (d) => {
+    h.buf += d;
+    let i;
+    while ((i = h.buf.indexOf('\n')) >= 0) {
+      const line = h.buf.slice(0, i);
+      h.buf = h.buf.slice(i + 1);
+      if (!line.trim()) continue;
+      let m;
+      try { m = JSON.parse(line); } catch (_) { h.stray = (h.stray + line + '\n').slice(-20000); continue; }
+      if (m.ev === 'log') { h.stray = (h.stray + m.text).slice(-20000); continue; }
+      const p = h.pending.get(m.rid);
+      if (p) { h.pending.delete(m.rid); clearTimeout(p.t); p.resolve(m); }
+    }
+  });
+  child.stderr.on('data', (d) => { h.stray = (h.stray + d).slice(-20000); });
+  const dead = () => {
+    h.alive = false;
+    for (const [, p] of h.pending) { clearTimeout(p.t); p.resolve({ ok: false, error: 'Host process exited' }); }
+    h.pending.clear();
+  };
+  child.on('exit', dead);
+  child.on('error', dead);
+  _jsHosts.set(key, h);
+  if (!_jsHostExitHooked) {
+    _jsHostExitHooked = true;
+    process.on('exit', () => { for (const x of _jsHosts.values()) { try { x.child.kill('SIGKILL'); } catch (_) {} } });
+  }
+  return h;
+}
+
+function _jsHostReq(h, msg, timeout = 30000) {
+  return new Promise((resolve) => {
+    if (!h || !h.alive) return resolve({ ok: false, error: 'Host process not running' });
+    const rid = ++h.rid;
+    const t = setTimeout(() => {
+      h.pending.delete(rid);
+      resolve({ ok: false, timedOut: true, error: `Timed out after ${timeout}ms (host restarted, instances lost)` });
+      _jsHostKill(h);
+    }, timeout);
+    h.pending.set(rid, { resolve, t });
+    try { h.child.stdin.write(JSON.stringify({ ...msg, rid }) + '\n'); }
+    catch (e) { h.pending.delete(rid); clearTimeout(t); resolve({ ok: false, error: e.message }); }
+  });
+}
+
+/**
+ * Prepare the module the playground host will import. Top-level classes /
+ * functions / variables that are not exported are exported through a temp
+ * mirror (relative imports and import.meta are rewritten to the original
+ * location). The original file is never modified.
+ * @returns {{file: string, cleanup: (Function|null)}}
+ */
+function _jsPrepareModule(st, startPath) {
+  const isFile = st.source === 'file' && !!st.filePath;
+  let src = isFile ? fs.readFileSync(st.filePath, 'utf8') : String(st.code || '');
+  const baseDir = isFile ? path.dirname(st.filePath) : path.resolve(startPath || process.cwd());
+  const selfFile = isFile ? st.filePath : path.join(baseDir, '__inline__.mjs');
+  const parsed = _jsParse(src);
+
+  const exported = new Set();
+  let m;
+  const decl = /^[ \t]*export\s+(?:async\s+)?(?:class|function\*?|const|let|var)\s+([A-Za-z_$][\w$]*)/gm;
+  while ((m = decl.exec(src))) exported.add(m[1]);
+  const lists = /^[ \t]*export\s*\{([^}]*)\}/gm;
+  while ((m = lists.exec(src))) {
+    m[1].split(',').forEach((p) => { const n = p.trim().split(/\s+as\s+/)[0].trim(); if (n) exported.add(n); });
+  }
+  const missing = [
+    ...parsed.classes.map(c => c.name),
+    ...parsed.functions.map(f => f.name),
+    ...parsed.variables.map(v => v.name)
+  ].filter(n => !exported.has(n));
+
+  const esm = /^\s*(?:import|export)\s/m.test(src);
+  const cjs = !esm && /\brequire\s*\(|\bmodule\.exports\b|\bexports\./.test(src);
+  const needMirror = !isFile || missing.length > 0 || (esm && /\.js$/i.test(st.filePath));
+  if (!needMirror) return { file: st.filePath, cleanup: null };
+
+  const toUrl = (s) => url.pathToFileURL(path.resolve(baseDir, s)).href;
+  if (cjs) {
+    src = src
+      .replace(/\brequire\s*\(\s*(['"])(\.{1,2}\/[^'"]+)\1\s*\)/g, (a, q, s) => 'require(' + JSON.stringify(path.resolve(baseDir, s)) + ')')
+      .replace(/\b__dirname\b/g, JSON.stringify(baseDir))
+      .replace(/\b__filename\b/g, JSON.stringify(selfFile));
+    if (missing.length > 0) {
+      src += '\n;module.exports=Object.assign((module.exports&&(typeof module.exports==="object"||typeof module.exports==="function"))?module.exports:{},{' + missing.join(',') + '});\n';
+    }
+  } else {
+    src = src
+      .replace(/(\bfrom\s+)(['"])(\.{1,2}\/[^'"]+)\2/g, (a, k, q, s) => k + q + toUrl(s) + q)
+      .replace(/(\bimport\s+)(['"])(\.{1,2}\/[^'"]+)\2/g, (a, k, q, s) => k + q + toUrl(s) + q)
+      .replace(/(\bimport\s*\(\s*)(['"])(\.{1,2}\/[^'"]+)\2/g, (a, k, q, s) => k + q + toUrl(s) + q)
+      .replace(/\bimport\.meta\.url\b/g, JSON.stringify(url.pathToFileURL(selfFile).href))
+      .replace(/\bimport\.meta\.dirname\b/g, JSON.stringify(baseDir))
+      .replace(/\bimport\.meta\.filename\b/g, JSON.stringify(selfFile));
+    if (missing.length > 0) src += '\n;export { ' + missing.join(', ') + ' };\n';
+  }
+
+  // Bare package imports must keep resolving from the temp location.
+  let nm = null;
+  {
+    let d = baseDir;
+    while (d) {
+      const p = path.join(d, 'node_modules');
+      try { if (fs.existsSync(p)) { nm = p; break; } } catch (_) {}
+      const up = path.dirname(d);
+      if (up === d) break;
+      d = up;
+    }
+  }
+  const dir = path.join(os.tmpdir(), 'syapp_js_play', nm ? createHash('sha1').update(nm).digest('hex').slice(0, 12) : 'plain');
+  fs.mkdirSync(dir, { recursive: true });
+  if (nm) {
+    try {
+      const link = path.join(dir, 'node_modules');
+      let cur = null;
+      try { cur = fs.readlinkSync(link); } catch (_) {}
+      if (cur !== nm) { try { fs.unlinkSync(link); } catch (_) {} fs.symlinkSync(nm, link, 'junction'); }
+    } catch (_) {}
+  }
+  const file = path.join(dir, createHash('sha1').update(selfFile + src.length + Date.now()).digest('hex').slice(0, 10) + (cjs ? '.cjs' : '.mjs'));
+  fs.writeFileSync(file, src, 'utf8');
+  return { file, cleanup: () => { try { fs.unlinkSync(file); } catch (_) {} } };
+}
+
 /**
  * Default dropdown text/emoji used by this.Emb() when the widget is
  * newly created and not yet customized.
@@ -26867,6 +27120,763 @@ class ${cls} extends SyAPP.Func() {
      * @returns {Promise<void>}
      */
     this.JavaScript = async (id, codeOrPath = '', config = {}) => {
+      // Previous interface still reachable with { legacy: true }.
+      if (config && config.legacy === true) {
+        return this._JavaScriptLegacy(id, codeOrPath, { ...config, legacy: false });
+      }
+      if (!this.Builds.has(id)) {
+        if (this.Log) console.log(`this.JavaScript() Error - userBuild not found | BuildID: ${id}`);
+        return null;
+      }
+
+      const cfg = { name: 'js', filter: null, startPath: undefined, timeout: 30000, classOnly: false, ...config };
+      const sk = `jsplay_${cfg.name}`;
+      const fp = `${sk}_f`;
+      const fpn = `${sk}_picker`;
+      const edk = `texteditor_${fp}_code`;
+      const hostKey = `${id}::${cfg.name}`;
+      const fFilter = cfg.filter || ((p, isDir) => isDir || /\.(js|mjs|cjs)$/i.test(p));
+
+      const fresh = () => ({
+        source: 'none', filePath: null, code: '', currentCodeFile: null,
+        exports: null, loadErr: null, loadKey: null, editing: false,
+        view: null, sel: null, fk: 0, editStep: -1, insp: null,
+        log: [], logSel: -1, flow: [], flowSel: -1, vars: [], script: null, seq: 0
+      });
+
+      if (!this.Storages.Has(id, sk)) {
+        const init = fresh();
+        if (typeof codeOrPath === 'string' && codeOrPath) {
+          const asPath = /\.(js|mjs|cjs)$/i.test(codeOrPath) || (codeOrPath.length < 1024 && fs.existsSync(codeOrPath));
+          if (asPath) {
+            init.source = 'file';
+            init.filePath = path.isAbsolute(codeOrPath) ? codeOrPath : path.resolve(process.cwd(), codeOrPath);
+            try { init.code = fs.readFileSync(init.filePath, 'utf8'); } catch (_) {}
+          } else {
+            init.source = 'code'; init.code = codeOrPath;
+            const e = _jsSave({ name: _jsAutoName(codeOrPath), code: codeOrPath });
+            init.currentCodeFile = e.file;
+          }
+        }
+        this.Storages.Set(id, sk, init);
+      }
+
+      const st = this.Storages.Get(id, sk);
+      const P = this.Builds.get(id).Session.ActualProps || {};
+      const curPage = P.page || '';
+      const passProps = curPage ? { page: curPage } : {};
+
+      const L = (name, props) => this.Button(id, props ? { name, props } : { name });
+      const B = (list) => this.Buttons(id, list);
+      const F = (name, c) => this.Field(id, name, c);
+      const TB = (name, c) => this.TextButton(id, name, c);
+
+      // ---------------- form helpers (field storage is the source of truth) ----------------
+      const fname = (kind, i = '') => `${fp}_${kind}${st.fk}_${i}`;
+      const asName = () => `${fp}_as${st.fk}`;
+      const readF = (name) => { const v = this.Storages.Get(id, 'field_' + name); return v == null ? '' : String(v); };
+      const seedF = (name, v) => this.Storages.Set(id, 'field_' + name, v == null ? '' : String(v));
+      const readArgv = (kind, n) => Array.from({ length: n }, (_, i) => readF(fname(kind, i)));
+      const validAs = (s) => /^[A-Za-z_$][\w$]*$/.test(s);
+      const isRest = (params) => params.length > 0 && /^\.\.\./.test(params[params.length - 1]);
+      const findExport = (key) => (st.exports || []).find(e => e.key === key);
+      const autoName = (base) => {
+        let b = String(base || 'obj').replace(/[^\w$]/g, '') || 'obj';
+        b = b[0].toLowerCase() + b.slice(1);
+        const used = new Set(st.vars.map(v => v.name));
+        let i = 1;
+        while (used.has(b + i)) i++;
+        return b + i;
+      };
+      const firstLine = (e) => String(e.ok ? (e.text || '') : (e.error || '')).split('\n')[0];
+
+      // ---------------- host / module lifecycle ----------------
+      const host = () => _jsHostStart(hostKey, st.filePath ? path.dirname(st.filePath) : (cfg.startPath || process.cwd()));
+      const hasSource = () => st.source !== 'none' && !!(st.filePath || (st.code && st.code.trim()));
+
+      const resetPlay = () => {
+        const h = _jsHosts.get(hostKey);
+        _jsHostKill(h); _jsHosts.delete(hostKey);
+        st.exports = null; st.loadErr = null; st.loadKey = null; st.view = null; st.sel = null;
+        st.log = []; st.logSel = -1; st.flow = []; st.flowSel = -1; st.vars = []; st.script = null;
+        st.insp = null; st.editStep = -1; st.fk++;
+      };
+
+      const ensureLoaded = async (force) => {
+        if (!hasSource()) return;
+        let mt = 0;
+        if (st.source === 'file') { try { mt = fs.statSync(st.filePath).mtimeMs; } catch (_) {} }
+        const key = st.source === 'file'
+          ? `f:${st.filePath}:${mt}`
+          : `c:${createHash('sha1').update(st.code).digest('hex')}`;
+        const h0 = _jsHosts.get(hostKey);
+        const alive = !!(h0 && h0.alive);
+        if (!force && st.loadKey === key && (st.exports || st.loadErr) && (alive || st.loadErr)) return;
+        const reloading = !!st.exports && st.loadKey && st.loadKey !== key && alive;
+        if (!alive && st.exports) st.vars = [];
+        const h = host();
+        let mod;
+        try { mod = _jsPrepareModule(st, cfg.startPath); }
+        catch (e) { st.loadErr = e.message; st.exports = null; st.loadKey = key; return; }
+        const r = await _jsHostReq(h, { op: 'load', file: mod.file }, cfg.timeout);
+        if (mod.cleanup) mod.cleanup();
+        st.loadKey = key;
+        if (r.ok) {
+          st.exports = r.exports; st.loadErr = null;
+          if (r.vars) st.vars = r.vars;
+          if (reloading) this.Alert(id, '↻ module reloaded (instances kept)', { duration: 1800 });
+        } else {
+          st.exports = null;
+          st.loadErr = (r.error || 'load failed') + (r.stack ? '\n' + r.stack : '');
+        }
+      };
+
+      const opLabel = (op) => {
+        const a = (op.argv || []).map(x => _jsFit(String(x), 14)).join(', ');
+        if (op.op === 'new') return `new ${op.cls}(${a})${op.as ? ' → ' + op.as : ''}`;
+        if (op.op === 'call') {
+          const t = op.target;
+          const base = t.kind === 'static' ? `${t.cls}.${t.method}` : t.kind === 'inst' ? `${t.name}.${t.method}` : t.name;
+          return `${base}(${a})${op.as ? ' → ' + op.as : ''}`;
+        }
+        if (op.op === 'eval') return `{ ${_jsFit(String(op.code).replace(/\s+/g, ' '), 30)} }`;
+        if (op.op === 'setvar') return `$${op.name} = ${_jsFit(op.expr, 24)}`;
+        if (op.op === 'set') return `${op.name}.${op.prop} = ${_jsFit(op.expr, 20)}`;
+        if (op.op === 'delvar') return `delete ${op.name}`;
+        return op.op;
+      };
+
+      const runOp = async (op) => {
+        await ensureLoaded(false);
+        const n = ++st.seq;
+        const t0 = Date.now();
+        let r;
+        if (st.loadErr) r = { ok: false, error: 'Module not loaded: ' + String(st.loadErr).split('\n')[0] };
+        else r = await _jsHostReq(host(), { ...op }, cfg.timeout);
+        const e = {
+          n, op: { ...op }, label: opLabel(op), at: Date.now(), ok: !!r.ok, skipped: !!r.skipped,
+          ms: r.ms != null ? r.ms : Date.now() - t0, text: r.text, type: r.type,
+          error: r.error, stack: r.stack, logs: r.logs || ''
+        };
+        if (r.timedOut) st.vars = [];
+        else if (r.vars) st.vars = r.vars;
+        st.log.push(e);
+        if (st.log.length > 100) st.log.splice(0, st.log.length - 100);
+        st.logSel = st.log.length - 1;
+        return e;
+      };
+
+      const refreshInsp = async () => {
+        const s = st.sel;
+        if (!s || s.k !== 'inst') return;
+        const r = await _jsHostReq(host(), { op: 'inspect', name: s.name }, 8000);
+        if (r.ok && r.inspect) { st.insp = r.inspect; if (r.vars) st.vars = r.vars; }
+        else { st.insp = null; if (/Unknown variable/.test(r.error || '')) st.sel = null; }
+      };
+
+      // ---------------- op builders ----------------
+      const curMeta = () => {
+        const s = st.sel;
+        if (!s) return null;
+        if (s.k === 'fn') { const f = findExport(s.name); return f ? { params: f.params || [], title: f.label } : null; }
+        if (s.k === 'cls' && s.m) {
+          const c = findExport(s.cls); const m = c && c.statics.find(x => x.name === s.m);
+          return m ? { params: m.params, title: `${c.label}.${m.name}` } : null;
+        }
+        if (s.k === 'inst' && s.m) {
+          const m = st.insp && st.insp.methods && st.insp.methods.find(x => x.name === s.m);
+          return m ? { params: m.params, title: `${s.name}.${m.name}` } : null;
+        }
+        return null;
+      };
+      const readAsChecked = () => {
+        const as = readF(asName()).trim();
+        if (as && !validAs(as)) { this.Alert(id, `❌ Invalid variable name "${as}"`, { duration: 3000 }); return null; }
+        return as;
+      };
+      const buildCallOp = () => {
+        const s = st.sel, meta = curMeta();
+        if (!s || !meta) return null;
+        const as = readAsChecked();
+        if (as === null) return null;
+        const op = { op: 'call', argv: readArgv('a', meta.params.length), as: as || undefined, spread: isRest(meta.params) };
+        if (s.k === 'fn') op.target = { kind: 'fn', name: s.name };
+        else if (s.k === 'cls') op.target = { kind: 'static', cls: s.cls, method: s.m };
+        else op.target = { kind: 'inst', name: s.name, method: s.m };
+        return op;
+      };
+      const buildNewOp = () => {
+        const s = st.sel, c = s && s.k === 'cls' ? findExport(s.cls) : null;
+        if (!c) return null;
+        let as = readAsChecked();
+        if (as === null) return null;
+        if (!as) as = autoName(c.label);
+        const ps = c.ctorParams || [];
+        return { op: 'new', cls: c.key, argv: readArgv('c', ps.length), spread: isRest(ps), as };
+      };
+      const buildCurrentOp = () => (st.sel && st.sel.k === 'cls' && !st.sel.m) ? buildNewOp() : buildCallOp();
+
+      const loadOpToForm = (op) => {
+        st.fk++;
+        st.insp = null;
+        if (op.op === 'new') {
+          st.sel = { k: 'cls', cls: op.cls, m: null };
+          (op.argv || []).forEach((v, i) => seedF(fname('c', i), v));
+          seedF(asName(), op.as || '');
+          st.view = null;
+          return true;
+        }
+        if (op.op === 'call') {
+          const t = op.target;
+          st.sel = t.kind === 'fn' ? { k: 'fn', name: t.name }
+            : t.kind === 'static' ? { k: 'cls', cls: t.cls, m: t.method }
+            : { k: 'inst', name: t.name, m: t.method };
+          (op.argv || []).forEach((v, i) => seedF(fname('a', i), v));
+          seedF(asName(), op.as || '');
+          st.view = null;
+          return true;
+        }
+        this.Alert(id, 'Logic / variable steps are edited by re-adding them', { duration: 2500 });
+        return false;
+      };
+
+      const pushStep = (op) => {
+        const o = { ...op }; delete o.when;
+        st.flow.push({ u: ++st.seq, op: o, label: opLabel(o), when: '', repeat: 1 });
+      };
+      const runStep = async (step) => {
+        const reps = Math.max(1, Math.min(100, parseInt(step.repeat, 10) || 1));
+        let e = null;
+        for (let r = 0; r < reps; r++) {
+          const op = { ...step.op };
+          if (step.when) op.when = step.when;
+          e = await runOp(op);
+          if (!e.ok) break;
+        }
+        return e;
+      };
+
+      const saveCurrent = (name) => {
+        if (!st.code || !st.code.trim()) return null;
+        const prev = st.currentCodeFile ? _jsLoad(st.currentCodeFile) : null;
+        const e = _jsSave({
+          file: st.currentCodeFile,
+          name: name || (prev ? prev.name : _jsAutoName(st.code)),
+          code: st.code, pinned: prev ? prev.pinned : false, createdAt: prev ? prev.createdAt : Date.now()
+        });
+        st.currentCodeFile = e.file;
+        _jsPrune(20);
+        return e;
+      };
+
+      // ---------------------------------------------------------------
+      // PROP HANDLERS
+      // ---------------------------------------------------------------
+      if (P.__jp_run) {
+        delete P.__jp_run;
+        st.script = null;
+        if (st.source === 'file' && st.filePath)
+          st.script = { ...(await _jsRunNode(st.filePath, [], { timeout: cfg.timeout })), mode: 'file' };
+        else if (st.source === 'code' && st.code.trim())
+          st.script = { ...(await _jsRunInline(st.code, { timeout: cfg.timeout })), mode: 'inline' };
+      }
+
+      if (P.__jp_reset) {
+        delete P.__jp_reset;
+        const keep = st.currentCodeFile;
+        resetPlay();
+        Object.assign(st, fresh(), { fk: st.fk + 1 });
+        st.currentCodeFile = keep;
+        this.Storages.Delete(id, edk);
+        this.FileManager.ClearSelection(id, fpn);
+      }
+
+      if (P.__jp_edit) { delete P.__jp_edit; this.Storages.Set(id, edk, st.code || ''); st.editing = true; }
+      if (P.__jp_view !== undefined) { st.view = P.__jp_view || null; delete P.__jp_view; }
+
+      if (P.__jp_loadRecent) {
+        const e = _jsLoad(P.__jp_loadRecent); delete P.__jp_loadRecent;
+        if (e) {
+          resetPlay();
+          st.source = 'code'; st.filePath = null; st.code = e.code; st.currentCodeFile = e.file;
+          this.Storages.Set(id, edk, e.code);
+        }
+      }
+      if (P.__jp_pinRecent) { const e = _jsLoad(P.__jp_pinRecent); delete P.__jp_pinRecent; if (e) { e.pinned = !e.pinned; _jsSave(e); } }
+      if (P.__jp_delRecent) { _jsDel(P.__jp_delRecent); delete P.__jp_delRecent; }
+      if (P.__jp_renameRecent) {
+        const file = P.__jp_renameRecent; delete P.__jp_renameRecent;
+        const e = _jsLoad(file);
+        if (e) {
+          this.WaitInput(id, { path: this.Name, props: { ...passProps, __jp_renameWait: `${cfg.name}::${file}` }, question: `Rename "${e.name}" → ` });
+          return;
+        }
+      }
+      if (P.__jp_renameWait && P.inputValue !== undefined) {
+        const file = String(P.__jp_renameWait).split('::')[1];
+        const newName = String(P.inputValue || '').trim();
+        delete P.__jp_renameWait; delete P.inputValue;
+        if (file && newName) { const e = _jsLoad(file); if (e) { e.name = newName; _jsSave(e); } }
+      }
+
+      if (P.__jp_reload) { delete P.__jp_reload; await ensureLoaded(true); }
+      if (P.__jp_hrestart) {
+        delete P.__jp_hrestart;
+        _jsHostKill(_jsHosts.get(hostKey)); _jsHosts.delete(hostKey);
+        st.vars = []; st.sel = null; st.insp = null; st.loadKey = null; st.fk++;
+        await ensureLoaded(true);
+        this.Alert(id, '⟳ host restarted (instances cleared)', { duration: 2000 });
+      }
+      if (P.__jp_stray) { delete P.__jp_stray; const h = _jsHosts.get(hostKey); if (h) h.stray = ''; }
+
+      // ---- navigation ----
+      if (P.__jp_cls !== undefined) { st.sel = { k: 'cls', cls: P.__jp_cls, m: null }; st.fk++; st.insp = null; st.view = null; delete P.__jp_cls; }
+      if (P.__jp_fn !== undefined) { st.sel = { k: 'fn', name: P.__jp_fn }; st.fk++; st.insp = null; st.view = null; delete P.__jp_fn; }
+      if (P.__jp_inst !== undefined) { st.sel = { k: 'inst', name: P.__jp_inst, m: null }; st.fk++; st.insp = null; st.view = null; delete P.__jp_inst; }
+      if (P.__jp_m !== undefined) { if (st.sel) st.sel.m = P.__jp_m; st.fk++; delete P.__jp_m; }
+      if (P.__jp_back) {
+        delete P.__jp_back;
+        if (st.sel && st.sel.m) st.sel.m = null;
+        else { st.sel = null; st.editStep = -1; st.insp = null; }
+        st.fk++;
+      }
+
+      // ---- execution ----
+      if (P.__jp_exec) { delete P.__jp_exec; const op = buildCallOp(); if (op) await runOp(op); }
+      if (P.__jp_new) {
+        delete P.__jp_new;
+        const op = buildNewOp();
+        if (op) {
+          const e = await runOp(op);
+          if (e.ok) { st.sel = { k: 'inst', name: op.as, m: null }; st.fk++; st.insp = null; }
+        }
+      }
+      if (P.__jp_setprop) {
+        delete P.__jp_setprop;
+        const prop = readF(`${fp}_pname`).trim(), expr = readF(`${fp}_pexpr`).trim();
+        if (st.sel && st.sel.k === 'inst' && prop && expr) {
+          await runOp({ op: 'set', name: st.sel.name, prop, expr });
+          this.Storages.Delete(id, `field_${fp}_pname`); this.Storages.Delete(id, `field_${fp}_pexpr`);
+        }
+      }
+
+      // ---- log ----
+      if (P.__jp_logsel !== undefined) { st.logSel = +P.__jp_logsel; delete P.__jp_logsel; }
+      if (P.__jp_logclr) { delete P.__jp_logclr; st.log = []; st.logSel = -1; }
+      if (P.__jp_rerun !== undefined) {
+        const e = st.log[+P.__jp_rerun]; delete P.__jp_rerun;
+        if (e) await runOp({ ...e.op });
+      }
+      if (P.__jp_load !== undefined) { const e = st.log[+P.__jp_load]; delete P.__jp_load; if (e) { st.editStep = -1; loadOpToForm(e.op); } }
+      if (P.__jp_pin !== undefined) {
+        const e = st.log[+P.__jp_pin]; delete P.__jp_pin;
+        if (e) { pushStep(e.op); this.Alert(id, `📌 added to flow (${st.flow.length})`, { duration: 1500 }); }
+      }
+
+      // ---- flow ----
+      if (P.__jp_fl_sel !== undefined) { const i = +P.__jp_fl_sel; delete P.__jp_fl_sel; st.flowSel = st.flowSel === i ? -1 : i; }
+      if (P.__jp_fl_runone !== undefined) {
+        const i = +P.__jp_fl_runone; delete P.__jp_fl_runone;
+        if (st.flow[i]) { const e = await runStep(st.flow[i]); if (e && !e.ok) this.Alert(id, `✗ step ${i + 1}: ${_jsFit(e.error || 'error', 60)}`, { duration: 3500 }); }
+      }
+      if (P.__jp_fl_run) {
+        delete P.__jp_fl_run;
+        let n = 0;
+        for (const s of st.flow.slice()) {
+          const e = await runStep(s);
+          n++;
+          if (e && !e.ok) { this.Alert(id, `✗ flow stopped at step ${n}: ${_jsFit(e.error || 'error', 60)}`, { duration: 4000 }); break; }
+        }
+      }
+      if (P.__jp_fl_up !== undefined) {
+        const i = +P.__jp_fl_up; delete P.__jp_fl_up;
+        if (i > 0 && st.flow[i]) { const [x] = st.flow.splice(i, 1); st.flow.splice(i - 1, 0, x); st.flowSel = i - 1; }
+      }
+      if (P.__jp_fl_down !== undefined) {
+        const i = +P.__jp_fl_down; delete P.__jp_fl_down;
+        if (st.flow[i] && i < st.flow.length - 1) { const [x] = st.flow.splice(i, 1); st.flow.splice(i + 1, 0, x); st.flowSel = i + 1; }
+      }
+      if (P.__jp_fl_del !== undefined) { const i = +P.__jp_fl_del; delete P.__jp_fl_del; if (st.flow[i]) { st.flow.splice(i, 1); st.flowSel = -1; } }
+      if (P.__jp_fl_edit !== undefined) {
+        const i = +P.__jp_fl_edit; delete P.__jp_fl_edit;
+        if (st.flow[i] && loadOpToForm(st.flow[i].op)) st.editStep = i;
+      }
+      if (P.__jp_fl_add) {
+        delete P.__jp_fl_add;
+        const op = buildCurrentOp();
+        if (op) { pushStep(op); this.Alert(id, `📌 added to flow (${st.flow.length})`, { duration: 1500 }); }
+      }
+      if (P.__jp_fl_save) {
+        delete P.__jp_fl_save;
+        const op = buildCurrentOp();
+        if (op && st.editStep >= 0 && st.flow[st.editStep]) {
+          delete op.when;
+          st.flow[st.editStep].op = op; st.flow[st.editStep].label = opLabel(op);
+          this.Alert(id, `💾 step ${st.editStep + 1} updated`, { duration: 1800 });
+          st.editStep = -1;
+        }
+      }
+      if (P.__jp_fl_addjs) {
+        delete P.__jp_fl_addjs;
+        const code = readF(`${fp}_fjs`).trim();
+        if (code) {
+          const AF = Object.getPrototypeOf(async function () {}).constructor;
+          let bad = null;
+          try { new AF('vars', 'last', 'set', code); } catch (e) { bad = e; }
+          if (bad) this.Alert(id, `❌ JS syntax: ${bad.message}`, { duration: 4000 });
+          else { pushStep({ op: 'eval', code }); this.Storages.Delete(id, `field_${fp}_fjs`); }
+        }
+      }
+
+      // ---- variables ----
+      if (P.__jp_setvar) {
+        delete P.__jp_setvar;
+        const name = readF(`${fp}_vname`).trim(), expr = readF(`${fp}_vexpr`).trim() || '$last';
+        if (!validAs(name)) this.Alert(id, `❌ Invalid variable name "${name}"`, { duration: 3000 });
+        else {
+          await runOp({ op: 'setvar', name, expr });
+          this.Storages.Delete(id, `field_${fp}_vname`); this.Storages.Delete(id, `field_${fp}_vexpr`);
+        }
+      }
+      if (P.__jp_vdel !== undefined) { const n = P.__jp_vdel; delete P.__jp_vdel; await runOp({ op: 'delvar', name: n }); }
+      if (P.__jp_vreset) { delete P.__jp_vreset; await runOp({ op: 'reset' }); st.sel = null; }
+
+      // ---- file auto-load from the nested picker ----
+      if (st.source === 'none') {
+        const picked = this.FileManager.GetSelected(id, fpn);
+        if (picked.length > 0) {
+          this.FileManager.ClearSelection(id, fpn);
+          try {
+            const code = fs.readFileSync(picked[0], 'utf8');
+            resetPlay();
+            st.filePath = picked[0]; st.code = code; st.source = 'file'; st.currentCodeFile = null;
+            this.Alert(id, `✅ ${path.basename(picked[0])}`, { duration: 1500 });
+          } catch (e) {
+            this.Alert(id, `❌ ${e.message}`, { duration: 4000 });
+          }
+        }
+      }
+
+      // ---- inline editor ----
+      if (st.editing) {
+        P[`__textEditor_${fp}_code`] = true;
+        const prev = st.code || '';
+        const code = await this.TextEditor(id, `${fp}_code`, { label: '', buttonText: '✎ code', initialValue: prev, title: 'JavaScript' });
+        st.editing = false;
+        if (typeof code === 'string' && code.trim() && code !== prev) {
+          resetPlay();
+          st.code = code; st.source = 'code'; st.filePath = null;
+          saveCurrent();
+        }
+      }
+
+      // ---------------------------------------------------------------
+      // RENDER HELPERS
+      // ---------------------------------------------------------------
+      const paramFields = (kind, params) => {
+        if (params.length === 0) { L(ColorText.dim('(no parameters)')); return; }
+        params.forEach((p, i) => F(fname(kind, i), { label: p.replace(/^\.\.\./, '…'), initialValue: '', maxWidth: 34 }));
+      };
+
+      const renderEntry = (e) => {
+        L(`${e.skipped ? ColorText.dim('↷') : e.ok ? ColorText.green('✓') : ColorText.red('✗')} ${ColorText.bold('#' + e.n)} ${_jsFit(e.label, 60)} ${ColorText.dim(e.ms + 'ms')}`);
+        const body = (e.ok ? String(e.text == null ? '' : e.text) : ('✗ ' + (e.error || 'error') + (e.stack ? '\n' + e.stack : ''))) +
+          (e.logs ? '\n[output]\n' + e.logs : '');
+        TB(`${sk}_entry_${e.n}`, {
+          label: e.ok ? (e.type || 'result') : 'error',
+          initialValue: body || '(empty)',
+          lines: Math.min(14, Math.max(4, body.split('\n').length + 1)),
+          editable: false
+        });
+      };
+
+      const renderLogTail = () => {
+        if (st.log.length === 0) return;
+        L(' ');
+        L(ColorText.dim(`log (${st.log.length})`));
+        const start = Math.max(0, st.log.length - 5);
+        for (let i = start; i < st.log.length; i++) {
+          const e = st.log[i];
+          const mark = e.skipped ? ColorText.dim('↷') : e.ok ? ColorText.green('✓') : ColorText.red('✗');
+          L(`${mark} #${e.n} ${_jsFit(e.label, 44)} ${ColorText.dim(_jsFit(firstLine(e), 24))}`, { __jp_logsel: i });
+        }
+        let sel = st.logSel;
+        if (sel < 0 || sel >= st.log.length) sel = st.log.length - 1;
+        const e = st.log[sel];
+        const acts = [
+          { name: '↻ rerun', props: { __jp_rerun: sel } },
+          { name: '✎ edit', props: { __jp_load: sel } },
+          { name: '📌 flow', props: { __jp_pin: sel } }
+        ];
+        if (e.ok && e.op.as) acts.push({ name: `◉ ${e.op.as}`, props: { __jp_inst: e.op.as } });
+        acts.push({ name: ColorText.dim('✕ clear'), props: { __jp_logclr: 1 } });
+        B(acts);
+        renderEntry(e);
+      };
+
+      const renderRoot = () => {
+        L(ColorText.bgGreen(ColorText.black(' ▶ execute ')), { __jp_run: 1 });
+        const recents = _jsList().length;
+        const row = [];
+        if (st.source === 'code' && st.code && st.code.trim()) row.push({ name: ColorText.cyan('✎ edit'), props: { __jp_edit: 1 } });
+        if (recents > 0) row.push({ name: ColorText.dim(`🕘 (${recents})`), props: { __jp_view: 'recents' } });
+        row.push({ name: '↻ reload', props: { __jp_reload: 1 } });
+        row.push({ name: `🧮 vars (${st.vars.length})`, props: { __jp_view: 'vars' } });
+        row.push({ name: `⛓ flow (${st.flow.length})`, props: { __jp_view: 'flow' } });
+        row.push({ name: ColorText.red('↺ reset'), props: { __jp_reset: 1 } });
+        B(row);
+
+        const h = _jsHosts.get(hostKey);
+        B([
+          { name: ColorText.dim(`host ${h && h.alive ? '● pid ' + h.pid : '○ stopped'} · ${st.source === 'file' ? _jsFit(path.basename(st.filePath || ''), 24) : 'inline'}`), props: {} },
+          { name: ColorText.dim('⟳ host'), props: { __jp_hrestart: 1 } }
+        ]);
+
+        if (st.loadErr) {
+          L(ColorText.red('✗ load: ' + _jsFit(String(st.loadErr).split('\n')[0], 80)));
+          if (String(st.loadErr).includes('\n')) TB(`${sk}_loaderr`, { label: 'load error', initialValue: String(st.loadErr), lines: 6, editable: false });
+        }
+
+        const ex = st.exports || [];
+        const classes = ex.filter(e => e.kind === 'class');
+        const fns = cfg.classOnly ? [] : ex.filter(e => e.kind === 'function');
+        const vals = ex.filter(e => e.kind === 'value');
+        if (fns.length > 0) {
+          L(' ');
+          L(ColorText.dim(`ƒ functions (${fns.length})`));
+          B(fns.map(f => ({ name: `${f.async ? '⏳' : 'ƒ'} ${f.label}(${(f.params || []).join(', ')})`, props: { __jp_fn: f.key } })));
+        }
+        if (classes.length > 0) {
+          L(' ');
+          L(ColorText.dim(`◈ classes (${classes.length})`));
+          B(classes.map(c => ({
+            name: `◈ ${c.label}` + ColorText.dim(` (${c.statics.length}s · ${c.methods.length}m)`),
+            props: { __jp_cls: c.key }
+          })));
+        }
+        if (vals.length > 0) for (const v of vals.slice(0, 6)) L(ColorText.dim(`· ${v.label}: ${v.preview}`));
+        if (!st.loadErr && ex.length === 0) L(ColorText.dim('(nothing exported — ▶ execute still runs the source)'));
+
+        const objs = st.vars.filter(v => v.obj);
+        if (objs.length > 0) {
+          L(' ');
+          L(ColorText.dim(`◉ instances (${objs.length})`));
+          B(objs.slice(0, 8).map(v => ({ name: `◉ ${v.name}${v.ctor ? ColorText.dim(' : ' + v.ctor) : ''}`, props: { __jp_inst: v.name } })));
+        }
+
+        renderLogTail();
+
+        const hh = _jsHosts.get(hostKey);
+        if (hh && hh.stray && hh.stray.trim()) {
+          L(' ');
+          TB(`${sk}_stray`, { label: 'host output (async)', initialValue: hh.stray.slice(-3000), lines: 5, editable: false });
+          L(ColorText.dim('✕ clear host output'), { __jp_stray: 1 });
+        }
+
+        if (st.script) {
+          L(' ');
+          L(`${st.script.ok ? ColorText.green('✓') : ColorText.red('✗')} ` + ColorText.dim(`exit ${st.script.code ?? '?'} · ${st.script.mode}`));
+          const out = [
+            st.script.stdout || '',
+            st.script.stderr ? '\n[stderr]\n' + st.script.stderr : '',
+            st.script.error ? '\n[error] ' + st.script.error : ''
+          ].filter(Boolean).join('');
+          if (out) TB(`${sk}_script_result`, { label: 'out', initialValue: out, lines: Math.min(14, Math.max(4, out.split('\n').length)), editable: false });
+          L(ColorText.dim('✕ clear'), { __jp_view: '' });
+          st.script = st.script;
+        }
+      };
+
+      const renderFlow = () => {
+        L(ColorText.brightCyan('⛓ flow') + ColorText.dim('  steps run in order; "when" skips a step, "repeat" loops it'));
+        if (st.flow.length === 0) L(ColorText.dim('(empty — use 📌 on a log entry or on a method form)'));
+        st.flow.forEach((s, i) => {
+          L(`${i + 1}. ${_jsFit(s.label, 50)}${s.when ? ColorText.dim(' if ' + _jsFit(s.when, 16)) : ''}${s.repeat > 1 ? ColorText.dim(' ×' + s.repeat) : ''}`, { __jp_fl_sel: i });
+          if (i === st.flowSel) {
+            B([
+              { name: ColorText.green('▶'), props: { __jp_fl_runone: i } },
+              { name: '↑', props: { __jp_fl_up: i } },
+              { name: '↓', props: { __jp_fl_down: i } },
+              { name: '✎', props: { __jp_fl_edit: i } },
+              { name: ColorText.red('×'), props: { __jp_fl_del: i } }
+            ]);
+            F(`${fp}_when_${s.u}`, { label: 'when', initialValue: s.when || '', maxWidth: 40, onChange: (v) => { s.when = String(v).trim(); } });
+            F(`${fp}_rep_${s.u}`, {
+              label: 'repeat', initialValue: String(s.repeat || 1), maxWidth: 6,
+              onChange: (v) => { s.repeat = Math.max(1, Math.min(100, parseInt(v, 10) || 1)); }
+            });
+          }
+        });
+        L(' ');
+        F(`${fp}_fjs`, { label: 'logic', initialValue: '', maxWidth: 50 });
+        L(ColorText.dim('  JS with vars, last, set(name, value); "return x" stores $last'));
+        B([
+          { name: '＋ logic step', props: { __jp_fl_addjs: 1 } },
+          { name: ColorText.bgGreen(ColorText.black(' ▶ run flow ')), props: { __jp_fl_run: 1 } },
+          { name: ColorText.orange('◀ back'), props: { __jp_view: '' } }
+        ]);
+        renderLogTail();
+      };
+
+      const renderVars = () => {
+        L(ColorText.brightCyan('🧮 variables') + ColorText.dim('  use $name, $name.path or =expr in any argument; $last = previous result'));
+        if (st.vars.length === 0) L(ColorText.dim('(none yet)'));
+        for (const v of st.vars) {
+          B([
+            { name: `${v.obj ? '◉' : '·'} ${v.name} ${ColorText.dim(': ' + v.type + (v.ctor ? '<' + v.ctor + '>' : '') + '  ' + _jsFit(v.preview, 34))}`, props: v.obj ? { __jp_inst: v.name } : {} },
+            { name: ColorText.red('✕'), props: { __jp_vdel: v.name } }
+          ]);
+        }
+        L(' ');
+        F(`${fp}_vname`, { label: 'name', initialValue: '', maxWidth: 24 });
+        F(`${fp}_vexpr`, { label: '= expr', initialValue: '$last', maxWidth: 40 });
+        B([
+          { name: '＋ set variable', props: { __jp_setvar: 1 } },
+          { name: ColorText.red('🗑 reset all'), props: { __jp_vreset: 1 } },
+          { name: ColorText.orange('◀ back'), props: { __jp_view: '' } }
+        ]);
+      };
+
+      const renderSel = () => {
+        const s = st.sel;
+
+        // ---------- class ----------
+        if (s.k === 'cls' && !s.m) {
+          const c = findExport(s.cls);
+          if (!c) { st.sel = null; return false; }
+          L(ColorText.dim('◈ ') + ColorText.brightMagenta(ColorText.bold(c.label)));
+          if (c.statics.length > 0) {
+            L(ColorText.dim(`static methods (${c.statics.length}) — can also build instances`));
+            for (const m of c.statics) L(`${m.async ? '⏳' : '▶'} ${m.name}(${m.params.join(', ')})`, { __jp_m: m.name });
+          }
+          L(' ');
+          L(ColorText.dim(`new ${c.label}(${(c.ctorParams || []).join(', ')})`));
+          paramFields('c', c.ctorParams || []);
+          F(asName(), { label: 'as', initialValue: autoName(c.label), maxWidth: 24 });
+          const acts = [
+            { name: ColorText.bgGreen(ColorText.black(' 🧪 new ')), props: { __jp_new: 1 } },
+            { name: '📌 flow', props: { __jp_fl_add: 1 } }
+          ];
+          if (st.editStep >= 0) acts.push({ name: ColorText.brightYellow(`💾 save step ${st.editStep + 1}`), props: { __jp_fl_save: 1 } });
+          acts.push({ name: ColorText.orange('◀ back'), props: { __jp_back: 1 } });
+          B(acts);
+          renderLogTail();
+          return true;
+        }
+
+        // ---------- method / function ----------
+        if ((s.k === 'cls' && s.m) || s.k === 'fn' || (s.k === 'inst' && s.m)) {
+          const meta = curMeta();
+          if (!meta) { if (s.m) s.m = null; else st.sel = null; return false; }
+          L(ColorText.dim('▶ ') + ColorText.brightCyan(ColorText.bold(meta.title)));
+          paramFields('a', meta.params);
+          F(asName(), { label: 'as', initialValue: '', maxWidth: 24 });
+          L(ColorText.dim('  "as" keeps the result in a variable (objects become instances)'));
+          const acts = [
+            { name: ColorText.bgGreen(ColorText.black(' ▶ exec ')), props: { __jp_exec: 1 } },
+            { name: '📌 flow', props: { __jp_fl_add: 1 } }
+          ];
+          if (st.editStep >= 0) acts.push({ name: ColorText.brightYellow(`💾 save step ${st.editStep + 1}`), props: { __jp_fl_save: 1 } });
+          acts.push({ name: ColorText.orange('◀ back'), props: { __jp_back: 1 } });
+          B(acts);
+          if (st.log.length > 0) { L(' '); renderEntry(st.log[st.log.length - 1]); }
+          return true;
+        }
+
+        // ---------- instance ----------
+        if (s.k === 'inst') {
+          const ins = st.insp;
+          if (!ins) {
+            L(ColorText.red(`◉ ${s.name}: cannot inspect`));
+            B([{ name: ColorText.orange('◀ back'), props: { __jp_back: 1 } }]);
+            return true;
+          }
+          L(ColorText.dim('◉ ') + ColorText.brightYellow(ColorText.bold(s.name)) + ColorText.dim(` : ${ins.ctor || ins.type}`));
+          TB(`${sk}_inspect_${s.name}`, {
+            label: 'state', initialValue: ins.text || '', editable: false,
+            lines: Math.min(12, Math.max(4, String(ins.text || '').split('\n').length + 1))
+          });
+          if (ins.methods.length > 0) {
+            L(ColorText.dim(`methods (${ins.methods.length})`));
+            for (const m of ins.methods) L(`${m.async ? '⏳' : '▶'} ${m.name}(${m.params.join(', ')})`, { __jp_m: m.name });
+          }
+          L(' ');
+          F(`${fp}_pname`, { label: 'prop', initialValue: '', maxWidth: 20 });
+          F(`${fp}_pexpr`, { label: '= value', initialValue: '', maxWidth: 40 });
+          B([
+            { name: '＋ set property', props: { __jp_setprop: 1 } },
+            { name: ColorText.red('✕ delete'), props: { __jp_vdel: s.name, __jp_back: 1 } },
+            { name: ColorText.orange('◀ back'), props: { __jp_back: 1 } }
+          ]);
+          renderLogTail();
+          return true;
+        }
+        return false;
+      };
+
+      // ---------------------------------------------------------------
+      // ONE DROPDOWN — everything happens inside it.
+      // ---------------------------------------------------------------
+      const ddLabel = st.source === 'none'
+        ? '⌨ javascript'
+        : st.source === 'file'
+          ? `📄 ${_jsFit(path.basename(st.filePath || 'js'), 40)}`
+          : `⌨ ${_jsFit(st.currentCodeFile ? (_jsLoad(st.currentCodeFile)?.name || 'inline') : 'inline', 30)}`;
+
+      await this.DropDown(id, `${sk}_dd`, async () => {
+
+        // ================ RECENTS ================
+        if (st.view === 'recents') {
+          L(ColorText.orange('◀ back'), { __jp_view: '' });
+          const list = _jsList();
+          if (list.length === 0) L(ColorText.dim('(no saved codes)'));
+          else for (const c of list) {
+            B([
+              { name: `📄 ${_jsFit(c.name, 26)}`, props: { __jp_loadRecent: c.file } },
+              { name: c.pinned ? '📌' : '☆', props: { __jp_pinRecent: c.file } },
+              { name: '✎', props: { __jp_renameRecent: c.file } },
+              { name: '🗑', props: { __jp_delRecent: c.file } }
+            ]);
+          }
+          return;
+        }
+
+        // ================ NO SOURCE ================
+        if (st.source === 'none') {
+          await this.File(id, { name: fpn, multiple: false, filter: fFilter, startPath: cfg.startPath || process.cwd(), displayName: '📁 file' });
+          const code = await this.TextEditor(id, `${fp}_code`, { label: '', buttonText: '✎ code', initialValue: '', title: 'JavaScript' });
+          if (code && code.trim()) {
+            resetPlay();
+            st.source = 'code'; st.code = code; st.filePath = null; st.currentCodeFile = null;
+            saveCurrent();
+          }
+          const n = _jsList().length;
+          if (n > 0) L(ColorText.dim(`🕘 recents (${n})`), { __jp_view: 'recents' });
+          if (st.source === 'none') return;
+        }
+
+        await ensureLoaded(false);
+
+        if (st.view === 'flow') { renderFlow(); return; }
+        if (st.view === 'vars') { renderVars(); return; }
+
+        if (st.sel) {
+          await refreshInsp();
+          if (st.sel && renderSel()) return;
+        }
+        renderRoot();
+      }, {
+        up_buttontext: ddLabel,
+        down_buttontext: ddLabel,
+        up_emoji: '▶',
+        down_emoji: '▼'
+      });
+
+      return st;
+    };
+
+    // Previous (class/method form) interface, kept reachable via { legacy: true }.
+    this._JavaScriptLegacy = async (id, codeOrPath = '', config = {}) => {
       if (!this.Builds.has(id)) {
         if (this.Log) console.log(`this.JavaScript() Error - userBuild not found | BuildID: ${id}`);
         return null;

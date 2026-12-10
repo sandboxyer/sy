@@ -1,4 +1,5 @@
 test.js
+output.json
 config.json
 processes.json
 sydb_throughput_errors.txt
