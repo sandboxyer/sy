@@ -19817,12 +19817,18 @@ function levenshteinDistance(str1, str2) {
         const edges = Array.isArray(persisted.edges) ? persisted.edges : [];
         let selected     = typeof persisted.selected === 'number' ? persisted.selected : 0;
         let selectedEdge = typeof persisted.selectedEdge === 'number' ? persisted.selectedEdge : -1;
+        // Flow model (null = Freeform: plain boxes, original behaviour).
+        let model = (persisted.model && typeof persisted.model === 'object') ? persisted.model : null;
+        let lastFlowName = typeof persisted.lastFlowName === 'string' ? persisted.lastFlowName : '';
 
         let drag      = null;
         let panning   = null;
         let portDrag  = null;
         let menu      = null;
         let editing   = null;
+        let outputView = null;
+        let notice    = '';
+        let noticeAt  = 0;
 
         let mouseSX = -1, mouseSY = -1;
         let mouseWX = 0,  mouseWY = 0;
@@ -19906,6 +19912,590 @@ function levenshteinDistance(str1, str2) {
           if (fromId === toId) return;
           if (edges.some(e => e.from === fromId && e.to === toId)) return;
           edges.push({ from: fromId, to: toId, fromPort, toPort });
+        }
+
+        // ==============================================================
+        // FLOW MODELS — selection / creation / customization, code
+        // generation (run + export .js) and global save / load of flows
+        // and models.
+        //   flows  → ~/.syapp/flows/<name>.json
+        //   models → ~/.syapp/flow_models/<name>.json
+        // ==============================================================
+        const FLOW_HOME_DIR   = path.join(os.homedir(), '.syapp');
+        const FLOW_SAVES_DIR  = path.join(FLOW_HOME_DIR, 'flows');
+        const FLOW_MODELS_DIR = path.join(FLOW_HOME_DIR, 'flow_models');
+
+        function flash(msg) { notice = String(msg == null ? '' : msg); noticeAt = Date.now(); }
+        function cloneJSON(v) { return JSON.parse(JSON.stringify(v)); }
+        function safeFileName(s) { return String(s == null ? '' : s).trim().replace(/[^\w.\- ]/g, '_').slice(0, 80); }
+        function toLine(s) { return String(s == null ? '' : s).replace(/\n/g, '\\n'); }
+        function fromLine(s) { return String(s == null ? '' : s).replace(/\\n/g, '\n'); }
+        function ensureDir(d) { try { if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true }); } catch (_) {} }
+        function listSaved(dir) {
+          ensureDir(dir);
+          try {
+            return fs.readdirSync(dir).filter(f => f.endsWith('.json')).map(f => f.slice(0, -5)).sort();
+          } catch (_) { return []; }
+        }
+        function readSaved(dir, nm) {
+          try { return JSON.parse(fs.readFileSync(path.join(dir, safeFileName(nm) + '.json'), 'utf8')); }
+          catch (_) { return null; }
+        }
+        function writeSaved(dir, nm, data) {
+          ensureDir(dir);
+          const file = path.join(dir, safeFileName(nm) + '.json');
+          fs.writeFileSync(file, JSON.stringify(data, null, 2));
+          return file;
+        }
+        function deleteSaved(dir, nm) {
+          try { fs.unlinkSync(path.join(dir, safeFileName(nm) + '.json')); return true; }
+          catch (_) { return false; }
+        }
+
+        // ---------------- model creation capabilities ----------------
+        function createModel(mname, opts = {}) {
+          return {
+            kind: 'syapp-flow-model',
+            version: 1,
+            name: String(mname || 'Custom model'),
+            description: String(opts.description || ''),
+            builtin: !!opts.builtin,
+            prelude: String(opts.prelude || ''),
+            nodeTypes: []
+          };
+        }
+        function parseFieldsSpec(spec) {
+          return String(spec == null ? '' : spec).split(';').map(s => s.trim()).filter(Boolean).map(s => {
+            const eqi = s.indexOf('=');
+            const key = (eqi < 0 ? s : s.slice(0, eqi)).trim().replace(/[^\w$]/g, '');
+            return { key, label: key, default: eqi < 0 ? '' : s.slice(eqi + 1).trim() };
+          }).filter(f => f.key);
+        }
+        function fieldsToSpec(fields) {
+          return (fields || []).map(f => f.key + '=' + (f.default == null ? '' : f.default)).join('; ');
+        }
+        function addNodeType(m, spec) {
+          if (!m || !spec) return null;
+          if (!Array.isArray(m.nodeTypes)) m.nodeTypes = [];
+          const tid = String(spec.id || spec.label || '').trim().replace(/[^\w$-]/g, '_') || ('type' + (m.nodeTypes.length + 1));
+          const fields = Array.isArray(spec.fields)
+            ? spec.fields.map(f => ({ key: f.key, label: f.label || f.key, default: f.default == null ? '' : String(f.default) }))
+            : parseFieldsSpec(spec.fields);
+          const t = {
+            id: tid,
+            label: String(spec.label || tid),
+            template: String(spec.template == null ? '' : spec.template),
+            fields,
+            blockKind: (spec.blockKind === 'block' || spec.blockKind === 'if') ? spec.blockKind : ''
+          };
+          const i = m.nodeTypes.findIndex(x => x.id === tid);
+          if (i >= 0) m.nodeTypes[i] = t; else m.nodeTypes.push(t);
+          return t;
+        }
+
+        // Default, FIXED model built with the same capabilities above.
+        function buildJsLogicKit() {
+          const m = createModel('JS Logic Kit', {
+            builtin: true,
+            description: 'Each node is a JavaScript step. Run the flow or export it as a .js file.',
+            prelude: "const fs = require('fs');\nconst path = require('path');"
+          });
+          const T = (tid, label, fields, template, blockKind) =>
+            addNodeType(m, { id: tid, label, fields, template, blockKind });
+          T('start',    'Start',        '', '// --- flow start ---');
+          T('var',      'Variable',     'name=x; value=0', 'let {{name}} = {{value}};');
+          T('set',      'Assign',       'name=x; value=x + 1', '{{name}} = {{value}};');
+          T('log',      'Log',          "value='hello'", 'console.log({{value}});');
+          T('http',     'HTTP Request', "method=GET; url='https://example.com'; body=undefined; into=res",
+            "let {{into}} = await fetch({{url}}, { method: '{{method}}', body: {{body}} }).then((r) => r.text());");
+          T('json',     'Parse JSON',   'from=res; into=data', 'let {{into}} = JSON.parse({{from}});');
+          T('read',     'Read File',    "path='./input.txt'; into=content", "let {{into}} = fs.readFileSync({{path}}, 'utf8');");
+          T('write',    'Write File',   "path='./output.txt'; data=content", 'fs.writeFileSync({{path}}, String({{data}}));');
+          T('append',   'Append File',  "path='./output.txt'; data=content", 'fs.appendFileSync({{path}}, String({{data}}));');
+          T('delete',   'Delete File',  "path='./output.txt'", 'if (fs.existsSync({{path}})) fs.unlinkSync({{path}});');
+          T('exists',   'File Exists',  "path='./input.txt'; into=found", 'let {{into}} = fs.existsSync({{path}});');
+          T('listdir',  'List Dir',     "dir='.'; into=files", 'let {{into}} = fs.readdirSync({{dir}});');
+          T('if',       'If',           'cond=x > 0', 'if ({{cond}})', 'if');
+          T('while',    'While',        'cond=x < 10', 'while ({{cond}})', 'block');
+          T('for',      'For Range',    'var=i; from=0; to=10', 'for (let {{var}} = {{from}}; {{var}} < {{to}}; {{var}}++)', 'block');
+          T('foreach',  'For Each',     'item=item; list=files', 'for (const {{item}} of {{list}})', 'block');
+          T('break',    'Break',        '', 'break;');
+          T('continue', 'Continue',     '', 'continue;');
+          T('wait',     'Wait (ms)',    'ms=1000', 'await new Promise((r) => setTimeout(r, {{ms}}));');
+          T('code',     'Custom JS',    "code=console.log('custom')", '{{code}}');
+          return m;
+        }
+
+        // ---------------- typed nodes ----------------
+        function typeOf(n) {
+          if (!model || !n || !n.kind || !Array.isArray(model.nodeTypes)) return null;
+          return model.nodeTypes.find(t => t.id === n.kind) || null;
+        }
+        function refreshNodeLabel(n) {
+          const t = typeOf(n);
+          if (!t) return;
+          if (!n.props || typeof n.props !== 'object') n.props = {};
+          for (const f of (t.fields || [])) if (n.props[f.key] === undefined) n.props[f.key] = f.default;
+          const f0 = (t.fields || [])[0];
+          let lbl = t.label + (f0 ? ': ' + String(n.props[f0.key] == null ? '' : n.props[f0.key]) : '');
+          lbl = lbl.replace(/[\x00-\x1f]/g, ' ');
+          if (lbl.length > 32) lbl = lbl.slice(0, 31) + '…';
+          n.label = lbl;
+          n.w = Math.max(lbl.length + 4, 12);
+        }
+        function refreshAllLabels() { for (const n of nodes) refreshNodeLabel(n); }
+        function addTypedNode(t, at) {
+          const prev = nodes[selected];
+          const n = makeNode(0, 0, t.label);
+          n.kind = t.id;
+          n.props = {};
+          refreshNodeLabel(n);
+          if (at) {
+            n.x = at.x - Math.floor(n.w / 2);
+            n.y = at.y - 1;
+          } else if (prev && prev !== n) {
+            n.x = prev.x + prev.w + 6;
+            n.y = prev.y;
+            if (!edges.some(e => e.from === prev.id && e.fromPort === 'e')) addEdge(prev.id, n.id, 'e', 'w');
+          } else {
+            n.x = cam.x + Math.floor(CW / 2) - Math.floor(n.w / 2);
+            n.y = cam.y + Math.floor(CH / 2) - 1;
+          }
+          selected = nodes.indexOf(n);
+          selectedEdge = -1;
+          if (n.x < cam.x || n.x + n.w > cam.x + CW || n.y < cam.y || n.y + n.h > cam.y + CH) {
+            cam.x = n.x - Math.floor(CW / 2);
+            cam.y = n.y - Math.floor(CH / 2);
+          }
+          return n;
+        }
+
+        // ---------------- code generation ----------------
+        function fillTemplate(tpl, props) {
+          return String(tpl == null ? '' : tpl).replace(/\{\{\s*([\w$]+)\s*\}\}/g, (m0, k) =>
+            (props && props[k] !== undefined && props[k] !== null) ? String(props[k]) : '');
+        }
+        function findStartNode() {
+          const typed = nodes.find(n => n.kind === 'start' && typeOf(n));
+          if (typed) return typed;
+          const incoming = new Set(edges.map(e => e.to));
+          return nodes.find(n => !incoming.has(n.id)) || nodes[0] || null;
+        }
+        function generateFlowJS() {
+          const body = [];
+          const visited = new Set();
+          const walk = (startId, depth) => {
+            let cur = startId;
+            while (cur !== null && cur !== undefined) {
+              const n = nodeById(cur);
+              if (!n) break;
+              const pad = '  '.repeat(depth);
+              if (visited.has(cur)) { body.push(pad + '// -> continues at "' + n.label + '"'); break; }
+              visited.add(cur);
+              const t = typeOf(n);
+              const outs = edges.filter(e => e.from === cur);
+              if (!t) {
+                body.push(pad + '// [' + n.label + '] (no type in model "' + (model ? model.name : 'Freeform') + '")');
+                cur = outs.length ? outs[0].to : null;
+                continue;
+              }
+              const code = fillTemplate(t.template, n.props);
+              if (t.blockKind === 'block' || t.blockKind === 'if') {
+                const bodyE = outs.find(e => e.fromPort === 's');
+                const elseE = t.blockKind === 'if' ? outs.find(e => e.fromPort === 'w') : null;
+                const nextE = outs.find(e => e !== bodyE && e !== elseE);
+                body.push(pad + code + ' {');
+                if (bodyE) walk(bodyE.to, depth + 1);
+                if (elseE) { body.push(pad + '} else {'); walk(elseE.to, depth + 1); }
+                body.push(pad + '}');
+                cur = nextE ? nextE.to : null;
+              } else {
+                for (const ln of code.split('\n')) body.push(pad + ln);
+                for (const extra of outs.slice(1)) {
+                  const en = nodeById(extra.to);
+                  body.push(pad + '// (extra branch to "' + (en ? en.label : '?') + '" ignored - use If/While for branching)');
+                }
+                cur = outs.length ? outs[0].to : null;
+              }
+            }
+          };
+          const start = findStartNode();
+          if (start) walk(start.id, 1);
+          const orphans = nodes.filter(n => !visited.has(n.id));
+          if (orphans.length) body.push('  // unreachable nodes: ' + orphans.map(n => '"' + n.label + '"').join(', '));
+
+          const out = [
+            '// Generated by SyAPP Flow',
+            '// flow: ' + name + '   model: ' + (model ? model.name : 'Freeform'),
+            '// ' + new Date().toISOString(),
+            ''
+          ];
+          if (model && model.prelude) for (const ln of String(model.prelude).split('\n')) out.push(ln);
+          out.push('', '(async () => {');
+          for (const ln of body) out.push(ln);
+          out.push('})().catch((e) => { console.error(e); process.exitCode = 1; });', '');
+          return out.join('\n');
+        }
+
+        async function runFlow() {
+          if (!model) { flash('Freeform has no code: switch to a model first (m)'); render(); return; }
+          const code = generateFlowJS();
+          outputView = { title: 'Running flow…', lines: ['running ' + nodes.length + ' node(s)…'], scroll: 0 };
+          render();
+          let r;
+          try { r = await _jsRunInline(code, { timeout: 60000 }); }
+          catch (e) { r = { ok: false, error: e && e.message ? e.message : String(e) }; }
+          if (done) return;
+          const lines = [];
+          lines.push((r.ok ? '✓ finished' : '✗ failed') + '  exit ' + (r.code == null ? '?' : r.code) + (r.signal ? ' (' + r.signal + ')' : ''));
+          lines.push('');
+          const add = (txt) => { for (const ln of String(txt).replace(/\r/g, '').split('\n')) lines.push(ln); };
+          if (r.stdout) add(r.stdout);
+          if (r.stderr) { lines.push('', '[stderr]'); add(r.stderr); }
+          if (r.error) lines.push('', '[error] ' + r.error);
+          outputView = { title: 'Flow output  (Up/Down PgUp/PgDn scroll, Esc close)', lines, scroll: 0 };
+          render();
+        }
+        function previewCode() {
+          if (!model) { flash('Freeform has no code: switch to a model first (m)'); return; }
+          outputView = { title: 'Generated code  (Esc close)', lines: generateFlowJS().split('\n'), scroll: 0 };
+        }
+        function exportFlow() {
+          if (!model) { flash('Freeform has no code: switch to a model first (m)'); return; }
+          const def = path.resolve(process.cwd(), (safeFileName(lastFlowName || name) || 'flow') + '.js');
+          askInput('Export .js to', def, v => {
+            const target = path.resolve(process.cwd(), String(v || '').trim() || def);
+            try {
+              ensureDir(path.dirname(target));
+              fs.writeFileSync(target, generateFlowJS());
+              flash('Exported → ' + target);
+            } catch (e) { flash('Export failed: ' + e.message); }
+          });
+        }
+
+        // ---------------- text input (prompt) ----------------
+        function askInput(label, initial, onDone, max) {
+          menu = null;
+          editing = { node: null, buf: String(initial == null ? '' : initial), label, onDone, max: max || 400 };
+        }
+
+        // ---------------- global save / load of flows ----------------
+        function flowSnapshot(nm) {
+          return {
+            kind: 'syapp-flow',
+            version: 1,
+            name: nm,
+            savedAt: new Date().toISOString(),
+            state: {
+              cam: { x: cam.x, y: cam.y },
+              nextId,
+              nodes: cloneJSON(nodes),
+              edges: cloneJSON(edges),
+              model: model ? cloneJSON(model) : null
+            }
+          };
+        }
+        function applyFlowState(s) {
+          if (!s || typeof s !== 'object') return false;
+          nodes.length = 0;
+          for (const n of (Array.isArray(s.nodes) ? s.nodes : [])) nodes.push(n);
+          edges.length = 0;
+          for (const e of (Array.isArray(s.edges) ? s.edges : [])) edges.push(e);
+          const maxId = nodes.reduce((a, n) => Math.max(a, Number(n.id) || 0), 0);
+          nextId = Math.max(Number(s.nextId) || 0, maxId + 1);
+          if (s.cam && typeof s.cam === 'object') { cam.x = Number(s.cam.x) || 0; cam.y = Number(s.cam.y) || 0; }
+          model = (s.model && typeof s.model === 'object') ? s.model : null;
+          selected = nodes.length ? 0 : -1;
+          selectedEdge = -1;
+          hoverNode = null; drag = null; portDrag = null; panning = null;
+          return true;
+        }
+        function saveFlowPrompt() {
+          askInput('Save flow as', lastFlowName || name, v => {
+            const nm = safeFileName(v);
+            if (!nm) { flash('Save cancelled'); return; }
+            try {
+              const file = writeSaved(FLOW_SAVES_DIR, nm, flowSnapshot(nm));
+              lastFlowName = nm;
+              flash('Flow saved → ' + file);
+            } catch (e) { flash('Save failed: ' + e.message); }
+          }, 80);
+        }
+        function openLoadFlowMenu() {
+          const items = listSaved(FLOW_SAVES_DIR).map(nm => ({
+            label: nm,
+            action: () => {
+              const data = readSaved(FLOW_SAVES_DIR, nm);
+              if (data && applyFlowState(data.state || data)) { lastFlowName = nm; flash('Flow loaded: ' + nm + '  (model: ' + (model ? model.name : 'Freeform') + ')'); }
+              else flash('Invalid flow file: ' + nm);
+            }
+          }));
+          if (!items.length) items.push({ label: '(no saved flows)', action: openModelMenu });
+          items.push({ label: '< Back', action: openModelMenu });
+          openList('Load flow', items);
+        }
+        function openDeleteFlowMenu() {
+          const items = listSaved(FLOW_SAVES_DIR).map(nm => ({
+            label: 'Delete ' + nm,
+            action: () => { flash(deleteSaved(FLOW_SAVES_DIR, nm) ? 'Deleted flow ' + nm : 'Could not delete ' + nm); openDeleteFlowMenu(); }
+          }));
+          if (!items.length) items.push({ label: '(no saved flows)', action: openModelMenu });
+          items.push({ label: '< Back', action: openModelMenu });
+          openList('Delete saved flow', items);
+        }
+
+        // ---------------- menus ----------------
+        function openList(title, items) {
+          menu = { sx: 2, sy: 1, items, sel: 0, top: 0, title };
+        }
+        function modelName() { return model ? model.name : 'Freeform'; }
+        function openModelMenu() {
+          const items = [];
+          items.push({ label: 'Switch model…', action: openSwitchModelMenu });
+          if (model && Array.isArray(model.nodeTypes) && model.nodeTypes.length) {
+            items.push({ label: '+ Add node…', action: () => openAddNodeMenu(null) });
+            const sn = nodes[selected];
+            if (sn && typeOf(sn)) items.push({ label: 'Edit fields of "' + sn.label + '"…', action: () => openFieldsMenu(sn) });
+            items.push({ label: '▶ Run flow  (r)', action: () => { runFlow(); } });
+            items.push({ label: 'Preview code', action: previewCode });
+            items.push({ label: 'Export .js…', action: exportFlow });
+          }
+          items.push({ label: 'Customize model…', action: openCustomizeMenu });
+          items.push({ label: 'Save flow (with model)…', action: saveFlowPrompt });
+          items.push({ label: 'Load flow…', action: openLoadFlowMenu });
+          items.push({ label: 'Delete saved flow…', action: openDeleteFlowMenu });
+          items.push({ label: 'Help', action: showFlowHelp });
+          items.push({ label: 'Close', action: () => {} });
+          openList('Model: ' + modelName(), items);
+        }
+        function openSwitchModelMenu() {
+          const items = [
+            { label: 'Freeform (plain boxes)', action: () => { model = null; flash('Model: Freeform'); } },
+            { label: 'JS Logic Kit (built-in, fixed)', action: () => { model = buildJsLogicKit(); refreshAllLabels(); flash('Model: JS Logic Kit'); } }
+          ];
+          for (const nm of listSaved(FLOW_MODELS_DIR)) {
+            items.push({
+              label: 'Library: ' + nm,
+              action: () => {
+                const m = readSaved(FLOW_MODELS_DIR, nm);
+                if (m && Array.isArray(m.nodeTypes)) { model = m; model.builtin = false; refreshAllLabels(); flash('Model: ' + model.name); }
+                else flash('Invalid model file: ' + nm);
+              }
+            });
+          }
+          items.push({ label: '< Back', action: openModelMenu });
+          openList('Switch model', items);
+        }
+        function openAddNodeMenu(at) {
+          if (!model || !Array.isArray(model.nodeTypes) || !model.nodeTypes.length) { flash('This model has no node types'); return; }
+          const items = model.nodeTypes.map(t => ({
+            label: t.label + (t.blockKind ? '  { }' : ''),
+            action: () => { addTypedNode(t, at); }
+          }));
+          items.push({ label: '< Back', action: openModelMenu });
+          openList('Add node: ' + modelName(), items);
+        }
+        function openFieldsMenu(n) {
+          const t = typeOf(n);
+          if (!t) { flash('Node has no type in this model'); return; }
+          refreshNodeLabel(n);
+          const items = (t.fields || []).map(f => ({
+            label: f.label + ' = ' + String(n.props[f.key] == null ? '' : n.props[f.key]),
+            action: () => askInput(t.label + ' > ' + f.label, n.props[f.key] == null ? '' : n.props[f.key], v => {
+              n.props[f.key] = v;
+              refreshNodeLabel(n);
+              openFieldsMenu(n);
+            })
+          }));
+          if (!items.length) items.push({ label: '(no fields)', action: () => {} });
+          items.push({ label: '< Done', action: () => {} });
+          openList('Fields: ' + t.label, items);
+        }
+        function editableModel() {
+          if (!model) {
+            model = createModel('Custom model');
+            flash('New custom model created');
+          } else if (model.builtin) {
+            model = cloneJSON(model);
+            model.builtin = false;
+            model.name = model.name + ' (custom)';
+            flash('Built-in model is fixed: editing copy "' + model.name + '"');
+          }
+          return model;
+        }
+        function openCustomizeMenu() {
+          const items = [
+            { label: 'New empty model…', action: () => askInput('New model name', 'My model', v => {
+              model = createModel(v.trim() || 'My model');
+              flash('Model "' + model.name + '" created');
+              openCustomizeMenu();
+            }, 60) },
+            { label: 'New model from JS Logic Kit…', action: () => askInput('New model name', 'My JS kit', v => {
+              model = buildJsLogicKit();
+              model.builtin = false;
+              model.name = v.trim() || 'My JS kit';
+              refreshAllLabels();
+              flash('Model "' + model.name + '" created');
+              openCustomizeMenu();
+            }, 60) },
+            { label: 'Rename model…', action: () => {
+              const m = editableModel();
+              askInput('Model name', m.name, v => { if (v.trim()) m.name = v.trim(); openCustomizeMenu(); }, 60);
+            } },
+            { label: 'Edit prelude (\\n = newline)…', action: () => {
+              const m = editableModel();
+              askInput('Prelude', toLine(m.prelude), v => { m.prelude = fromLine(v); openCustomizeMenu(); });
+            } },
+            { label: 'Add node type…', action: addNodeTypeWizard },
+            { label: 'Edit node types…', action: openEditTypesMenu },
+            { label: 'Save model to library', action: () => {
+              const m = editableModel();
+              try { flash('Model saved → ' + writeSaved(FLOW_MODELS_DIR, m.name, m)); }
+              catch (e) { flash('Save failed: ' + e.message); }
+            } },
+            { label: 'Delete model from library…', action: openDeleteModelMenu },
+            { label: '< Back', action: openModelMenu }
+          ];
+          openList('Customize: ' + modelName(), items);
+        }
+        function addNodeTypeWizard() {
+          const m = editableModel();
+          const spec = {};
+          askInput('Type id (e.g. sum)', '', v1 => {
+            spec.id = v1.trim();
+            if (!spec.id) { flash('Cancelled'); return; }
+            askInput('Label', spec.id, v2 => {
+              spec.label = v2.trim() || spec.id;
+              askInput('Fields  key=default; key2=default', '', v3 => {
+                spec.fields = v3;
+                askInput('JS template, {{key}} = field (\\n = newline)', '', v4 => {
+                  spec.template = fromLine(v4);
+                  askInput('Block kind: none | block | if', 'none', v5 => {
+                    spec.blockKind = v5.trim();
+                    const t = addNodeType(m, spec);
+                    refreshAllLabels();
+                    flash('Node type "' + t.label + '" added to ' + m.name);
+                    openCustomizeMenu();
+                  }, 10);
+                });
+              });
+            }, 60);
+          }, 40);
+        }
+        function openEditTypesMenu() {
+          const m = editableModel();
+          const items = (m.nodeTypes || []).map(t => ({ label: t.label + '  [' + t.id + ']', action: () => openTypeMenu(t) }));
+          if (!items.length) items.push({ label: '(no node types)', action: openCustomizeMenu });
+          items.push({ label: '< Back', action: openCustomizeMenu });
+          openList('Node types: ' + m.name, items);
+        }
+        function openTypeMenu(t) {
+          const m = model;
+          const items = [
+            { label: 'Label: ' + t.label, action: () => askInput('Label', t.label, v => {
+              t.label = v.trim() || t.label; refreshAllLabels(); openTypeMenu(t);
+            }, 60) },
+            { label: 'Fields: ' + (fieldsToSpec(t.fields) || '(none)'), action: () => askInput('Fields  key=default; ...', fieldsToSpec(t.fields), v => {
+              t.fields = parseFieldsSpec(v); refreshAllLabels(); openTypeMenu(t);
+            }) },
+            { label: 'Template: ' + toLine(t.template), action: () => askInput('Template ({{key}}, \\n = newline)', toLine(t.template), v => {
+              t.template = fromLine(v); openTypeMenu(t);
+            }) },
+            { label: 'Block kind: ' + (t.blockKind || 'none') + '  (cycle)', action: () => {
+              t.blockKind = t.blockKind === '' ? 'block' : (t.blockKind === 'block' ? 'if' : '');
+              openTypeMenu(t);
+            } },
+            { label: 'Delete this type', action: () => {
+              m.nodeTypes = m.nodeTypes.filter(x => x !== t);
+              flash('Node type "' + t.label + '" deleted');
+              openEditTypesMenu();
+            } },
+            { label: '< Back', action: openEditTypesMenu }
+          ];
+          openList('Type: ' + t.id, items);
+        }
+        function openDeleteModelMenu() {
+          const items = listSaved(FLOW_MODELS_DIR).map(nm => ({
+            label: 'Delete ' + nm,
+            action: () => { flash(deleteSaved(FLOW_MODELS_DIR, nm) ? 'Deleted model ' + nm : 'Could not delete ' + nm); openDeleteModelMenu(); }
+          }));
+          if (!items.length) items.push({ label: '(no saved models)', action: openCustomizeMenu });
+          items.push({ label: '< Back', action: openCustomizeMenu });
+          openList('Delete model from library', items);
+        }
+        function showFlowHelp() {
+          outputView = {
+            title: 'Flow help  (Esc close)',
+            scroll: 0,
+            lines: [
+              'KEYS',
+              '  m          model menu (also: click the bottom status bar)',
+              '  r          run the flow (typed models)',
+              '  Enter      edit fields of the selected typed node',
+              '  a / x      add / delete node      Tab: select next node',
+              '  Arrows     pan                    h j k l: move selected node',
+              '  q          save state and return',
+              '',
+              'CODE FLOW (models with node types)',
+              '  Execution starts at the "Start" node (or the first node without incoming edges).',
+              '  Connect nodes port-to-port to define the order.',
+              '  Normal node : the first outgoing edge is the next step.',
+              '  Block node  (If / While / For / For Each):',
+              '     edge leaving the BOTTOM port  = body',
+              '     edge leaving the LEFT port    = else (If only)',
+              '     any other outgoing edge       = next step after the block',
+              '  Field values are JavaScript expressions (text needs quotes).',
+              '  HTTP "method" is plain text (GET, POST, ...).',
+              '',
+              'MODELS',
+              '  Built-in models are fixed: customizing creates an editable copy.',
+              '  Templates use {{key}} for fields; type \\n for a new line.',
+              '',
+              'STORAGE',
+              '  flows  : ' + FLOW_SAVES_DIR,
+              '  models : ' + FLOW_MODELS_DIR
+            ]
+          };
+        }
+        function drawOutput(g) {
+          if (!outputView) return;
+          const x0 = 1, y0 = 0;
+          const w = Math.max(10, CW - 2);
+          const h = Math.max(4, CH);
+          const BORDER = '\x1b[97m';
+          put(g, x0, y0, '┌', BORDER);
+          put(g, x0 + w - 1, y0, '┐', BORDER);
+          put(g, x0, y0 + h - 1, '└', BORDER);
+          put(g, x0 + w - 1, y0 + h - 1, '┘', BORDER);
+          for (let i = x0 + 1; i < x0 + w - 1; i++) {
+            put(g, i, y0, '─', BORDER);
+            put(g, i, y0 + h - 1, '─', BORDER);
+          }
+          for (let j = y0 + 1; j < y0 + h - 1; j++) {
+            put(g, x0, j, '│', BORDER);
+            put(g, x0 + w - 1, j, '│', BORDER);
+          }
+          const title = Array.from(' ' + (outputView.title || '') + ' ');
+          for (let k = 0; k < title.length && k < w - 4; k++) put(g, x0 + 2 + k, y0, title[k], CYAN);
+          const inner = w - 2;
+          const rows = h - 2;
+          const maxScroll = Math.max(0, outputView.lines.length - rows);
+          if (outputView.scroll > maxScroll) outputView.scroll = maxScroll;
+          if (outputView.scroll < 0) outputView.scroll = 0;
+          for (let r = 0; r < rows; r++) {
+            const raw = outputView.lines[outputView.scroll + r];
+            const chars = raw == null ? [] : Array.from(
+              String(raw)
+                .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+                .replace(/\t/g, '  ')
+                .replace(/[\x00-\x1f\x7f]/g, '')
+            );
+            for (let k = 0; k < inner; k++) put(g, x0 + 1 + k, y0 + 1 + r, k < chars.length ? chars[k] : ' ');
+          }
+          if (maxScroll > 0) {
+            const info = ' ' + (outputView.scroll + 1) + '-' + Math.min(outputView.lines.length, outputView.scroll + rows) + '/' + outputView.lines.length + ' ';
+            for (let k = 0; k < info.length && k < w - 4; k++) put(g, x0 + w - 2 - info.length + k, y0 + h - 1, info[k], BORDER);
+          }
         }
 
         function makeCanvas(w, h) {
@@ -20140,8 +20730,10 @@ function levenshteinDistance(str1, str2) {
 
         function menuBox() {
           if (!menu) return null;
-          const w = Math.max(...menu.items.map(it => it.label.length)) + 4;
-          const h = menu.items.length + 2;
+          const labelLens = menu.items.map(it => it.label.length);
+          if (menu.title) labelLens.push(menu.title.length + 2);
+          const w = Math.min(Math.max(...labelLens) + 4, Math.max(8, CW));
+          const h = Math.min(menu.items.length + 2, Math.max(3, CH));
           let x = menu.sx, y = menu.sy;
           if (x + w > CW) x = Math.max(0, CW - w);
           if (y + h > CH) y = Math.max(0, CH - h);
@@ -20157,8 +20749,10 @@ function levenshteinDistance(str1, str2) {
           if (!b) return -1;
           if (sx <= b.x || sx >= b.x + b.w - 1) return -1;
           const relY = sy - b.y - 1;
-          if (relY < 0 || relY >= menu.items.length) return -1;
-          return relY;
+          if (relY < 0 || relY >= b.h - 2) return -1;
+          const idx = relY + (menu.top || 0);
+          if (idx >= menu.items.length) return -1;
+          return idx;
         }
         function drawMenu(g) {
           const b = menuBox();
@@ -20178,8 +20772,19 @@ function levenshteinDistance(str1, str2) {
             put(g, b.x + b.w - 1, j, '│', BORDER);
           }
 
-          menu.items.forEach((it, i) => {
-            const y = b.y + 1 + i;
+          const top = menu.top || 0;
+          const rows = b.h - 2;
+          if (menu.title) {
+            const tt = ' ' + menu.title + ' ';
+            for (let k = 0; k < tt.length && k < b.w - 4; k++) put(g, b.x + 2 + k, b.y, tt[k], BORDER);
+          }
+          if (top > 0) put(g, b.x + b.w - 2, b.y, '▲', BORDER);
+          if (top + rows < menu.items.length) put(g, b.x + b.w - 2, b.y + b.h - 1, '▼', BORDER);
+          for (let r = 0; r < rows; r++) {
+            const i = top + r;
+            const it = menu.items[i];
+            if (!it) break;
+            const y = b.y + 1 + r;
             const sel = i === menu.sel;
             const inner = b.w - 2;
             let text = ' ' + it.label;
@@ -20188,19 +20793,22 @@ function levenshteinDistance(str1, str2) {
             for (let k = 0; k < inner; k++) {
               put(g, b.x + 1 + k, y, text[k], sel ? REV : null);
             }
-          });
+          }
         }
 
         function statusLeft() {
-          return (
+          const base = (
             ' CAM (' + cam.x + ',' + cam.y + ')' +
             '   MOUSE (' + mouseWX + ',' + mouseWY + ')' +
             '   N:' + nodes.length + ' E:' + edges.length +
+            '   MODEL: ' + (model ? model.name : 'Freeform') +
             (selectedEdge >= 0 ? '   [edge selected]' : '')
           );
+          if (notice && Date.now() - noticeAt < 6000) return ' » ' + notice + '   |' + base;
+          return base;
         }
         function statusRight() {
-          return ' R-click: menu   L-drag: move/port   Arrows: pan   x: delete   q: quit ';
+          return ' [ m: MODEL MENU ]   r: run   Enter: fields   R-click: menu   L-drag: move/port   Arrows: pan   x: delete   q: quit ';
         }
 
         function render() {
@@ -20247,14 +20855,22 @@ function levenshteinDistance(str1, str2) {
           });
 
           drawMenu(g);
+          drawOutput(g);
 
           let out = '\x1b[H';
           for (let y = 0; y < CH; y++) out += g[y].join('') + '\r\n';
 
           let line1 = statusLeft();
-          let line2 = editing
-            ? ' EDIT: ' + editing.buf + '_   [Enter: save  Esc: cancel]'
-            : statusRight();
+          let line2;
+          if (editing) {
+            const lbl = ' ' + (editing.label || 'EDIT') + ': ';
+            const hint = '_   [Enter: ok  Esc: cancel]';
+            const room = Math.max(5, CW - lbl.length - hint.length);
+            const shown = editing.buf.length > room ? '…' + editing.buf.slice(-(room - 1)) : editing.buf;
+            line2 = lbl + shown + hint;
+          } else {
+            line2 = statusRight();
+          }
 
           if (line1.length > CW) line1 = line1.slice(0, CW);
           else line1 = line1 + ' '.repeat(CW - line1.length);
@@ -20274,6 +20890,13 @@ function levenshteinDistance(str1, str2) {
             label: 'Create node here',
             action: () => { addNodeAt(wx, wy); }
           });
+
+          if (model && Array.isArray(model.nodeTypes) && model.nodeTypes.length) {
+            items.push({
+              label: 'Add ' + model.name + ' node here…',
+              action: () => { openAddNodeMenu({ x: wx, y: wy }); }
+            });
+          }
 
           if (targetNode) {
             items.push({
@@ -20323,10 +20946,29 @@ function levenshteinDistance(str1, str2) {
             });
           }
 
-          menu = { sx, sy, items, sel: 0, wx, wy };
+          if (targetNode && typeOf(targetNode)) {
+            items.splice(1, 0, {
+              label: 'Edit fields…',
+              action: () => { openFieldsMenu(targetNode); }
+            });
+          }
+          items.push({
+            label: 'Model menu (m)',
+            action: () => { openModelMenu(); }
+          });
+
+          menu = { sx, sy, items, sel: 0, top: 0, wx, wy };
         }
 
         function onMouseDown(button, sx, sy) {
+          if (outputView) return;
+          // Bottom status bar acts as the "Model menu" button.
+          if (sy >= CH && !editing) {
+            if (menu) menu = null;
+            else if (button === 0) openModelMenu();
+            render();
+            return;
+          }
           const w = screenToWorld(sx, sy);
           const wx = w.x, wy = w.y;
 
@@ -20395,6 +21037,7 @@ function levenshteinDistance(str1, str2) {
         }
 
         function onMouseMove(sx, sy) {
+          if (outputView) return;
           mouseSX = sx; mouseSY = sy;
           const w = screenToWorld(sx, sy);
           mouseWX = w.x; mouseWY = w.y;
@@ -20458,6 +21101,13 @@ function levenshteinDistance(str1, str2) {
 
         function handleKey(name, shift) {
           if (editing) {
+            if (name === 'enter' && typeof editing.onDone === 'function') {
+              const pending = editing;
+              editing = null;
+              try { pending.onDone(pending.buf); } catch (e) { flash('Error: ' + (e && e.message ? e.message : e)); }
+              render();
+              return;
+            }
             if (name === 'enter') {
               editing.node.label = editing.buf || 'Node';
               editing.node.w = Math.max(editing.buf.length + 4, 12);
@@ -20470,9 +21120,29 @@ function levenshteinDistance(str1, str2) {
             return;
           }
 
+          if (outputView) {
+            const rowsOV = Math.max(1, CH - 2);
+            if (name === 'up') outputView.scroll = Math.max(0, outputView.scroll - 1);
+            else if (name === 'down') outputView.scroll += 1;
+            else if (name === 'pageup') outputView.scroll = Math.max(0, outputView.scroll - rowsOV);
+            else if (name === 'pagedown') outputView.scroll += rowsOV;
+            else if (name === 'home') outputView.scroll = 0;
+            else if (name === 'end') outputView.scroll = outputView.lines.length;
+            else if (name === 'escape' || name === 'q' || name === 'enter') outputView = null;
+            render();
+            return;
+          }
+
           if (menu) {
-            if (name === 'up')    { menu.sel = (menu.sel - 1 + menu.items.length) % menu.items.length; render(); return; }
-            if (name === 'down')  { menu.sel = (menu.sel + 1) % menu.items.length; render(); return; }
+            const keepVisible = () => {
+              const bx = menuBox();
+              const rowsM = bx ? bx.h - 2 : menu.items.length;
+              const tp = menu.top || 0;
+              if (menu.sel < tp) menu.top = menu.sel;
+              else if (menu.sel >= tp + rowsM) menu.top = menu.sel - rowsM + 1;
+            };
+            if (name === 'up')    { menu.sel = (menu.sel - 1 + menu.items.length) % menu.items.length; keepVisible(); render(); return; }
+            if (name === 'down')  { menu.sel = (menu.sel + 1) % menu.items.length; keepVisible(); render(); return; }
             if (name === 'enter') { const it = menu.items[menu.sel]; menu = null; it.action(); render(); return; }
             if (name === 'escape'){ menu = null; render(); return; }
             return;
@@ -20523,6 +21193,19 @@ function levenshteinDistance(str1, str2) {
               }
               break;
 
+            case 'm':
+              openModelMenu();
+              break;
+
+            case 'r':
+              if (model) { runFlow(); return; }
+              flash('Freeform has no code: press m and switch model');
+              break;
+
+            case 'enter':
+              if (nodes[selected] && typeOf(nodes[selected])) openFieldsMenu(nodes[selected]);
+              break;
+
             case 'q': finish(); return;
           }
           render();
@@ -20539,6 +21222,8 @@ function levenshteinDistance(str1, str2) {
           else if (final === '~') {
             const p = parseInt(params, 10);
             if (p === 3) handleKey('delete');
+            else if (p === 5) handleKey('pageup');
+            else if (p === 6) handleKey('pagedown');
           }
         }
 
@@ -20555,7 +21240,12 @@ function levenshteinDistance(str1, str2) {
               const cx = parseInt(m[2], 10) - 1;
               const cy = parseInt(m[3], 10) - 1;
               const isPress = m[4] === 'M';
-              if (cb & 64) { /* scroll ignored */ }
+              if (cb & 64) {
+                if (outputView) {
+                  outputView.scroll = Math.max(0, outputView.scroll + ((cb & 1) ? 3 : -3));
+                  render();
+                }
+              }
               else if (cb & 32) onMouseMove(cx, cy);
               else if (isPress) onMouseDown(cb & 3, cx, cy);
               else              onMouseUp(cb & 3, cx, cy);
@@ -20597,7 +21287,7 @@ function levenshteinDistance(str1, str2) {
               if (ch === '\r' || ch === '\n') handleKey('enter');
               else if (ch === '\x7f' || ch === '\b') handleKey('backspace');
               else if (code >= 32 && code < 127) {
-                if (editing.buf.length < 40) editing.buf += ch;
+                if (editing.buf.length < (editing.max || 40)) editing.buf += ch;
                 render();
               }
               inputBuf = inputBuf.slice(1);
@@ -20642,7 +21332,9 @@ function levenshteinDistance(str1, str2) {
               nodes,
               edges,
               selected,
-              selectedEdge
+              selectedEdge,
+              model,
+              lastFlowName
             });
           } catch (_) { /* best-effort persistence */ }
 
