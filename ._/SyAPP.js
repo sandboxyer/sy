@@ -27715,6 +27715,33 @@ class ${cls} extends SyAPP.Func() {
       }
       const hy = state.hybrid;
 
+      // Global hybrid blacklist: when this Emb's source imports/uses a
+      // blacklisted name (default: SyDB) it runs in a dedicated process.
+      // Evaluated per Emb, so only the func that needs it leaves hybrid mode.
+      {
+        const __bl = _hybridBlacklistCheck(state);
+        if (__bl && !hy.fallback) {
+          hy.fallback = true;
+          hy.blacklisted = true;
+          hy.fallbackNotice = false;
+          hy.error = 'blacklisted pattern: ' + __bl;
+          const __auxBl = syapp._hybridAux;
+          if (hy.loaded && hy.key && __auxBl && __auxBl.port) {
+            _syncCall(__auxBl.port, 'POST', '/sync/unload', { key: hy.key, forget: true }, 2000).catch(() => {});
+          }
+          hy.loaded = false;
+        } else if (!__bl && hy.fallback && hy.blacklisted) {
+          hy.fallback = false;
+          hy.blacklisted = false;
+          hy.error = null;
+          if (state.bgProcess && (state.bgProcess.pid || state.bgProcess.id)) {
+            try { _embKillBackgroundProcess(state.bgProcess); } catch (_) {}
+            state.bgProcess = null;
+          }
+        }
+        hy.blacklistHit = hy.blacklisted ? (__bl || null) : null;
+      }
+
       // Sticky fallback: a dedicated process owns this Emb now.
       if (hy.fallback) {
         if (hy.fallbackNotice) {
@@ -32066,7 +32093,8 @@ class SyPMManagerFunc extends SyAPP_Func {
           props: { __sypm_toggle_style: 1 }
         },
         { name: ColorText.brightYellow(`🔒 Locks (${lockCount})`), props: { __sypm_view_locks: 1 } },
-        { name: ColorText.brightRed(`⚠ Unplugged (${orphanCount})`), props: { __sypm_view_orphans: 1 } }
+        { name: ColorText.brightRed(`⚠ Unplugged (${orphanCount})`), props: { __sypm_view_orphans: 1 } },
+        { name: ColorText.brightYellow('🛡 Blacklist'), path: '__hybridblacklist__' }
       ]);
       return;
     }
@@ -32179,7 +32207,8 @@ class SyPMManagerFunc extends SyAPP_Func {
         props: { __sypm_toggle_style: 1 }
       },
       { name: ColorText.brightYellow(`🔒 Locks (${lockCount})`), props: { __sypm_view_locks: 1 } },
-      { name: ColorText.brightRed(`⚠ Unplugged (${orphanCount})`), props: { __sypm_view_orphans: 1 } }
+      { name: ColorText.brightRed(`⚠ Unplugged (${orphanCount})`), props: { __sypm_view_orphans: 1 } },
+      { name: ColorText.brightYellow('🛡 Blacklist'), path: '__hybridblacklist__' }
     ]);
   }
 
@@ -42223,6 +42252,339 @@ async function _hybridEnsureAux(syapp) {
     return await job;
   } finally {
     syapp._hybridAuxPromise = null;
+  }
+}
+
+// ============================================================
+// HYBRID BLACKLIST — global, system-level list of names (interfaces)
+// that force a hybrid-mode Emb to run in a dedicated background process.
+//
+// Stored in ~/.syapp/hybrid_blacklist.json. "SyDB" is the fixed default:
+// it is always present and can never be edited, deleted or cleared.
+// ============================================================
+const _HYBRID_BL_DEFAULT = 'SyDB';
+const _HYBRID_BL_FILE = path.join(os.homedir(), '.syapp', 'hybrid_blacklist.json');
+let _hybridBlCache = { mtime: -1, list: null };
+const _hybridBlScanCache = new Map();
+
+function _hybridBlacklistValid(name) {
+  return typeof name === 'string' && /^[A-Za-z_$][\w$.\-]{0,63}$/.test(name);
+}
+
+function _hybridBlacklistLoad() {
+  let mtime = 0;
+  try { mtime = fs.statSync(_HYBRID_BL_FILE).mtimeMs; } catch (_) { mtime = 0; }
+  if (_hybridBlCache.list && _hybridBlCache.mtime === mtime) return _hybridBlCache.list.slice();
+  let raw = [];
+  try {
+    const j = JSON.parse(fs.readFileSync(_HYBRID_BL_FILE, 'utf8'));
+    raw = Array.isArray(j) ? j : (j && Array.isArray(j.patterns) ? j.patterns : []);
+  } catch (_) { raw = []; }
+  const list = [_HYBRID_BL_DEFAULT];
+  for (const n of raw) {
+    const s = String(n == null ? '' : n).trim();
+    if (_hybridBlacklistValid(s) && !list.includes(s)) list.push(s);
+  }
+  _hybridBlCache = { mtime, list };
+  return list.slice();
+}
+
+function _hybridBlacklistSave(list) {
+  const clean = [_HYBRID_BL_DEFAULT];
+  for (const n of (Array.isArray(list) ? list : [])) {
+    const s = String(n == null ? '' : n).trim();
+    if (_hybridBlacklistValid(s) && !clean.includes(s)) clean.push(s);
+  }
+  fs.mkdirSync(path.dirname(_HYBRID_BL_FILE), { recursive: true });
+  fs.writeFileSync(_HYBRID_BL_FILE, JSON.stringify({ patterns: clean }, null, 2), 'utf8');
+  _hybridBlCache = { mtime: -1, list: null };
+  _hybridBlScanCache.clear();
+  return clean;
+}
+
+function _hybridBlacklistAdd(name) {
+  const n = String(name == null ? '' : name).trim();
+  if (!_hybridBlacklistValid(n)) return { ok: false, error: 'Invalid name (letters, digits, _ $ . - ; max 64)' };
+  const list = _hybridBlacklistLoad();
+  if (list.includes(n)) return { ok: false, error: `"${n}" is already in the list` };
+  list.push(n);
+  try { _hybridBlacklistSave(list); } catch (e) { return { ok: false, error: e.message }; }
+  return { ok: true };
+}
+
+function _hybridBlacklistEdit(oldName, newName) {
+  const o = String(oldName == null ? '' : oldName);
+  const n = String(newName == null ? '' : newName).trim();
+  if (o === _HYBRID_BL_DEFAULT) return { ok: false, error: `"${_HYBRID_BL_DEFAULT}" is the fixed default` };
+  if (!_hybridBlacklistValid(n)) return { ok: false, error: 'Invalid name (letters, digits, _ $ . - ; max 64)' };
+  const list = _hybridBlacklistLoad();
+  const i = list.indexOf(o);
+  if (i < 0) return { ok: false, error: `"${o}" not found` };
+  if (n !== o && list.includes(n)) return { ok: false, error: `"${n}" is already in the list` };
+  list[i] = n;
+  try { _hybridBlacklistSave(list); } catch (e) { return { ok: false, error: e.message }; }
+  return { ok: true };
+}
+
+function _hybridBlacklistDelete(name) {
+  const o = String(name == null ? '' : name);
+  if (o === _HYBRID_BL_DEFAULT) return { ok: false, error: `"${_HYBRID_BL_DEFAULT}" is the fixed default and cannot be removed` };
+  const list = _hybridBlacklistLoad();
+  const i = list.indexOf(o);
+  if (i < 0) return { ok: false, error: `"${o}" not found` };
+  list.splice(i, 1);
+  try { _hybridBlacklistSave(list); } catch (e) { return { ok: false, error: e.message }; }
+  return { ok: true };
+}
+
+function _hybridBlacklistClear() {
+  try { _hybridBlacklistSave([_HYBRID_BL_DEFAULT]); } catch (e) { return { ok: false, error: e.message }; }
+  return { ok: true };
+}
+
+/**
+ * Scan a source for a blacklisted name: imported (clause binding or module
+ * basename) or used (Name. / Name( / Name[ / new Name). Follows relative
+ * imports and filePath entries (bounded depth).
+ * @returns {string|null} the matched blacklist name, or null
+ * @private
+ */
+function _hybridBlScan(src, baseDir, list, depth, seen) {
+  if (typeof src !== 'string' || !src) return null;
+  let code = src;
+  try { code = _stripJSComments(src); } catch (_) { code = src; }
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const baseNoExt = (p) => path.basename(String(p)).replace(/\.[cm]?js$/i, '').toLowerCase();
+  const nameKeys = list.map(n => n.toLowerCase());
+  const specs = [];
+  let m;
+
+  const impRe = /^[ \t]*import\b([^;'"]*?)\bfrom\s*(['"])([^'"]+)\2/gm;
+  while ((m = impRe.exec(code)) !== null) {
+    const clause = m[1];
+    const spec = m[3];
+    for (const n of list) {
+      if (new RegExp('(?<![\\w$])' + esc(n) + '(?![\\w$])').test(clause)) return n;
+    }
+    const bi = nameKeys.indexOf(baseNoExt(spec));
+    if (bi >= 0) return list[bi];
+    specs.push(spec);
+  }
+
+  const sideRe = /^[ \t]*import\s*(['"])([^'"]+)\1/gm;
+  while ((m = sideRe.exec(code)) !== null) {
+    const bi = nameKeys.indexOf(baseNoExt(m[2]));
+    if (bi >= 0) return list[bi];
+  }
+
+  const dynRe = /(?:\bimport|\brequire)\s*\(\s*(['"])([^'"]+)\1/g;
+  while ((m = dynRe.exec(code)) !== null) {
+    const bi = nameKeys.indexOf(baseNoExt(m[2]));
+    if (bi >= 0) return list[bi];
+    specs.push(m[2]);
+  }
+
+  const targets = [];
+  const fpRe = /\bfilePath\s*:\s*(['"])([^'"]+)\1/g;
+  while ((m = fpRe.exec(code)) !== null) targets.push(m[2]);
+
+  for (const n of list) {
+    if (new RegExp('(?<![\\w$.])' + esc(n) + '\\s*[.(\\[]').test(code)) return n;
+    if (new RegExp('\\bnew\\s+' + esc(n) + '(?![\\w$])').test(code)) return n;
+  }
+
+  if (depth < 3 && baseDir) {
+    const files = [];
+    for (const spec of specs) {
+      if (!spec.startsWith('.') && !path.isAbsolute(spec)) continue;
+      const b = baseNoExt(spec);
+      if (b === 'syapp' || b === 'sypm') continue;
+      const resolved = _syappResolveImportPath(spec, baseDir);
+      if (resolved) files.push(resolved);
+    }
+    for (const t of targets) {
+      try {
+        const abs = path.isAbsolute(t) ? t : path.resolve(baseDir, t);
+        if (/\.(js|mjs|cjs)$/i.test(abs) && fs.existsSync(abs)) files.push(abs);
+      } catch (_) {}
+    }
+    for (const f of files) {
+      if (seen.has(f)) continue;
+      seen.add(f);
+      let s;
+      try {
+        if (fs.statSync(f).size > 2 * 1024 * 1024) continue;
+        s = fs.readFileSync(f, 'utf8');
+      } catch (_) { continue; }
+      const hit = _hybridBlScan(s, path.dirname(f), list, depth + 1, seen);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+/**
+ * Does this Emb's source (inline code or file, plus what it imports) touch
+ * a blacklisted name? Cached briefly so it is cheap on every render.
+ * @returns {string|null}
+ * @private
+ */
+function _hybridBlacklistCheck(state) {
+  try {
+    if (!state) return null;
+    const list = _hybridBlacklistLoad();
+    if (list.length === 0) return null;
+    let absFile = null, mt = 0;
+    if (state.filePath) {
+      try {
+        const a = path.isAbsolute(state.filePath) ? state.filePath : path.resolve(process.cwd(), state.filePath);
+        if (fs.existsSync(a)) { absFile = a; mt = fs.statSync(a).mtimeMs; }
+      } catch (_) {}
+    }
+    const code = (state.code && String(state.code).trim()) ? String(state.code) : null;
+    const key = createHash('sha1')
+      .update(JSON.stringify([code ? createHash('sha1').update(code).digest('hex') : '', state.filePath || '', mt, list]))
+      .digest('hex');
+    const c = _hybridBlScanCache.get(key);
+    if (c && Date.now() - c.at < 10000) return c.hit;
+    let src = code;
+    if (src === null && absFile) {
+      try { src = fs.readFileSync(absFile, 'utf8'); } catch (_) { src = null; }
+    }
+    const seen = new Set();
+    if (absFile) seen.add(absFile);
+    const hit = src ? _hybridBlScan(src, absFile ? path.dirname(absFile) : null, list, 0, seen) : null;
+    if (_hybridBlScanCache.size > 200) _hybridBlScanCache.clear();
+    _hybridBlScanCache.set(key, { at: Date.now(), hit });
+    return hit;
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Interface to manage the global hybrid blacklist
+ * (`node SyAPP.js --blacklist`, or the "🛡 Blacklist" button of --manage).
+ * @extends SyAPP_Func
+ */
+class HybridBlacklistFunc extends SyAPP_Func {
+  constructor() {
+    super(
+      '__hybridblacklist__',
+      async (props) => {
+        const id = props.session.UniqueID;
+        const p = this.Builds.get(id).Session.ActualProps || {};
+        const editKey = 'hbl_edit';
+        const confirmKey = 'hbl_confirm';
+        const msgKey = 'hbl_msg';
+
+        if (p.__hbl_del !== undefined) {
+          const r = _hybridBlacklistDelete(p.__hbl_del);
+          delete p.__hbl_del;
+          if (!r.ok) this.Storages.Set(id, msgKey, r.error);
+        }
+        if (p.__hbl_edit !== undefined) {
+          const nm = p.__hbl_edit;
+          delete p.__hbl_edit;
+          this.Storages.Set(id, editKey, nm);
+          this.Storages.Set(id, 'field_hbl_editfield', nm);
+          this.Storages.Delete(id, confirmKey);
+        }
+        if (p.__hbl_edit_cancel) {
+          delete p.__hbl_edit_cancel;
+          this.Storages.Delete(id, editKey);
+        }
+        if (p.__hbl_clear_ask) {
+          delete p.__hbl_clear_ask;
+          this.Storages.Set(id, confirmKey, true);
+          this.Storages.Delete(id, editKey);
+        }
+        if (p.__hbl_clear_no) {
+          delete p.__hbl_clear_no;
+          this.Storages.Delete(id, confirmKey);
+        }
+        if (p.__hbl_clear_yes) {
+          delete p.__hbl_clear_yes;
+          this.Storages.Delete(id, confirmKey);
+          const r = _hybridBlacklistClear();
+          this.Storages.Set(id, msgKey, r.ok ? `Cleared. "${_HYBRID_BL_DEFAULT}" (default) was kept.` : r.error);
+        }
+
+        const list = _hybridBlacklistLoad();
+        const editing = this.Storages.Get(id, editKey);
+        const confirming = this.Storages.Get(id, confirmKey) === true;
+
+        this.Text(id, ColorText.brightCyan('🛡 Hybrid blacklist'));
+        this.Text(id, ColorText.dim('Emb funcs (hybrid mode) whose source imports/uses one of these names'));
+        this.Text(id, ColorText.dim('run in a dedicated background process instead of the shared auxiliary one.'));
+        this.Text(id, ColorText.dim(`File: ${_HYBRID_BL_FILE}`));
+        const msg = this.Storages.Get(id, msgKey);
+        if (msg) {
+          this.Text(id, ColorText.yellow('» ' + msg));
+          this.Storages.Delete(id, msgKey);
+        }
+        this.Text(id, ' ');
+
+        for (const n of list) {
+          if (n === _HYBRID_BL_DEFAULT) {
+            this.Button(id, { name: `🔒 ${n}  ${ColorText.dim('(default, fixed)')}` });
+            continue;
+          }
+          this.Buttons(id, [
+            { name: `• ${n}`, props: {} },
+            { name: '✎', props: { __hbl_edit: n } },
+            { name: ColorText.red('✕'), props: { __hbl_del: n } }
+          ]);
+        }
+
+        this.Text(id, ' ');
+
+        if (editing) {
+          this.Text(id, ColorText.brightYellow(`Rename "${editing}" (Enter to confirm):`));
+          this.Field(id, 'hbl_editfield', {
+            label: '✎ New name',
+            initialValue: editing,
+            maxWidth: 40,
+            onChange: (v) => {
+              const old = this.Storages.Get(id, editKey);
+              const r = _hybridBlacklistEdit(old, v);
+              this.Storages.Delete(id, editKey);
+              this.Storages.Set(id, msgKey, r.ok ? `Renamed "${old}" → "${String(v).trim()}"` : r.error);
+            }
+          });
+          this.Button(id, { name: ColorText.dim('✕ Cancel edit'), props: { __hbl_edit_cancel: 1 } });
+        } else {
+          this.Field(id, 'hbl_new', {
+            label: '＋ New pattern',
+            initialValue: '',
+            maxWidth: 40,
+            onChange: (v) => {
+              const s = String(v == null ? '' : v).trim();
+              this.Storages.Set(id, 'field_hbl_new', '');
+              if (!s) return;
+              const r = _hybridBlacklistAdd(s);
+              this.Storages.Set(id, msgKey, r.ok ? `Added "${s}"` : r.error);
+            }
+          });
+        }
+
+        this.Text(id, ' ');
+        if (confirming) {
+          this.Text(id, ColorText.brightRed('⚠ WARNING: this removes every custom pattern from the global list.'));
+          this.Text(id, ColorText.dim(`"${_HYBRID_BL_DEFAULT}" (default) will be kept.`));
+          this.Buttons(id, [
+            { name: ColorText.bgRed(ColorText.brightWhite(' ✓ Yes, clear all ')), props: { __hbl_clear_yes: 1 } },
+            { name: ColorText.dim('✕ Cancel'), props: { __hbl_clear_no: 1 } }
+          ]);
+        } else {
+          this.Buttons(id, [
+            { name: ColorText.red('🗑 Clear all'), props: { __hbl_clear_ask: 1 } },
+            { name: '← Back', path: '__sypm_manager__' }
+          ]);
+        }
+      },
+      { refreshMode: true }
+    );
   }
 }
 
