@@ -82,7 +82,7 @@ const LEVEL_NAMES = { 1: 'STANDARD', 2: 'COMPREHENSIVE', 3: 'EXTREME', 4: 'THROU
 
 // ==================== GLOBAL RESULT STORE (--long / --view) ====================
 
-const RESULT_TYPES = ['reqs', 'level1', 'level2', 'level3', 'all'];
+const RESULT_TYPES = ['reqs', 'level1', 'level2', 'level3', 'all', 'dual'];
 
 function globalResultsDir() {
     if (process.env.SYDB_TEST_RESULTS_DIR) return path.resolve(process.env.SYDB_TEST_RESULTS_DIR);
@@ -90,7 +90,150 @@ function globalResultsDir() {
 }
 
 function resultTypeOf(opts) {
-    return opts.reqs ? 'reqs' : (opts.all ? 'all' : `level${opts.level}`);
+    return opts.dual ? 'dual' : (opts.reqs ? 'reqs' : (opts.all ? 'all' : `level${opts.level}`));
+}
+
+// ==================== DUAL MODE (--dual): SyDB vs Redis, ONE row per iteration ====================
+// The normal REQ/S PER STEP columns hold the SyDB (C or NODEJS) values, the REDIS REQ/S PER STEP columns hold the
+// Redis values of the same steps, and % DIFF holds (SyDB - Redis) / Redis * 100 (+ = SyDB faster, - = Redis faster).
+
+const DUAL_PHASE_ORDER = ['BASELINE', 'INSERT', 'READ', 'MIXED'];
+const DUAL_SEP = ' │ ';
+
+// "+12.3%" / "-4.0%" / "-" (no data)
+function dualDiffText(value) {
+    if (value === null || value === undefined || !Number.isFinite(Number(value))) return '-';
+    const number = Number(value);
+    return `${number > 0 ? '+' : ''}${Math.abs(number) >= 1000 ? number.toFixed(0) : number.toFixed(1)}%`;
+}
+
+function dualRpsText(value) {
+    return value === null || value === undefined ? '-' : throughputFormat(Math.round(Number(value) || 0));
+}
+
+function dualPhaseOf(record, name) {
+    return record && record.dual && Array.isArray(record.dual.phases)
+        ? record.dual.phases.find((p) => p.phase === name) : undefined;
+}
+
+// Extra --view blocks after the normal columns: [REDIS REQ/S PER STEP] and [% DIFF SYDB VS REDIS]
+function dualColumnParts(phaseOrder, phaseWidth) {
+    const half = phaseOrder.map((name) => name.padStart(phaseWidth)).join(' ');
+    const center = (title) => title.padStart(Math.floor((half.length + title.length) / 2)).padEnd(half.length);
+    return {
+        header: `${half}${DUAL_SEP}${half}`,
+        titleCentered: `${center('REDIS REQ/S PER STEP')}${DUAL_SEP}${center('% SYDB VS REDIS')}`,
+        width: half.length * 2 + DUAL_SEP.length
+    };
+}
+
+// Redis req/s cells + % diff cells of one saved result ('-' when it is not a dual result)
+function dualCells(c, record, phaseOrder, phaseWidth) {
+    const redisCells = phaseOrder.map((name) => {
+        const p = dualPhaseOf(record, name);
+        if (!p || p.redisRequestsPerSecond === null || p.redisRequestsPerSecond === undefined) return '-'.padStart(phaseWidth);
+        return `${p.redisFailed > 0 ? c.yellow : c.blue}${dualRpsText(p.redisRequestsPerSecond).padStart(phaseWidth)}${c.reset}`;
+    }).join(' ');
+    const diffCells = phaseOrder.map((name) => {
+        const p = dualPhaseOf(record, name);
+        const text = dualDiffText(p ? p.diffPercent : null);
+        if (text === '-') return text.padStart(phaseWidth);
+        return `${Number(p.diffPercent) >= 0 ? c.green : c.red}${text.padStart(phaseWidth)}${c.reset}`;
+    }).join(' ');
+    return `${redisCells}${DUAL_SEP}${diffCells}`;
+}
+
+// AVG / BEST of the Redis req/s and of the % diff over the listed results
+function dualStatCells(c, records, phaseOrder, phaseWidth, pick) {
+    const redisCells = phaseOrder.map((name) => {
+        const values = records
+            .map((record) => dualPhaseOf(record, name))
+            .filter((p) => p && p.redisRequestsPerSecond !== null && p.redisRequestsPerSecond !== undefined)
+            .map((p) => Number(p.redisRequestsPerSecond) || 0);
+        if (values.length === 0) return '-'.padStart(phaseWidth);
+        return `${c.bold}${dualRpsText(pick(values)).padStart(phaseWidth)}${c.reset}`;
+    }).join(' ');
+    const diffCells = phaseOrder.map((name) => {
+        const values = records
+            .map((record) => dualPhaseOf(record, name))
+            .filter((p) => p && p.diffPercent !== null && p.diffPercent !== undefined)
+            .map((p) => Number(p.diffPercent) || 0);
+        if (values.length === 0) return '-'.padStart(phaseWidth);
+        return `${c.bold}${dualDiffText(pick(values)).padStart(phaseWidth)}${c.reset}`;
+    }).join(' ');
+    return `${redisCells}${DUAL_SEP}${diffCells}`;
+}
+
+// Values of both servers and the % of difference of every --reqs step
+function dualComparison(sydbReport, redisReport) {
+    const sydbPhases = sydbReport.throughput ? sydbReport.throughput.phases : [];
+    const redisPhases = redisReport.throughput ? redisReport.throughput.phases : [];
+    const phases = [];
+    for (const name of DUAL_PHASE_ORDER) {
+        const s = sydbPhases.find((p) => p.phase === name);
+        const r = redisPhases.find((p) => p.phase === name);
+        if (!s && !r) continue;
+        const sydbRps = s ? s.requestsPerSecond : null;
+        const redisRps = r ? r.requestsPerSecond : null;
+        phases.push({
+            phase: name,
+            sydbRequestsPerSecond: sydbRps,
+            redisRequestsPerSecond: redisRps,
+            sydbFailed: s ? s.failed : null,
+            redisFailed: r ? r.failed : null,
+            diffPercent: (sydbRps !== null && redisRps !== null && redisRps > 0)
+                ? throughputRound(((sydbRps - redisRps) / redisRps) * 100, 2) : null,
+            sydbAvgLatencyMs: s ? s.latencyMs.avg : null,
+            redisAvgLatencyMs: r ? r.latencyMs.avg : null
+        });
+    }
+    return {
+        sydbType: sydbReport.run.serverType,
+        sydbImplementation: sydbReport.run.serverImplementation,
+        redisImplementation: redisReport.run.serverImplementation,
+        formula: '(SyDB - Redis) / Redis * 100',
+        phases
+    };
+}
+
+// Fields of the saved "dual" record (the base record comes from the SyDB report, the totals cover both runs)
+function dualRecordExtra(sydbReport, redisReport, comparison) {
+    const rank = { PASS: 0, PASS_WITH_WARNINGS: 1, FAIL: 2 };
+    const a = sydbReport.summary;
+    const b = redisReport.summary;
+    const verdict = (rank[a.verdict] === undefined ? 2 : rank[a.verdict]) >= (rank[b.verdict] === undefined ? 2 : rank[b.verdict])
+        ? a.verdict : b.verdict;
+    return {
+        durationMs: sydbReport.run.durationMs + redisReport.run.durationMs,
+        verdict,
+        exitCode: Math.max(a.exitCode, b.exitCode),
+        passed: a.passed + b.passed,
+        failed: a.failed + b.failed,
+        total: a.totalSteps + b.totalSteps,
+        phases: comparison.phases.map((p) => ({
+            phase: p.phase, requestsPerSecond: p.sydbRequestsPerSecond, failed: p.sydbFailed || 0
+        })),
+        dual: {
+            ...comparison,
+            redisServerType: redisReport.run.serverType,
+            sydbDurationMs: sydbReport.run.durationMs,
+            redisDurationMs: redisReport.run.durationMs
+        }
+    };
+}
+
+function dualComparisonLines(c, comparison) {
+    const lines = [];
+    lines.push(`${c.cyan}${c.bold}  DUAL RESULT - SyDB (${comparison.sydbType}) vs Redis${c.reset}`);
+    lines.push(`${c.bold}  ${'PHASE'.padEnd(10)}${'SYDB req/s'.padStart(16)}${'REDIS req/s'.padStart(16)}${'DIFF %'.padStart(12)}${c.reset}`);
+    for (const p of comparison.phases) {
+        const text = dualDiffText(p.diffPercent);
+        const color = text === '-' ? c.yellow : (p.diffPercent >= 0 ? c.green : c.red);
+        lines.push(`  ${c.bold}${p.phase.padEnd(10)}${c.reset}${dualRpsText(p.sydbRequestsPerSecond).padStart(16)}` +
+            `${dualRpsText(p.redisRequestsPerSecond).padStart(16)}${color}${c.bold}${text.padStart(12)}${c.reset}`);
+    }
+    lines.push(`${c.cyan}  DIFF % = (SyDB - Redis) / Redis x 100  (+ = SyDB processed more requests per second than Redis)${c.reset}`);
+    return lines;
 }
 
 // ==================== SERVER TYPE (C or Node.js) ====================
@@ -115,7 +258,7 @@ function serverTypeColor(c, type) {
     return c.yellow;
 }
 
-function saveGlobalResult(opts, report, iteration) {
+function saveGlobalResult(opts, report, iteration, extra = null) {
     try {
         const dir = globalResultsDir();
         fs.mkdirSync(dir, { recursive: true });
@@ -140,6 +283,7 @@ function saveGlobalResult(opts, report, iteration) {
                 : null,
             report
         };
+        if (extra) Object.assign(record, extra);
         fs.writeFileSync(file, JSON.stringify(record, null, 2), 'utf8');
         return file;
     } catch (error) {
@@ -203,9 +347,11 @@ function viewGlobalResults(typeFilter, color) {
     const phaseTitle = 'REQ/S PER STEP';
     const phaseTitleCentered = phaseTitle.padStart(Math.floor((phaseHeader.length + phaseTitle.length) / 2)).padEnd(phaseHeader.length);
 
-    console.log(`${c.cyan}${' '.repeat(infoHeader.length)}${SEP}${phaseTitleCentered}${SEP}${' '.repeat(resultHeader.length)}${c.reset}`);
-    console.log(`${c.bold}${infoHeader}${SEP}${phaseHeader}${SEP}${resultHeader}${c.reset}`);
-    console.log(`${c.cyan}${'─'.repeat(infoHeader.length)}─┼─${'─'.repeat(phaseHeader.length)}─┼─${'─'.repeat(resultHeader.length)}${c.reset}`);
+    const hasDual = records.some((record) => record.dual);
+    const dualCols = dualColumnParts(PHASE_ORDER, PHASE_WIDTH);
+    console.log(`${c.cyan}${' '.repeat(infoHeader.length)}${SEP}${phaseTitleCentered}${SEP}${' '.repeat(resultHeader.length)}${hasDual ? `${SEP}${dualCols.titleCentered}` : ''}${c.reset}`);
+    console.log(`${c.bold}${infoHeader}${SEP}${phaseHeader}${SEP}${resultHeader}${hasDual ? `${SEP}${dualCols.header}` : ''}${c.reset}`);
+    console.log(`${c.cyan}${'─'.repeat(infoHeader.length)}─┼─${'─'.repeat(phaseHeader.length)}─┼─${'─'.repeat(resultHeader.length)}${hasDual ? `─┼─${'─'.repeat(dualCols.width)}` : ''}${c.reset}`);
 
     records.forEach((record, index) => {
         const color2 = record.verdict === 'PASS' ? c.green : (record.verdict === 'PASS_WITH_WARNINGS' ? c.yellow : c.red);
@@ -227,7 +373,8 @@ function viewGlobalResults(typeFilter, color) {
             formatDuration(record.durationMs).padStart(8) +
             SEP + phaseCells + SEP +
             `${record.passed}/${record.total}`.padStart(9) + ' ' +
-            `${record.failed > 0 ? c.red : ''}${failedText}${record.failed > 0 ? c.reset : ''}`
+            `${record.failed > 0 ? c.red : ''}${failedText}${record.failed > 0 ? c.reset : ''}` +
+            (hasDual ? SEP + dualCells(c, record, PHASE_ORDER, PHASE_WIDTH) : '')
         );
     });
 
@@ -239,14 +386,20 @@ function viewGlobalResults(typeFilter, color) {
             return `${c.bold}${rpsText(pick(values)).padStart(PHASE_WIDTH)}${c.reset}`;
         }).join(' ');
         const blank = ' '.repeat(resultHeader.length);
-        console.log(`${c.cyan}${'─'.repeat(infoHeader.length)}─┼─${'─'.repeat(phaseHeader.length)}─┼─${'─'.repeat(resultHeader.length)}${c.reset}`);
+        console.log(`${c.cyan}${'─'.repeat(infoHeader.length)}─┼─${'─'.repeat(phaseHeader.length)}─┼─${'─'.repeat(resultHeader.length)}${hasDual ? `─┼─${'─'.repeat(dualCols.width)}` : ''}${c.reset}`);
         console.log(`${c.bold}${'AVG'.padStart(infoHeader.length)}${c.reset}${SEP}` +
-            `${statCells((values) => values.reduce((a, b) => a + b, 0) / values.length)}${SEP}${blank}`);
+            `${statCells((values) => values.reduce((a, b) => a + b, 0) / values.length)}${SEP}${blank}` +
+            (hasDual ? `${SEP}${dualStatCells(c, records, PHASE_ORDER, PHASE_WIDTH, (values) => values.reduce((a, b) => a + b, 0) / values.length)}` : ''));
         console.log(`${c.bold}${'BEST'.padStart(infoHeader.length)}${c.reset}${SEP}` +
-            `${statCells((values) => Math.max(...values))}${SEP}${blank}`);
+            `${statCells((values) => Math.max(...values))}${SEP}${blank}` +
+            (hasDual ? `${SEP}${dualStatCells(c, records, PHASE_ORDER, PHASE_WIDTH, (values) => Math.max(...values))}` : ''));
     }
     console.log(`${c.cyan}req/s = successful requests per second (rounded) | '-' = step not run in that result | ` +
         `${c.yellow}yellow${c.cyan} = some requests failed in that step${c.reset}`);
+    if (hasDual) {
+        console.log(`${c.cyan}dual results: REQ/S PER STEP = SyDB (C or NODEJS), ${c.blue}REDIS REQ/S PER STEP${c.cyan} = Redis, ` +
+            `% SYDB VS REDIS = (SyDB - Redis) / Redis x 100 (${c.green}+ = SyDB faster${c.cyan}, ${c.red}- = Redis faster${c.cyan})${c.reset}`);
+    }
     console.log(`\n${records.length} result(s). Types: ${RESULT_TYPES.join(', ')} (use --view=TYPE to filter)`);
     const serverCounts = {};
     for (const record of records) {
@@ -302,6 +455,10 @@ function viewGlobalResultsInteractive(typeFilter, color) {
         const phaseTitle = 'REQ/S PER STEP';
         const phaseTitleCentered = phaseTitle.padStart(Math.floor((phaseHeader.length + phaseTitle.length) / 2)).padEnd(phaseHeader.length);
         const tableSeparator = `${c.cyan}${'─'.repeat(infoHeader.length)}─┼─${'─'.repeat(phaseHeader.length)}─┼─${'─'.repeat(resultHeader.length)}${c.reset}`;
+        // Extra REDIS req/s + % diff blocks, shown only while at least one listed result is a dual result
+        const dualCols = dualColumnParts(PHASE_ORDER, PHASE_WIDTH);
+        const tableSeparatorDual = `${tableSeparator}${c.cyan}─┼─${'─'.repeat(dualCols.width)}${c.reset}`;
+        const showDual = () => state.list.some((record) => record.dual);
 
         const rowLine = (record, index) => {
             const color2 = record.verdict === 'PASS' ? c.green : (record.verdict === 'PASS_WITH_WARNINGS' ? c.yellow : c.red);
@@ -323,7 +480,8 @@ function viewGlobalResultsInteractive(typeFilter, color) {
                 formatDuration(record.durationMs).padStart(8) +
                 SEP + phaseCells + SEP +
                 `${record.passed}/${record.total}`.padStart(9) + ' ' +
-                `${record.failed > 0 ? c.red : ''}${failedText}${record.failed > 0 ? c.reset : ''}`
+                `${record.failed > 0 ? c.red : ''}${failedText}${record.failed > 0 ? c.reset : ''}` +
+                (showDual() ? SEP + dualCells(c, record, PHASE_ORDER, PHASE_WIDTH) : '')
             );
         };
 
@@ -334,12 +492,16 @@ function viewGlobalResultsInteractive(typeFilter, color) {
                 return `${c.bold}${rpsText(pick(values)).padStart(PHASE_WIDTH)}${c.reset}`;
             }).join(' ');
             const blank = ' '.repeat(resultHeader.length);
+            const withDual = records.some((record) => record.dual);
+            const dualTail = (pick) => (withDual ? `${SEP}${dualStatCells(c, records, PHASE_ORDER, PHASE_WIDTH, pick)}` : '');
             return [
-                tableSeparator,
+                withDual ? tableSeparatorDual : tableSeparator,
                 `${c.bold}${'AVG'.padStart(infoHeader.length)}${c.reset}${SEP}` +
-                    `${statCells((values) => values.reduce((a, b) => a + b, 0) / values.length)}${SEP}${blank}`,
+                    `${statCells((values) => values.reduce((a, b) => a + b, 0) / values.length)}${SEP}${blank}` +
+                    dualTail((values) => values.reduce((a, b) => a + b, 0) / values.length),
                 `${c.bold}${'BEST'.padStart(infoHeader.length)}${c.reset}${SEP}` +
-                    `${statCells((values) => Math.max(...values))}${SEP}${blank}`
+                    `${statCells((values) => Math.max(...values))}${SEP}${blank}` +
+                    dualTail((values) => Math.max(...values))
             ];
         };
 
@@ -494,6 +656,17 @@ function viewGlobalResultsInteractive(typeFilter, color) {
                 }
             }
 
+            const dualInfo = record.dual;
+            if (dualInfo && Array.isArray(dualInfo.phases) && dualInfo.phases.length > 0) {
+                lines.push('');
+                lines.push(`${c.bold}SyDB (${dualInfo.sydbType}) vs Redis - % difference (+ = SyDB faster)${c.reset}`);
+                for (const p of dualInfo.phases) {
+                    lines.push(`  ${String(p.phase).padEnd(9)} SyDB ${dualRpsText(p.sydbRequestsPerSecond).padStart(12)} req/s` +
+                        `  Redis ${dualRpsText(p.redisRequestsPerSecond).padStart(12)} req/s` +
+                        `  diff ${dualDiffText(p.diffPercent)}`);
+                }
+            }
+
             const levels = record.report && record.report.summary && Array.isArray(record.report.summary.levels)
                 ? record.report.summary.levels : null;
             if (levels && levels.length > 0) {
@@ -536,7 +709,7 @@ function viewGlobalResultsInteractive(typeFilter, color) {
             '  size auto              fit the page to the terminal height (default)',
             '',
             `${c.bold}Filters (combine freely)${c.reset}`,
-            '  type TYPE              reqs, level1, level2, level3, all   ("type any" clears)',
+            '  type TYPE              reqs, level1, level2, level3, all, dual   ("type any" clears)',
             '  server NAME            c, nodejs, redis, unknown           ("server any" clears)',
             '  verdict NAME           pass, warnings, fail                ("verdict any" clears)',
             '  find TEXT              text found in date / type / server / verdict ("find" clears)',
@@ -604,12 +777,13 @@ function viewGlobalResultsInteractive(typeFilter, color) {
                 ];
             } else {
                 const typeText = state.type ? ` (type: ${state.type})` : ' (all types)';
+                const dualOn = showDual();
                 head = [
                     `${c.cyan}${c.bold}SyDB saved test results${typeText}${c.reset}`,
                     `Directory: ${globalResultsDir()}`,
-                    `${c.cyan}${' '.repeat(infoHeader.length)}${SEP}${phaseTitleCentered}${SEP}${' '.repeat(resultHeader.length)}${c.reset}`,
-                    `${c.bold}${infoHeader}${SEP}${phaseHeader}${SEP}${resultHeader}${c.reset}`,
-                    tableSeparator
+                    `${c.cyan}${' '.repeat(infoHeader.length)}${SEP}${phaseTitleCentered}${SEP}${' '.repeat(resultHeader.length)}${dualOn ? `${SEP}${dualCols.titleCentered}` : ''}${c.reset}`,
+                    `${c.bold}${infoHeader}${SEP}${phaseHeader}${SEP}${resultHeader}${dualOn ? `${SEP}${dualCols.header}` : ''}${c.reset}`,
+                    dualOn ? tableSeparatorDual : tableSeparator
                 ];
                 body = pageRows.map((record, i) => rowLine(record, start + i)).slice(state.offset, state.offset + L.vh);
                 if (state.list.length === 0) body = [`${c.yellow}  ${emptyText()}${c.reset}`];
@@ -5513,6 +5687,7 @@ class SyDBApiTest {
 
     // Runs the selected level (default 1) or all levels when options.all is true. Returns the JSON report.
     static async run(options = {}) {
+        if (options && options.dual) return SyDBApiTest.runDual(options);
         const opts = applyRedisOptions(SyDBApiTest.normalizeOptions(redisSafeOptions(options)), options);
         const levels = opts.reqs ? [4] : (opts.all ? [1, 2, 3] : [opts.level]);
         if (!opts.long) {
@@ -5548,6 +5723,96 @@ class SyDBApiTest {
         report.long = { iterations: iteration, resultsDir: globalResultsDir(), files };
         if (anyFailure) report.summary.exitCode = 1;
         if (!opts.silent) console.log(`${c.cyan}${c.bold}\nLong mode finished: ${iteration} iteration(s). View with --view${c.reset}\n`);
+        return report;
+    }
+
+    // --dual: the --reqs throughput test with --long by default. In every iteration the SyDB server (C or Node.js,
+    // identified automatically) and Redis run the very same steps one after the other; ONE result of type "dual" is
+    // saved per iteration, holding the req/s of both and the % of difference of each step (shown by --view).
+    static async runDual(options = {}) {
+        const input = options || {};
+        const color = input.color === undefined ? Boolean(process.stdout.isTTY) : Boolean(input.color);
+        const silent = Boolean(input.silent);
+        const c = makePalette(color);
+        const once = input.long === false;
+        const longMinutes = (!once && typeof input.long !== 'boolean' && Number.isFinite(Number(input.long)) && Number(input.long) > 0)
+            ? Number(input.long) : null;
+        const suffixed = (value, label) => (typeof value === 'string' ? value.replace(/(\.[^./\\]*)?$/, `.${label}$1`) : value);
+
+        const shared = { ...input, reqs: true, dual: false, long: false };
+        // --url / --port / --managed / --base-dir refer to the SyDB server; Redis uses its own --redis-* options
+        const sydbInput = {
+            ...shared,
+            redis: false,
+            redisUrl: undefined,
+            redisHost: undefined,
+            redisPort: undefined,
+            redisPassword: undefined,
+            log: suffixed(input.log, 'sydb'),
+            output: suffixed(input.output, 'sydb')
+        };
+        const redisInput = {
+            ...shared,
+            redis: true,
+            url: undefined,
+            port: undefined,
+            log: suffixed(input.log, 'redis'),
+            output: suffixed(input.output, 'redis')
+        };
+
+        const deadline = longMinutes ? Date.now() + longMinutes * 60000 : Infinity;
+        const files = [];
+        let iteration = 0;
+        let sydbReport = null;
+        let redisReport = null;
+        let comparison = null;
+        let anyFailure = false;
+        while (true) {
+            iteration++;
+            if (!silent) {
+                console.log(`${c.cyan}${c.bold}\n>>> DUAL MODE - iteration ${iteration}: SyDB vs Redis (--reqs), ` +
+                    `${once ? 'single iteration' : (longMinutes ? `${longMinutes} min limit` : 'until Ctrl+C')}${c.reset}`);
+            }
+
+            sydbReport = await SyDBApiTest.run(sydbInput);
+            if (sydbReport.run.fatalError) {
+                anyFailure = true;
+                if (!silent) console.log(`${c.red}Dual mode stopped: SyDB server unavailable (${sydbReport.run.fatalError})${c.reset}`);
+                break;
+            }
+            redisReport = await SyDBApiTest.run(redisInput);
+            if (redisReport.run.fatalError) {
+                anyFailure = true;
+                if (!silent) console.log(`${c.red}Dual mode stopped: Redis unavailable (${redisReport.run.fatalError})${c.reset}`);
+                break;
+            }
+
+            comparison = dualComparison(sydbReport, redisReport);
+            if (!silent) {
+                console.log('');
+                for (const line of dualComparisonLines(c, comparison)) console.log(line);
+                console.log('');
+            }
+            if (sydbReport.summary.exitCode !== 0 || redisReport.summary.exitCode !== 0) anyFailure = true;
+
+            const file = saveGlobalResult({ dual: true }, sydbReport, iteration, dualRecordExtra(sydbReport, redisReport, comparison));
+            if (file) {
+                files.push(file);
+                if (!silent) console.log(`${c.green}Iteration ${iteration} saved to ${file}${c.reset}`);
+            } else if (!silent) {
+                console.log(`${c.red}Could not save iteration ${iteration} to ${globalResultsDir()}${c.reset}`);
+            }
+
+            if (once || Date.now() >= deadline) break;
+            await sleep(1000);
+        }
+
+        const report = sydbReport;
+        report.long = { iterations: iteration, resultsDir: globalResultsDir(), files };
+        report.dual = comparison;
+        report.redis = redisReport;
+        if (anyFailure) report.summary.exitCode = 1;
+        if (!silent) console.log(`${c.cyan}${c.bold}\nDual mode finished: ${iteration} iteration(s). View with --view=dual${c.reset}\n`);
         return report;
     }
 
@@ -5597,12 +5862,25 @@ class SyDBApiTest {
             '  --long=MINUTES      Same, but stop starting new iterations after MINUTES minutes',
             '                      Results are saved one file per iteration in ~/.sydb_api_test/results',
             '                      (override with the SYDB_TEST_RESULTS_DIR environment variable)',
-            '  --view[=TYPE]       List the saved results; TYPE filters: reqs, level1, level2, level3, all',
+            '  --view[=TYPE]       List the saved results; TYPE filters: reqs, level1, level2, level3, all, dual',
             '                      On a terminal it opens an interactive viewer (frozen header, pagination,',
             '                      command prompt with auto refresh and clear-all: type h inside for help);',
             '                      it opens even with no saved results yet; piped output stays a plain table',
             '                      Every run detects the server type (C or NODEJS, same source as --monit) and the',
             '                      SERVER column of --view shows which SyDB produced each saved result',
+            '',
+            'DUAL TEST (SyDB vs Redis, runs the --reqs test with --long by default):',
+            '  --dual[=MINUTES]    Repeats until Ctrl+C (or MINUTES minutes). In every iteration the SyDB server (C or',
+            '                      NODEJS, identified automatically) and Redis run the same --reqs steps one after the',
+            '                      other. ONE result (type "dual") is saved per iteration; --view / --view=dual shows the',
+            '                      SyDB req/s of each step, the REDIS req/s of each step and the % of difference',
+            '                      (SyDB - Redis) / Redis x 100 (+ = SyDB faster). Only --dual is needed to start it.',
+            '                      --reqsteps=NUMBERS (1=BASELINE 2=INSERT 3=READ 4=MIXED), --reqs=SECONDS,',
+            '                      --reqs-workers=N, --long=MINUTES, --log and --output still apply.',
+            '                      --url / --port / --managed / --base-dir refer to the SyDB server; Redis uses',
+            '                      --redis-url / --redis-host / --redis-port / --redis-password / --redis-bin',
+            '                      (default redis://127.0.0.1:6379). With --managed both servers are started by the test.',
+            `                      e.g. ${programName} --dual            ${programName} --dual --reqsteps=24 --reqs=5`,
             '',
             'OUTPUT:',
             '  --log[=FILE]        Write a JSON summary with numbered steps (default file name:',
@@ -5714,6 +5992,16 @@ class SyDBApiTest {
                 case '-o':
                     options.output = inline !== undefined && inline !== '' ? inline : true;
                     break;
+                case '--dual': {
+                    options.dual = true;
+                    options.reqs = true;
+                    if (inline !== undefined && inline !== '') {
+                        const value = Number(inline);
+                        if (!Number.isFinite(value) || value <= 0) errors.push('Invalid --dual duration (use --dual or --dual=MINUTES with MINUTES > 0)');
+                        else options.long = value;
+                    }
+                    break;
+                }
                 case '--reqs': {
                     options.reqs = true;
                     if (inline !== undefined && inline !== '') {
