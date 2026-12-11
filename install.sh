@@ -2004,7 +2004,12 @@ build_config_interface() {
                                 label=$(echo "$metrics" | cut -d'|' -f4)
                                 lines_added=$(echo "$metrics" | cut -d'|' -f5)
                                 [ -z "$lines_added" ] && lines_added=0
-                                version_extra=" (${days}d, ${sub_count} ${label}, +${lines_added} lines)"
+                                if [ "$sub_count" -gt 0 ] 2>/dev/null; then
+                                    lines_per_patch=$(( lines_added / sub_count ))
+                                else
+                                    lines_per_patch=0
+                                fi
+                                version_extra=" (${days}d, ${sub_count} ${label}, +${lines_added} lines, ${lines_per_patch} lines/${label%?})"
                             fi
                         fi
                         printf "  %2s. %8s %s %s %s%s%s\n" "$counter" "$size_display" "$short_hash" "$date" "$shortened_msg" "$version_extra" "$marker"
