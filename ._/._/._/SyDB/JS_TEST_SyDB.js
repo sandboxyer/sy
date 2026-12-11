@@ -432,6 +432,8 @@ function viewGlobalResultsInteractive(typeFilter, color) {
         const AUTO_MIN_SECONDS = 2;
         const AUTO_MAX_SECONDS = 3600;
         const AUTO_DEFAULT_SECONDS = 5;
+        const AUTO_MIN_PAGE_ROWS = 10; // auto page size never goes below this: shorter terminals scroll inside the page
+        const SCROLL_X_STEP = 8; // columns moved by one Left / Right key press
 
         const phaseOf = (record, name) => (record.phases ? record.phases.find((p) => p.phase === name) : undefined);
         const rpsText = (value) => throughputFormat(Math.round(Number(value) || 0));
@@ -527,6 +529,30 @@ function viewGlobalResultsInteractive(typeFilter, color) {
             return result;
         };
 
+        // Visible width of a text (ANSI color sequences do not count)
+        const vis = (text) => text.replace(/\x1b\[[0-9;]*m/g, '').length;
+
+        // Drops the first `from` visible columns of a line, keeping its ANSI color sequences
+        const fitX = (text, from) => {
+            let visible = 0;
+            let result = '';
+            let i = 0;
+            while (i < text.length) {
+                if (text[i] === '\x1b') {
+                    const match = /^\x1b\[[0-9;]*m/.exec(text.slice(i, i + 24));
+                    if (match) {
+                        result += match[0];
+                        i += match[0].length;
+                        continue;
+                    }
+                }
+                if (visible >= from) result += text[i];
+                visible++;
+                i++;
+            }
+            return result;
+        };
+
         // ---------- state ----------
         const rpsValue = (name) => (record) => {
             const p = phaseOf(record, name);
@@ -561,6 +587,8 @@ function viewGlobalResultsInteractive(typeFilter, color) {
             lastPageSize: 0,
             offset: 0,
             scroll: 0,
+            xoffset: 0, // horizontal scroll (columns) of the table
+            scrollX: 0, // horizontal scroll (columns) of the detail / help overlay
             toEnd: true,
             overlay: null,
             message: '',
@@ -611,17 +639,17 @@ function viewGlobalResultsInteractive(typeFilter, color) {
 
         // ---------- layout ----------
         const layout = () => {
-            const rows = Math.max(12, out.rows || 24);
-            const cols = Math.max(40, out.columns || 80);
-            const statsHeight = state.list.some((r) => r.phases) ? 3 : 0;
-            const listVh = Math.max(3, rows - 5 - statsHeight - 2 - 1);
-            const overlayVh = Math.max(3, rows - 2 - 2 - 1);
+            const rows = Math.max(6, out.rows || 24);
+            const cols = Math.max(1, out.columns || 80);
+            const statsHeight = (state.list.some((r) => r.phases) && rows - 5 - 3 - 2 - 1 >= 3) ? 3 : 0;
+            const listVh = Math.max(1, rows - 5 - statsHeight - 2 - 1);
+            const overlayVh = Math.max(1, rows - 2 - 2 - 1);
             return {
                 rows,
                 cols,
                 statsHeight,
                 vh: state.overlay ? overlayVh : listVh,
-                pageSize: state.pageSize > 0 ? state.pageSize : listVh
+                pageSize: state.pageSize > 0 ? state.pageSize : Math.max(listVh, AUTO_MIN_PAGE_ROWS)
             };
         };
 
@@ -703,10 +731,11 @@ function viewGlobalResultsInteractive(typeFilter, color) {
             '  f / first              first page               l / last      last page',
             '  g N / goto N           go to page N             PgUp / PgDn   previous / next page',
             '  Up / Down              scroll one row (flips to the previous / next page at the edges)',
+            '  Left / Right           scroll the table sideways to see hidden columns (when the prompt is empty)',
             '',
             `${c.bold}Page size${c.reset}`,
             '  size N                 show N rows per page (rows beyond the screen scroll under the frozen header)',
-            '  size auto              fit the page to the terminal height (default)',
+            `  size auto              fit the page to the terminal height (default, at least ${AUTO_MIN_PAGE_ROWS} rows: on a shorter terminal Up/Down scroll inside the page)`,
             '',
             `${c.bold}Filters (combine freely)${c.reset}`,
             '  type TYPE              reqs, level1, level2, level3, all, dual   ("type any" clears)',
@@ -761,6 +790,10 @@ function viewGlobalResultsInteractive(typeFilter, color) {
             let head;
             let body;
             let foot;
+            let xShift = 0;
+            let contentWidth = 0;
+            let headShift = [];
+            let footShift = 0;
             const messageText = state.message ? ` ${c.yellow}${state.message}${c.reset}` : '';
 
             if (state.overlay) {
@@ -770,6 +803,9 @@ function viewGlobalResultsInteractive(typeFilter, color) {
                 state.scroll = Math.min(Math.max(state.scroll, 0), Math.max(0, lines.length - L.vh));
                 head = [`${titleColor}${c.bold}${overlay.title}${c.reset}`, `${titleColor}${'─'.repeat(cols)}${c.reset}`];
                 body = lines.slice(state.scroll, state.scroll + L.vh);
+                contentWidth = Math.max(0, ...lines.map(vis));
+                state.scrollX = Math.min(Math.max(state.scrollX, 0), Math.max(0, contentWidth - cols));
+                xShift = state.scrollX;
                 const last = Math.min(lines.length, state.scroll + L.vh);
                 foot = [
                     `${c.cyan}Lines ${lines.length === 0 ? 0 : state.scroll + 1}-${last} of ${lines.length}${c.reset}${messageText}`,
@@ -785,6 +821,10 @@ function viewGlobalResultsInteractive(typeFilter, color) {
                     `${c.bold}${infoHeader}${SEP}${phaseHeader}${SEP}${resultHeader}${dualOn ? `${SEP}${dualCols.header}` : ''}${c.reset}`,
                     dualOn ? tableSeparatorDual : tableSeparator
                 ];
+                contentWidth = vis(head[3]);
+                state.xoffset = Math.min(Math.max(state.xoffset, 0), Math.max(0, contentWidth - cols));
+                xShift = state.xoffset;
+                headShift = [2, 3, 4];
                 body = pageRows.map((record, i) => rowLine(record, start + i)).slice(state.offset, state.offset + L.vh);
                 if (state.list.length === 0) body = [`${c.yellow}  ${emptyText()}${c.reset}`];
 
@@ -797,18 +837,25 @@ function viewGlobalResultsInteractive(typeFilter, color) {
                 const from = total === 0 ? 0 : start + 1;
                 const to = start + pageRows.length;
                 const stats = L.statsHeight > 0 ? statLines(state.list) : [];
+                footShift = stats.length;
                 foot = stats.concat([
                     `${c.cyan}Page ${state.page + 1}/${pages} | ${from}-${to} of ${total}` +
                         `${total !== state.all.length ? ` (${state.all.length} saved)` : ''} | sort: ${state.sortKey} ${state.sortDir}` +
                         `${filters.length ? ` | ${filters.join(' ')}` : ''}` +
                         ` | auto: ${state.auto > 0 ? `${state.auto}s` : 'off'}` +
-                        `${pageRows.length > L.vh ? ` | rows ${state.offset + 1}-${Math.min(pageRows.length, state.offset + L.vh)} of page` : ''}${c.reset}${messageText}`,
+                        `${pageRows.length > L.vh ? ` | rows ${state.offset + 1}-${Math.min(pageRows.length, state.offset + L.vh)} of page` : ''}` +
+                        `${contentWidth > cols ? ` | cols ${state.xoffset + 1}-${Math.min(contentWidth, state.xoffset + cols)} of ${contentWidth} (Left/Right)` : ''}${c.reset}${messageText}`,
                     `${c.cyan}n/p/f/l/g N | size N | type server verdict find sort | d N | r reload | auto S|off | clearall | h help | q quit${c.reset}`
                 ]);
             }
 
+            if (xShift > 0) {
+                head = head.map((line, i) => (headShift.includes(i) ? fitX(line, xShift) : line));
+                body = body.map((line) => fitX(line, xShift));
+                foot = foot.map((line, i) => (i < footShift ? fitX(line, xShift) : line));
+            }
             while (body.length < L.vh) body.push('');
-            const screen = head.concat(body, foot);
+            const screen = head.concat(body, foot).slice(0, rows - 1);
             let buffer = '';
             screen.forEach((line, i) => {
                 buffer += `\x1b[${i + 1};1H\x1b[2K${fit(line, cols)}`;
@@ -847,6 +894,7 @@ function viewGlobalResultsInteractive(typeFilter, color) {
         const closeOverlay = () => {
             state.overlay = null;
             state.scroll = 0;
+            state.scrollX = 0;
         };
 
         // ---------- auto refresh ----------
@@ -1147,6 +1195,12 @@ function viewGlobalResultsInteractive(typeFilter, color) {
             } else if (key.name === 'up') {
                 if (state.overlay) state.scroll--;
                 else stepList(-1);
+            } else if (key.name === 'left' || key.name === 'right') {
+                // while a command is being typed, Left / Right keep moving the text cursor
+                if (rl && rl.line) return;
+                const delta = key.name === 'right' ? SCROLL_X_STEP : -SCROLL_X_STEP;
+                if (state.overlay) state.scrollX += delta;
+                else state.xoffset += delta;
             } else {
                 return;
             }
