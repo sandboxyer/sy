@@ -23731,9 +23731,17 @@ function levenshteinDistance(str1, str2) {
           // patterns; enable / disable / restore the built-in default;
           // clear all) is reachable from this one button, wherever the
           // Emb widget is being used.
+          //
+          // `__hbl_return_to: this.Name` tells the blacklist screen where
+          // to send the user on "← Back", so returning from it always
+          // lands on THIS exact Emb dropdown — not on the generic
+          // --manage view. The Emb's dropdown / edit-panel state is
+          // preserved in storage and restored automatically, so the
+          // user comes back to the precise point they left.
           this.SideButton(id, {
             name: ColorText.brightYellow('🛡 Blacklist'),
-            path: '__hybridblacklist__'
+            path: '__hybridblacklist__',
+            props: { __hbl_return_to: this.Name }
           });
 
           if (state.pickMode) {
@@ -23814,9 +23822,15 @@ function levenshteinDistance(str1, str2) {
         // clear all. The manager handles the whole lifecycle (this
         // Emb's Hybrid / BG / Same-process row already reflects the
         // result on the next render).
+        //
+        // `__hbl_return_to: this.Name` makes "← Back" return to THIS
+        // exact Emb edit panel, preserving its dropdown-open state and
+        // edit sub-panel visibility. Without it, Back would always
+        // land on the generic --manage view.
         this.SideButton(id, {
           name: ColorText.brightYellow('🛡 Blacklist'),
-          path: '__hybridblacklist__'
+          path: '__hybridblacklist__',
+          props: { __hbl_return_to: this.Name }
         });
 
         if (state.pickMode) {
@@ -32186,7 +32200,7 @@ class SyPMManagerFunc extends SyAPP_Func {
         },
         { name: ColorText.brightYellow(`🔒 Locks (${lockCount})`), props: { __sypm_view_locks: 1 } },
         { name: ColorText.brightRed(`⚠ Unplugged (${orphanCount})`), props: { __sypm_view_orphans: 1 } },
-        { name: ColorText.brightYellow('🛡 Blacklist'), path: '__hybridblacklist__' }
+        { name: ColorText.brightYellow('🛡 Blacklist'), path: '__hybridblacklist__', props: { __hbl_return_to: this.Name } }
       ]);
       return;
     }
@@ -32300,7 +32314,7 @@ class SyPMManagerFunc extends SyAPP_Func {
       },
       { name: ColorText.brightYellow(`🔒 Locks (${lockCount})`), props: { __sypm_view_locks: 1 } },
       { name: ColorText.brightRed(`⚠ Unplugged (${orphanCount})`), props: { __sypm_view_orphans: 1 } },
-      { name: ColorText.brightYellow('🛡 Blacklist'), path: '__hybridblacklist__' }
+      { name: ColorText.brightYellow('🛡 Blacklist'), path: '__hybridblacklist__', props: { __hbl_return_to: this.Name } }
     ]);
   }
 
@@ -42632,6 +42646,36 @@ class HybridBlacklistFunc extends SyAPP_Func {
         const editKey = 'hbl_edit';
         const confirmKey = 'hbl_confirm';
         const msgKey = 'hbl_msg';
+        const returnKey = 'hbl_return_target';
+
+        // ------------------------------------------------------------------
+        // RETURN TARGET TRACKING
+        //
+        // The "← Back" button must return to the EXACT point that was
+        // active when the 🛡 Blacklist button was clicked. Every button
+        // that opens this screen now passes `__hbl_return_to` (its own
+        // func name) in its props, so we mirror that into per-session
+        // storage here. This survives refreshes — which pass only
+        // `_isRefresh: true` — and any subsequent rebuild before the
+        // user presses Back, so the destination is always correct even
+        // if the HUD auto-refreshes multiple times.
+        //
+        // Because LoadScreen's MENU_SELECTION handler auto-carries the
+        // current `page` prop over both into this screen and back to
+        // the caller, the Emb dropdown / edit sub-panel state and the
+        // --manage view style (row vs card), search filter, bulk
+        // selection and inner view (list / log / locks / orphans) all
+        // restore themselves from storage automatically. Result: Back
+        // lands on the exact same pixel of the previous view.
+        //
+        // The default is the --manage view, preserving the previous
+        // behaviour for the direct `node SyAPP.js --blacklist` entry
+        // point (which has no upstream view to return to).
+        // ------------------------------------------------------------------
+        if (typeof p.__hbl_return_to === 'string' && p.__hbl_return_to) {
+          this.Storages.Set(id, returnKey, p.__hbl_return_to);
+        }
+        const returnTo = this.Storages.Get(id, returnKey) || '__sypm_manager__';
 
         if (p.__hbl_del !== undefined) {
           const nameDeleted = p.__hbl_del;
@@ -42747,7 +42791,7 @@ class HybridBlacklistFunc extends SyAPP_Func {
         } else {
           this.Buttons(id, [
             { name: ColorText.red('🗑 Clear all'), props: { __hbl_clear_ask: 1 } },
-            { name: '← Back', path: '__sypm_manager__' }
+            { name: '← Back', path: returnTo }
           ]);
         }
       },
