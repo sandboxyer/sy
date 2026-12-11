@@ -10597,6 +10597,64 @@ setFocus(newLine, newColumn);
 
 // --------------------------- Util interfaces --------------------------------------------
 
+// --------------------------- HeadlessHUD ---------------------------
+
+/**
+ * HeadlessHUD - drop-in replacement of TerminalHUD that never touches the
+ * terminal (no readline, no stdin, no raw mode, no mouse, no rendering).
+ *
+ * Used by `new SyAPP(Func, { headless: true })` / `--headless`. Every method
+ * the SyAPP loader or the SyAPP_Func methods call on `HUD` exists here as a
+ * harmless no-op, so a build/refresh cycle runs fully without a user.
+ * Storage and every non-HUD feature of SyAPP_Func keep working normally.
+ * @extends EventEmitter
+ */
+class HeadlessHUD extends EventEmitter {
+  constructor() {
+    super();
+    this.headless = true;
+    this.readlineInterface = null;
+    this.isLoading = false;
+    this.isInMenu = false;
+    this.isEditing = false;
+    this.isMouseEnabled = false;
+    this.fieldMaxWidth = 20;
+    this.lastFocusedIndex = 0;
+    this.lastSelectedIndex = 0;
+    this.currentMenuState = null;
+    this.wheelAccumulator = 0;
+    this.mouseEventBuffer = '';
+    this.eventTypes = {
+      MENU_DISPLAY: 'menu:display',
+      MENU_SELECTION: 'menu:selection',
+      MENU_NAVIGATION: 'menu:navigation',
+      MENU_CLOSE: 'menu:close',
+      QUESTION_ASK: 'question:ask',
+      QUESTION_ANSWER: 'question:answer',
+      LOADING_START: 'loading:start',
+      LOADING_STOP: 'loading:stop',
+      MOUSE_CLICK: 'mouse:click',
+      MOUSE_RIGHT_CLICK: 'mouse:rightclick',
+      MOUSE_DOUBLE_CLICK: 'mouse:doubleclick',
+      MOUSE_WHEEL: 'mouse:wheel',
+      KEY_PRESS: 'key:press',
+      PRESS_WAIT: 'press:wait'
+    };
+  }
+  emitEvent() {}
+  async displayMenu() { return null; }
+  async ask() { return ''; }
+  async askPassword() { return ''; }
+  async pressWait() {}
+  close() {}
+  cleanupAll() {}
+  cleanupMenuState() {}
+  cleanupMouseSupport() {}
+  resetTerminalModes() {}
+  resetClickState() {}
+  handleMouseData() {}
+}
+
 // --------------------------- Core Classes ---------------------------
 
 /**
@@ -21821,7 +21879,7 @@ function levenshteinDistance(str1, str2) {
         // process (default), 'normal' = embedded func runs inline in the
         // same process (previous behaviour, kept 100% intact). Can be
         // toggled at runtime from the Emb edit panel.
-        runMode: 'bg',
+        runMode: 'hybrid',
         filePath: undefined,
         code: undefined,
         funcClass: undefined,
@@ -22022,7 +22080,7 @@ function levenshteinDistance(str1, str2) {
           pathMode: (cfg.pathMode === 'global' || cfg.pathMode === 'relative') ? cfg.pathMode : 'global',
           // NEW: run mode (bg vs normal), sourced EXCLUSIVELY from the
           // call-site config so the widget is 100% driven by the file.
-          runMode: (cfg.runMode === 'normal' || cfg.runMode === 'bg') ? cfg.runMode : 'bg',
+          runMode: (cfg.runMode === 'normal' || cfg.runMode === 'bg' || cfg.runMode === 'hybrid') ? cfg.runMode : 'hybrid',
           // NEW: show the embedded func's this.EmbOutput() value in the
           // dropdown text. ON by default; `embOutput: false` disables it.
           outputEnabled: cfg.embOutput !== false,
@@ -22106,8 +22164,8 @@ function levenshteinDistance(str1, str2) {
       // objects that predate this feature, without disturbing anything
       // else that is already stored.
       let __embStateMutated = false;
-      if (state.runMode !== 'bg' && state.runMode !== 'normal') {
-        state.runMode = 'bg';
+      if (state.runMode !== 'bg' && state.runMode !== 'normal' && state.runMode !== 'hybrid') {
+        state.runMode = 'hybrid';
         __embStateMutated = true;
       }
       if (state.bgProcess === undefined) {
@@ -22244,6 +22302,8 @@ function levenshteinDistance(str1, str2) {
           if (__pruneTimer.unref) __pruneTimer.unref();
         }
 
+        try { this._embHybridRelease(id, state, cfg); } catch (_) {}
+
         Object.assign(state, {
           source: 'none', filePath: null, code: null,
           saveMode: null, error: null, pickMode: false,
@@ -22329,6 +22389,10 @@ function levenshteinDistance(str1, str2) {
               // Preserve the user's run mode choice (if non-default)
               // even after Clear, so a fresh setup starts with the
               // same background/inline preference.
+              if (state.runMode === 'bg') {
+                freshLines[freshLines.length - 1] += ',';
+                freshLines.push(`  runMode: 'bg',`);
+              }
               if (state.runMode === 'normal') {
                 freshLines.push(`  runMode: 'normal',`);
               }
@@ -22671,6 +22735,7 @@ function levenshteinDistance(str1, str2) {
 
       if (curProps[P.restartFunc]) {
         delete curProps[P.restartFunc];
+        if (state.hybrid) { state.hybrid.loaded = false; }
         try {
           await __embAutoRestart();
           this.Alert(id, `↻ Restarted with ${(state.args || []).length} arg(s)`, { duration: 2000 });
@@ -22688,8 +22753,15 @@ function levenshteinDistance(str1, str2) {
       // cleanly. Switching to 'bg' schedules a fresh spawn on the very
       // next render pass — no manual restart required.
       if (curProps[P.toggleRunMode]) {
+        const __reqMode = String(curProps[P.toggleRunMode]);
         delete curProps[P.toggleRunMode];
-        const nextMode = (state.runMode === 'bg') ? 'normal' : 'bg';
+        const nextMode = (__reqMode === 'hybrid' || __reqMode === 'bg' || __reqMode === 'normal')
+          ? __reqMode
+          : ((state.runMode === 'bg') ? 'normal' : 'bg');
+
+        if (state.runMode === 'hybrid') {
+          try { this._embHybridRelease(id, state, cfg); } catch (_) {}
+        }
 
         if (state.runMode === 'bg' && state.bgProcess && state.bgProcess.pid) {
           _embKillBackgroundProcess(state.bgProcess);
@@ -22723,7 +22795,7 @@ function levenshteinDistance(str1, str2) {
         } catch (_) {}
 
         this.Alert(id,
-          nextMode === 'bg'
+          nextMode === 'hybrid' ? '🔄 Run mode → Hybrid (aux process, fallback to dedicated process)' : nextMode === 'bg'
             ? '🔄 Run mode → Background (separate process)'
             : '🔄 Run mode → Inline (same process)',
           { duration: 2500 });
@@ -22869,7 +22941,13 @@ function levenshteinDistance(str1, str2) {
           // referencing it here throws:
           //   ReferenceError: Cannot access 'EmbClass' before initialization
           // ------------------------------------------------------------------
-          if (state.runMode === 'bg') {
+          if (state.runMode === 'hybrid' && !(state.hybrid && state.hybrid.fallback)) {
+            // HYBRID: "eat" the func from the auxiliary process and run it
+            // in this (readline) process with the shared session storage.
+            try { await this._embHybridEat(id, state, cfg); } catch (_) { /* best-effort */ }
+          }
+
+          if (state.runMode === 'bg' || (state.runMode === 'hybrid' && state.hybrid && state.hybrid.fallback)) {
             let __bgEmbClass = null;
             try {
               __bgEmbClass = await this._embResolveClass(state, cfg);
@@ -23082,6 +23160,8 @@ function levenshteinDistance(str1, str2) {
               if (previous.AlertStorage) inst.AlertStorage = previous.AlertStorage;
             }
             this._syappInstance.Funcs.set(embUniqueName, inst);
+
+            try { this._embHybridApplySnapshot(inst, id, state); } catch (_) {}
 
             // Register the func as embedded and ensure its SyAPPInit
             // hook runs BEFORE LoadScreen navigates to it. Without this,
@@ -23480,7 +23560,9 @@ function levenshteinDistance(str1, str2) {
             ...cfg,
             args: Array.isArray(state.args) ? state.args.slice() : []
           };
-          if (state.runMode === 'bg') {
+          if (state.runMode === 'hybrid') {
+            embedded = await this._embRunHybrid(id, EmbClass, runCfg, state, cfg);
+          } else if (state.runMode === 'bg') {
             embedded = await this._embRunBackground(
               id, EmbClass, runCfg, state, cfg,
               { waitForReady: false }
@@ -23540,8 +23622,8 @@ function levenshteinDistance(str1, str2) {
       if (state.outputEnabled !== false) {
         try {
           let rawOutput = '';
-          if (state.runMode === 'bg') {
-            const outFile = state.bgProcess && state.bgProcess.outputFile;
+          if (state.runMode === 'bg' || state.runMode === 'hybrid') {
+            const outFile = (state.bgProcess && state.bgProcess.outputFile) || (state.hybrid && state.hybrid.outputFile) || null;
             if (outFile) {
               const parsedOut = JSON.parse(fs.readFileSync(outFile, 'utf8'));
               if (parsedOut && typeof parsedOut.value === 'string') rawOutput = parsedOut.value;
@@ -23787,18 +23869,38 @@ function levenshteinDistance(str1, str2) {
         this.Text(id, ' ');
         this.Text(id, ColorText.dim('Run mode:'));
 
+        {
+          const __isHy = state.runMode === 'hybrid';
+          const __hyFb = !!(__isHy && state.hybrid && state.hybrid.fallback);
+          const __hyTag = __isHy
+            ? (__hyFb
+                ? ColorText.yellow(' (fallback: dedicated process)')
+                : (state.hybrid && state.hybrid.loaded
+                    ? ColorText.green(' (aux process)')
+                    : ColorText.dim(' (starting)')))
+            : '';
+          this.Buttons(id, [
+            {
+              name: __isHy
+                ? ColorText.bgGreen(ColorText.black(' ✓ Hybrid' + __hyTag + ' '))
+                : ColorText.dim('○ Hybrid (aux process + fallback)'),
+              props: { [P.toggleRunMode]: 'hybrid' }
+            }
+          ]);
+        }
+
         this.Buttons(id, [
           {
             name: __isBg
               ? ColorText.bgGreen(ColorText.black(' ✓ BG process ' + __bgHint))
               : ColorText.dim('○ BG process'),
-            props: { [P.toggleRunMode]: true }
+            props: { [P.toggleRunMode]: 'bg' }
           },
           {
-            name: !__isBg
+            name: (!__isBg && state.runMode !== 'hybrid')
               ? ColorText.bgGreen(ColorText.black(' ✓ Same process '))
               : ColorText.dim('○ Same process'),
-            props: { [P.toggleRunMode]: true }
+            props: { [P.toggleRunMode]: 'normal' }
           }
         ]);
 
@@ -23973,7 +24075,7 @@ function levenshteinDistance(str1, str2) {
           args: Array.isArray(e.args) ? e.args.slice() : [],
           dropdown: dd0,
           pathMode: pm,
-          runMode: e.runMode === 'normal' ? 'normal' : 'bg',
+          runMode: (e.runMode === 'normal' || e.runMode === 'bg') ? e.runMode : 'hybrid',
           outputEnabled: e.embOutput !== false,
           autoApplyArgToDropdown: false,
           bgProcess: null
@@ -24012,6 +24114,9 @@ function levenshteinDistance(str1, str2) {
         const sk = `emb_${embNameOf(key)}`;
         try {
           const st = this.Storages.Get(id, sk);
+          if (st && st.hybrid) {
+            try { this._embHybridRelease(id, st, { name: embNameOf(key) }); } catch (_) {}
+          }
           if (st && st.bgProcess && (st.bgProcess.pid || st.bgProcess.id)) {
             try { _embKillBackgroundProcess(st.bgProcess); } catch (_) {}
           }
@@ -27572,6 +27677,264 @@ class ${cls} extends SyAPP.Func() {
       }
     };
 
+    // ------------------------------------------------------------------
+    // HYBRID RUN MODE (this.Emb default)
+    //
+    // The embedded func runs in the AUXILIARY headless SyAPP process
+    // (`--headless --sync <port>`), shared by every hybrid Emb. When the
+    // user enters the func it is "eaten": unloaded from the auxiliary and
+    // run in this (readline) process with the shared session storage. On
+    // Return it is loaded back into the auxiliary.
+    //
+    // SMART FALLBACK: if the auxiliary cannot start / load the func / its
+    // build errors, THIS Emb switches to a dedicated --server process
+    // (the old default) via _embRunBackground.
+    // ------------------------------------------------------------------
+
+    /**
+     * Run the embedded func in the auxiliary process (non-blocking).
+     * @private
+     */
+    this._embRunHybrid = async (parentId, EmbClass, cfg, state, parentCfg) => {
+      const syapp = this._syappInstance;
+      if (!syapp) return null;
+
+      // Inside the auxiliary itself everything already runs in ONE process:
+      // nested Embs simply run inline there.
+      if (syapp._syncHost) {
+        return await this._embRunInline(parentId, EmbClass, cfg);
+      }
+
+      if (!state.hybrid || typeof state.hybrid !== 'object') {
+        state.hybrid = {
+          loaded: false, loading: false, fallback: false, fallbackNotice: false,
+          eaten: false, checking: false, waitingAux: false,
+          key: null, srcKey: null, auxId: null, outputFile: null,
+          error: null, snapshot: null, pendingStorage: null, checkedAt: 0
+        };
+      }
+      const hy = state.hybrid;
+
+      // Sticky fallback: a dedicated process owns this Emb now.
+      if (hy.fallback) {
+        if (hy.fallbackNotice) {
+          hy.fallbackNotice = false;
+          try {
+            this.Alert(parentId,
+              `⚠ Hybrid aux unavailable (${_fit(String(hy.error || 'error'), 60)}) — using a dedicated process`,
+              { duration: 4000 });
+          } catch (_) {}
+        }
+        return await this._embRunBackground(parentId, EmbClass, cfg, state, parentCfg, { waitForReady: false });
+      }
+
+      // ACID name lock (operator hard-delete) is always honoured.
+      const lockName = `emb-${String(cfg.name || 'default').replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
+      if (SyPM._isNameHardLocked(lockName)) return null;
+
+      const key = `${parentId}::${this.Name}::${cfg.name}`;
+      const srcKey = createHash('sha1')
+        .update(JSON.stringify([
+          state.saveMode || '', state.filePath || '', state.code || '',
+          Array.isArray(state.args) ? state.args : []
+        ]))
+        .digest('hex');
+
+      // The user came back from the func (it ran in this process): send it
+      // back to the auxiliary with its current session storage.
+      if (hy.eaten) {
+        hy.eaten = false;
+        hy.loaded = false;
+        const back = this._embHybridCollectMainStorage(parentId, cfg);
+        if (back) hy.pendingStorage = back;
+      }
+
+      // Auxiliary process (started once, shared; never blocks the render).
+      const readyAux = (syapp._hybridAux && SyPortLock.isPidAlive(syapp._hybridAux.pid)) ? syapp._hybridAux : null;
+      if (!readyAux) {
+        if (!hy.waitingAux) {
+          hy.waitingAux = true;
+          const failAux = () => {
+            hy.waitingAux = false;
+            hy.error = 'aux process not available';
+            hy.fallback = true;
+            hy.fallbackNotice = true;
+          };
+          _hybridEnsureAux(syapp).then((a) => {
+            if (!a) failAux();
+            else hy.waitingAux = false;
+          }, failAux);
+        }
+        return null;
+      }
+      const aux = readyAux;
+
+      const loadedOk = hy.loaded && hy.auxId === aux.id && hy.srcKey === srcKey;
+
+      if (!loadedOk) {
+        if (hy.loading) return null;
+        hy.loading = true;
+        hy.key = key;
+        if (!hy.outputFile) {
+          try { hy.outputFile = this._embCreateOutputChannel(null); } catch (_) { hy.outputFile = null; }
+        }
+        const payload = {
+          key,
+          filePath: state.filePath || null,
+          code: state.code || null,
+          saveMode: state.saveMode || 'inline',
+          args: Array.isArray(state.args) ? state.args.slice() : [],
+          outputFile: hy.outputFile || null,
+          srcKey,
+          storage: hy.pendingStorage || null
+        };
+        hy.pendingStorage = null;
+
+        (async () => {
+          try {
+            const r = await _syncCall(aux.port, 'POST', '/sync/load', payload, 25000);
+            if (r && r.ok) {
+              hy.loaded = true;
+              hy.auxId = aux.id;
+              hy.srcKey = srcKey;
+              hy.error = null;
+              if (hy.eaten) {
+                // The user entered the func while it was still loading: take it back.
+                hy.loaded = false;
+                try { await _syncCall(aux.port, 'POST', '/sync/unload', { key }, 4000); } catch (_) {}
+              }
+            } else {
+              hy.error = (r && r.error) ? String(r.error) : 'aux load failed';
+              hy.loaded = false;
+              hy.fallback = true;
+              hy.fallbackNotice = true;
+            }
+          } catch (err) {
+            hy.error = (err && err.message) ? err.message : String(err);
+            hy.loaded = false;
+            hy.fallback = true;
+            hy.fallbackNotice = true;
+          } finally {
+            hy.loading = false;
+          }
+        })();
+        return null;
+      }
+
+      // Loaded: throttled health check (error / lost entry → fallback / reload).
+      const now = Date.now();
+      if (!hy.checking && now - (hy.checkedAt || 0) > 1500) {
+        hy.checking = true;
+        hy.checkedAt = now;
+        (async () => {
+          try {
+            const r = await _syncCall(aux.port, 'GET', `/sync/state?key=${encodeURIComponent(key)}`, undefined, 2500);
+            if (!r || !r.ok || !r.found) {
+              hy.loaded = false;
+            } else if (r.status === 'error') {
+              hy.error = r.error ? String(r.error) : 'aux build error';
+              hy.loaded = false;
+              hy.fallback = true;
+              hy.fallbackNotice = true;
+              try { await _syncCall(aux.port, 'POST', '/sync/unload', { key }, 3000); } catch (_) {}
+            }
+          } catch (_) {
+            hy.loaded = false;
+          } finally {
+            hy.checking = false;
+          }
+        })();
+      }
+      return null;
+    };
+
+    /**
+     * "Eat" the func from the auxiliary: unload it and keep its session
+     * storage snapshot to be applied to the instance that runs in this process.
+     * @private
+     */
+    this._embHybridEat = async (id, state, cfg) => {
+      const syapp = this._syappInstance;
+      const hy = state && state.hybrid;
+      if (!syapp || !hy) return false;
+      hy.eaten = true;
+      for (let i = 0; i < 40 && hy.loading; i++) {
+        await new Promise(r => setTimeout(r, 100));
+      }
+      if (!hy.loaded || !hy.key) return false;
+      const aux = syapp._hybridAux;
+      if (!aux || !aux.port) { hy.loaded = false; return false; }
+      try {
+        const r = await _syncCall(aux.port, 'POST', '/sync/unload', { key: hy.key }, 4000);
+        hy.loaded = false;
+        if (r && r.ok && r.storage && typeof r.storage === 'object') hy.snapshot = r.storage;
+        return !!(r && r.ok);
+      } catch (_) {
+        hy.loaded = false;
+        return false;
+      }
+    };
+
+    /**
+     * Apply the snapshot received from the auxiliary to the func instance
+     * that now runs in this process (shared session).
+     * @private
+     */
+    this._embHybridApplySnapshot = (inst, id, state) => {
+      const hy = state && state.hybrid;
+      if (!hy || !hy.snapshot || typeof hy.snapshot !== 'object') return false;
+      const snap = hy.snapshot;
+      hy.snapshot = null;
+      if (!inst || !inst.UserStorage) return false;
+      const cur = inst.UserStorage.get(id);
+      inst.UserStorage.set(id, Object.assign((cur && typeof cur === 'object') ? cur : {}, snap));
+      return true;
+    };
+
+    /**
+     * Read the session storage of the instance of this Emb that ran in the
+     * main process (used to send it back to the auxiliary after Return).
+     * @private
+     */
+    this._embHybridCollectMainStorage = (id, cfg) => {
+      const syapp = this._syappInstance;
+      if (!syapp || !syapp.Funcs) return null;
+      const prefix = `__emb_${cfg.name}__`;
+      for (const [k, f] of syapp.Funcs) {
+        if (typeof k === 'string' && k.startsWith(prefix) && f && f.UserStorage) {
+          const s = f.UserStorage.get(id);
+          if (s && typeof s === 'object') {
+            try { return JSON.parse(JSON.stringify(_sbSafeState(s))); } catch (_) { return null; }
+          }
+        }
+      }
+      return null;
+    };
+
+    /**
+     * Remove everything this Emb owns from hybrid mode: aux entry, output
+     * channel and (when in fallback) the dedicated process.
+     * @private
+     */
+    this._embHybridRelease = (id, state, cfg) => {
+      const hy = state && state.hybrid;
+      if (!hy) return;
+      const syapp = this._syappInstance;
+      const aux = syapp && syapp._hybridAux;
+      if (hy.key && aux && aux.port) {
+        _syncCall(aux.port, 'POST', '/sync/unload', { key: hy.key }, 2000).catch(() => {});
+      }
+      if (hy.outputFile) {
+        try { fs.unwatchFile(hy.outputFile); } catch (_) {}
+        try { fs.unlinkSync(hy.outputFile); } catch (_) {}
+      }
+      if (hy.fallback && state.bgProcess && (state.bgProcess.pid || state.bgProcess.id)) {
+        try { _embKillBackgroundProcess(state.bgProcess); } catch (_) {}
+        state.bgProcess = null;
+      }
+      state.hybrid = null;
+    };
+
     /**
      * Build the source snippet for the PATH save mode.
      * @private
@@ -27630,6 +27993,9 @@ class ${cls} extends SyAPP.Func() {
       // from the default 'bg'. This is what makes the widget's
       // "Same process" toggle survive a re-parse (Self Build export,
       // page reload, manual file inspection, etc.).
+      if (state.runMode === 'bg') {
+        lines.push(`  runMode: 'bg',`);
+      }
       if (state.runMode === 'normal') {
         lines.push(`  runMode: 'normal',`);
       }
@@ -27766,6 +28132,9 @@ class ${cls} extends SyAPP.Func() {
       }
       if (state.outputEnabled === false) {
         lines.push(`  embOutput: false,`);
+      }
+      if (state.runMode === 'bg') {
+        lines.push(`  runMode: 'bg',`);
       }
       const ddOut = {};
       if (state.dropdown && typeof state.dropdown === 'object') {
@@ -32181,6 +32550,30 @@ class SyPMManagerFunc extends SyAPP_Func {
   }
 }
 
+// --------------------------- SyncHostFunc Class ---------------------------
+
+/**
+ * Minimal main func of the headless sync host (`node SyAPP.js --headless --sync <port>`).
+ * The real work (running Emb funcs in background) is done by SyAPP._startSyncHost().
+ * @extends SyAPP_Func
+ */
+class SyncHostFunc extends SyAPP_Func {
+  constructor() {
+    super(
+      '__synchost__',
+      async (props) => {
+        const id = props.session.UniqueID;
+        const host = this._syappInstance && this._syappInstance._syncHost;
+        this.Text(id, '🔗 SyAPP sync host (headless)');
+        if (host) {
+          this.Text(id, `port ${host.port} | owner ${host.ownerPid || '-'} | funcs ${host.entries.size}`);
+        }
+      },
+      { refreshMode: false }
+    );
+  }
+}
+
 // --------------------------- AdminManager Class ---------------------------
 
 /**
@@ -33376,7 +33769,7 @@ class SyAPP {
     this._syappInitReady = Promise.resolve();
 
 /** @type {TerminalHUD} */
-this.HUD = new TerminalHUD({
+this.HUD = (userConfig.headless === true) ? new HeadlessHUD() : new TerminalHUD({
   clickMode: userConfig.mouseClickMode || 'single'   // default to single click
 });
 
@@ -33746,6 +34139,16 @@ this.HUD = new TerminalHUD({
     // `node SyAPP.js --manage` to list / inspect / kill / connect-to
     // every background instance spawned by `node SyAPP.js --bg`.
     this.ProcessFuncs(SyPMManagerFunc);
+
+    // Sync host (`--sync <port>`): this instance is the headless auxiliary
+    // that runs the build functions of Emb funcs in background.
+    if (userConfig && userConfig.sync && userConfig.sync.role === 'host') {
+      try {
+        this._startSyncHost(userConfig.sync);
+      } catch (syncErr) {
+        console.error('SyAPP sync host error:', syncErr);
+      }
+    }
 
     // ============================================================
     // EMB RETURN TARGETS
@@ -35103,6 +35506,268 @@ this.HUD = new TerminalHUD({
     return this._adminManager;
   }
 
+  // --------------------------- Sync Host (--sync) ---------------------------
+
+  /**
+   * Start the SYNC HOST of this (headless) instance.
+   *
+   * The host owns ONE http control server (127.0.0.1 only) used by its peer
+   * (the main SyAPP). The peer loads Emb funcs into the host, the host keeps
+   * running their build function on a refresh loop with no user present, and
+   * the peer can "eat" a func back (unload + session storage snapshot) when
+   * the user enters it. Session storage is shared by snapshots on every
+   * transition (load / unload / pull / push).
+   *
+   * LOCK: when `owner` (pid of the peer) is given, a watchdog exits this
+   * process when the owner is gone OR stops sending heartbeats. That covers
+   * Ctrl+C, crash and kill -9 of the peer.
+   *
+   * @param {{port: number, owner?: number}} syncCfg
+   * @returns {Object|null}
+   * @private
+   */
+  _startSyncHost(syncCfg) {
+    const self = this;
+    const port = Number(syncCfg && syncCfg.port);
+    if (!port) return null;
+    const ownerPid = Number(syncCfg && syncCfg.owner) || 0;
+    const entries = new Map();
+    const host = { port, ownerPid, entries, startedAt: Date.now(), lastContact: Date.now(), server: null };
+    this._syncHost = host;
+
+    const helper = new SyAPP_Func('__synchelper__');
+    helper._syappInstance = this;
+
+    const snapshotOf = (e) => {
+      try {
+        const s = e.inst.UserStorage.get(e.key);
+        return s ? JSON.parse(JSON.stringify(_sbSafeState(s))) : {};
+      } catch (_) {
+        return {};
+      }
+    };
+
+    const runOne = async (e) => {
+      if (e.busy || e.dead) return;
+      e.busy = true;
+      try {
+        const props = (e.session.ActualProps && typeof e.session.ActualProps === 'object') ? e.session.ActualProps : {};
+        props.session = e.session;
+        props._isRefresh = !e.first;
+        props._isEmbedded = true;
+        props._embeddedFrom = '__synchost__';
+        props.mainfunc = self.MainFunc.Name;
+        e.session.ActualPath = e.inst.Name;
+        e.session.ActualProps = props;
+        await e.inst.Build(props);
+        e.first = false;
+        e.builds++;
+        e.lastAt = Date.now();
+        e.status = 'ok';
+        e.error = null;
+      } catch (err) {
+        e.status = 'error';
+        e.dead = true;
+        e.error = (err && err.message) ? err.message : String(err);
+      } finally {
+        e.busy = false;
+      }
+    };
+
+    const loadEntry = async (b) => {
+      const key = String((b && b.key) || '');
+      if (!key) throw new Error('missing key');
+      const tryFile = async () => (b.filePath && fs.existsSync(b.filePath))
+        ? await helper._embImportFile(b.filePath)
+        : null;
+      const tryCode = async () => (b.code && String(b.code).trim())
+        ? await helper._embImportCode(String(b.code), b.filePath || null)
+        : null;
+      const Cls = (b.saveMode === 'path')
+        ? ((await tryFile()) || (await tryCode()))
+        : ((await tryCode()) || (await tryFile()));
+      if (!Cls) throw new Error('cannot resolve embedded func source');
+
+      const inst = new Cls();
+      inst._syappInstance = self;
+
+      if (b.outputFile) {
+        const outFile = String(b.outputFile);
+        const origEmbOutput = inst.EmbOutput;
+        inst.EmbOutput = (i, v) => {
+          const prevEnv = process.env.SYAPP_EMB_OUTPUT_FILE;
+          process.env.SYAPP_EMB_OUTPUT_FILE = outFile;
+          try {
+            return origEmbOutput(i, v);
+          } finally {
+            if (prevEnv === undefined) delete process.env.SYAPP_EMB_OUTPUT_FILE;
+            else process.env.SYAPP_EMB_OUTPUT_FILE = prevEnv;
+          }
+        };
+      }
+
+      try { helper._embRegisterLinkedFuncs(inst); } catch (_) {}
+      await self._ensureEmbSyappInit(inst, {
+        embeddedIn: '__synchost__',
+        args: Array.isArray(b.args) ? b.args.slice() : []
+      });
+
+      const session = new Session({ uniqueid: key, machine_id: 'hybrid', process_id: process.pid });
+      if (b.storage && typeof b.storage === 'object') {
+        inst.UserStorage.set(key, b.storage);
+      }
+
+      if (entries.has(key)) entries.delete(key);
+      const e = {
+        key, name: inst.Name, inst, session,
+        outputFile: b.outputFile || null,
+        srcKey: b.srcKey || null,
+        first: true, busy: false, dead: false,
+        builds: 0, lastAt: 0, status: 'loading', error: null
+      };
+      // First build runs NOW so any error is reported to the peer (fallback).
+      await runOne(e);
+      if (e.status === 'error') throw new Error(e.error || 'first build failed');
+      entries.set(key, e);
+      return e;
+    };
+
+    let ticking = false;
+    setInterval(async () => {
+      if (ticking) return;
+      ticking = true;
+      try {
+        for (const e of Array.from(entries.values())) {
+          if (e.dead) continue;
+          if (e.inst.RefreshMode === false) continue;
+          await runOne(e);
+        }
+      } catch (_) {
+      } finally {
+        ticking = false;
+      }
+    }, Math.max(200, this._refreshInterval || 500));
+
+    const server = http.createServer(async (req, res) => {
+      host.lastContact = Date.now();
+      const send = (code, obj) => {
+        if (res.headersSent) return;
+        try {
+          res.writeHead(code, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(obj));
+        } catch (_) {}
+      };
+      const readJson = () => new Promise((resolve, reject) => {
+        let raw = '';
+        req.on('data', (c) => {
+          raw += c;
+          if (raw.length > 8e6) { try { req.destroy(); } catch (_) {} reject(new Error('body too large')); }
+        });
+        req.on('end', () => {
+          try { resolve(raw ? JSON.parse(raw) : {}); } catch (err) { reject(err); }
+        });
+        req.on('error', reject);
+      });
+
+      try {
+        const u = url.parse(req.url, true);
+        const p = u.pathname;
+
+        if (req.method === 'GET' && (p === '/sync/ping' || p === '/info' || p === '/')) {
+          return send(200, {
+            ok: true, status: 'ok', app: 'SyAPP Sync Host', role: 'host',
+            pid: process.pid, port, owner: ownerPid,
+            entries: Array.from(entries.values()).map(e => ({
+              key: e.key, name: e.name, status: e.status, error: e.error, builds: e.builds
+            }))
+          });
+        }
+
+        if (req.method === 'GET' && p === '/sync/state') {
+          const e = entries.get(String(u.query.key || ''));
+          if (!e) return send(200, { ok: true, found: false });
+          return send(200, { ok: true, found: true, status: e.status, error: e.error, builds: e.builds, lastAt: e.lastAt });
+        }
+
+        if (req.method === 'GET' && p === '/sync/pull') {
+          const e = entries.get(String(u.query.key || ''));
+          return send(200, { ok: true, found: !!e, storage: e ? snapshotOf(e) : null });
+        }
+
+        if (req.method === 'POST' && p === '/sync/push') {
+          const b = await readJson();
+          const e = entries.get(String((b && b.key) || ''));
+          if (e && b.storage && typeof b.storage === 'object') {
+            const cur = e.inst.UserStorage.get(e.key) || {};
+            e.inst.UserStorage.set(e.key, Object.assign(cur, b.storage));
+          }
+          return send(200, { ok: true, found: !!e });
+        }
+
+        if (req.method === 'POST' && p === '/sync/load') {
+          const b = await readJson();
+          try {
+            const e = await loadEntry(b);
+            return send(200, { ok: true, key: e.key });
+          } catch (err) {
+            return send(200, { ok: false, error: (err && err.message) ? err.message : String(err) });
+          }
+        }
+
+        if (req.method === 'POST' && p === '/sync/unload') {
+          const b = await readJson();
+          const key = String((b && b.key) || '');
+          const e = entries.get(key);
+          if (!e) return send(200, { ok: true, found: false, storage: null });
+          const storage = snapshotOf(e);
+          entries.delete(key);
+          return send(200, { ok: true, found: true, storage });
+        }
+
+        if (req.method === 'POST' && p === '/sync/shutdown') {
+          send(200, { ok: true });
+          setTimeout(() => { try { process.kill(process.pid, 'SIGTERM'); } catch (_) {} }, 50);
+          return;
+        }
+
+        return send(404, { ok: false, error: 'not found' });
+      } catch (err) {
+        return send(200, { ok: false, error: (err && err.message) ? err.message : String(err) });
+      }
+    });
+    host.server = server;
+
+    server.on('error', (err) => {
+      console.error('SyAPP sync host server error:', err && err.message ? err.message : err);
+      try { process.kill(process.pid, 'SIGTERM'); } catch (_) {}
+      setTimeout(() => process.exit(1), 2000);
+    });
+    server.listen(port, '127.0.0.1', () => {
+      console.log(`🔗 SyAPP sync host listening on 127.0.0.1:${port} (owner pid ${ownerPid || '-'})`);
+    });
+
+    // ---------------- LOCK: owner watchdog ----------------
+    const watchdog = setInterval(() => {
+      let ownerAlive = true;
+      if (ownerPid) {
+        try { process.kill(ownerPid, 0); } catch (err) { ownerAlive = !!(err && err.code === 'EPERM'); }
+      }
+      const silent = !!ownerPid && (Date.now() - host.lastContact > 45000);
+      if (!ownerAlive || silent) {
+        clearInterval(watchdog);
+        try { process.kill(process.pid, 'SIGTERM'); } catch (_) {}
+        setTimeout(() => process.exit(0), 2000);
+      }
+    }, 1000);
+
+    process.on('exit', () => {
+      try { server.close(); } catch (_) {}
+      try { SyPortLock.release(port); } catch (_) {}
+    });
+
+    return host;
+  }
+
   // --------------------------- Route Discovery ---------------------------
 
   async discoverAllRoutes() {
@@ -35701,7 +36366,7 @@ function _embDiskSave(outerFilePath, embName, storageEntry) {
       saveMode: storageEntry && storageEntry.saveMode ? storageEntry.saveMode : null,
       // NEW: persist the run mode so a hard restart re-opens the widget
       // in the same mode (default 'bg').
-      runMode: (storageEntry && (storageEntry.runMode === 'bg' || storageEntry.runMode === 'normal'))
+      runMode: (storageEntry && (storageEntry.runMode === 'bg' || storageEntry.runMode === 'normal' || storageEntry.runMode === 'hybrid'))
         ? storageEntry.runMode
         : 'bg',
       args: (storageEntry && Array.isArray(storageEntry.args)) ? storageEntry.args : [],
@@ -41414,6 +42079,153 @@ function _installCtrlC(syapp) {
 //   GET  /info     → health / status JSON
 // ============================================================
 
+// ============================================================
+// HYBRID AUXILIARY PROCESS — peer side helpers
+// ============================================================
+// The main SyAPP (peer) owns at most ONE auxiliary headless SyAPP
+// (`--headless --sync <port> --sync-owner <pid>`). The auxiliary dies with
+// its owner by FOUR independent guards:
+//   1. registered as `syapp-bg-<port>-hybrid-<pid>` → every existing exit
+//      sweep (_embKillAllBackgroundChildren / _hardKillDescendants) kills it;
+//   2. `process.on('exit')` hook below (normal exit, crash, uncaught error);
+//   3. the auxiliary's own watchdog (owner pid gone, or heartbeat lost) —
+//      this covers kill -9 of the main process;
+//   4. the 2s heartbeat below keeps the auxiliary's lock alive.
+// ============================================================
+
+/**
+ * JSON request to a sync host (127.0.0.1). Always settles, never throws.
+ * @private
+ */
+function _syncCall(port, method, urlPath, body, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (fn, v) => { if (settled) return; settled = true; fn(v); };
+    const payload = (body === undefined) ? null : Buffer.from(JSON.stringify(body), 'utf8');
+    const headers = payload
+      ? { 'Content-Type': 'application/json', 'Content-Length': payload.length }
+      : {};
+    let req;
+    try {
+      req = http.request({ host: '127.0.0.1', port, path: urlPath, method, headers }, (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { data += c; });
+        res.on('end', () => {
+          try { done(resolve, data ? JSON.parse(data) : {}); } catch (e) { done(reject, e); }
+        });
+        res.on('error', (e) => done(reject, e));
+      });
+    } catch (e) {
+      done(reject, e);
+      return;
+    }
+    req.on('error', (e) => done(reject, e));
+    req.setTimeout(timeoutMs || 4000, () => {
+      try { req.destroy(); } catch (_) {}
+      done(reject, new globalThis.Error('sync timeout'));
+    });
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+/**
+ * Kill the auxiliary process of this SyAPP (whole tree, lock-free). Idempotent.
+ * @private
+ */
+function _hybridShutdownAux(syapp) {
+  const a = syapp && syapp._hybridAux;
+  if (!a) return false;
+  syapp._hybridAux = null;
+  try {
+    if (a.id) SyPM.hardKill(a.id, { lockId: false, lockName: false });
+    else if (a.pid) SyPM._killProcessTree(a.pid);
+  } catch (_) {}
+  try { if (a.port) SyPortLock.release(a.port); } catch (_) {}
+  return true;
+}
+
+/**
+ * Ensure the auxiliary process is running. Resolves with its record
+ * ({ id, pid, port, name, startedAt }) or null when it cannot be used
+ * (callers then fall back to a dedicated process).
+ * @private
+ */
+async function _hybridEnsureAux(syapp) {
+  if (!syapp || syapp._syncHost) return null;
+
+  const isAlive = (a) => !!(a && a.pid && SyPortLock.isPidAlive(a.pid));
+
+  if (syapp._hybridAux) {
+    if (isAlive(syapp._hybridAux)) return syapp._hybridAux;
+    // The auxiliary died: clean its leftovers and count the death.
+    try { _hybridShutdownAux(syapp); } catch (_) {}
+    syapp._hybridAuxDeaths = (syapp._hybridAuxDeaths || 0) + 1;
+    if (syapp._hybridAuxDeaths > 3) syapp._hybridAuxBlockedUntil = Date.now() + 10 * 60 * 1000;
+  }
+  if (syapp._hybridAuxBlockedUntil && Date.now() < syapp._hybridAuxBlockedUntil) return null;
+  if (syapp._hybridAuxPromise) return syapp._hybridAuxPromise;
+
+  const job = (async () => {
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    let port = null;
+    let entry = null;
+    try {
+      port = await SyPortLock.acquire(`syapp-hybrid-${process.pid}`);
+      const syappJsPath = fileURLToPath(import.meta.url);
+      const name = `syapp-bg-${port}-hybrid-${process.pid}`;
+      const cmd = `${process.execPath} "${syappJsPath}" --headless --sync ${port} --sync-owner ${process.pid}`;
+
+      const prevLog = console.log;
+      console.log = () => {};
+      try {
+        entry = SyPM.exec(cmd, { name, workingDir: process.cwd(), uniqueNameLock: true });
+      } finally {
+        console.log = prevLog;
+      }
+      try { SyPortLock.reassign(port, entry.pid, name); } catch (_) {}
+
+      let ready = false;
+      for (let i = 0; i < 40; i++) {
+        await sleep(250);
+        if (!SyPortLock.isPidAlive(entry.pid)) break;
+        try {
+          const r = await _syncCall(port, 'GET', '/sync/ping', undefined, 1500);
+          if (r && r.ok) { ready = true; break; }
+        } catch (_) { /* not yet */ }
+      }
+      if (!ready) throw new globalThis.Error('auxiliary host did not become ready');
+
+      const aux = { id: entry.id, pid: entry.pid, port, name, log: entry.log || null, startedAt: Date.now() };
+      syapp._hybridAux = aux;
+
+      if (!syapp._hybridHooks) {
+        syapp._hybridHooks = true;
+        process.on('exit', () => { try { _hybridShutdownAux(syapp); } catch (_) {} });
+        const keepAlive = setInterval(() => {
+          const a = syapp._hybridAux;
+          if (a && a.port) _syncCall(a.port, 'GET', '/sync/ping', undefined, 2000).catch(() => {});
+        }, 2000);
+        if (keepAlive.unref) keepAlive.unref();
+      }
+      return aux;
+    } catch (_) {
+      try { if (entry && entry.id) SyPM.hardKill(entry.id, { lockId: false, lockName: false }); } catch (__) {}
+      try { if (port) SyPortLock.release(port); } catch (__) {}
+      syapp._hybridAuxBlockedUntil = Date.now() + 15000;
+      return null;
+    }
+  })();
+
+  syapp._hybridAuxPromise = job;
+  try {
+    return await job;
+  } finally {
+    syapp._hybridAuxPromise = null;
+  }
+}
+
 const _STREAM_DEFAULT_PORT = 9000
 const _STREAM_DEFAULT_HOST = 'localhost'
 
@@ -41543,6 +42355,7 @@ function _embCollectAllBackgroundRecords(syapp) {
  * @private
  */
 function _embKillAllBackgroundChildren(syapp) {
+  try { _hybridShutdownAux(syapp); } catch (_) {}
   const records = _embCollectAllBackgroundRecords(syapp);
   for (const { bg } of records) {
     // Drop the EmbOutput channel of this process.
@@ -42820,7 +43633,7 @@ async function _packInlineEmbInSource(src, hostFile, tempFunc, visiting, stripCo
     }
 
     const rmM = body.match(/(?:^|[{,\s])["']?runMode["']?\s*:\s*(["'`])([^"'`]+)\1/);
-    const embRunMode = (rmM && (rmM[2] === 'normal' || rmM[2] === 'bg')) ? rmM[2] : 'bg';
+    const embRunMode = (rmM && (rmM[2] === 'normal' || rmM[2] === 'bg' || rmM[2] === 'hybrid')) ? rmM[2] : 'hybrid';
 
     const pmM = body.match(/(?:^|[{,\s])["']?pathMode["']?\s*:\s*(["'`])([^"'`]+)\1/);
     const embPathMode = (pmM && (pmM[2] === 'global' || pmM[2] === 'relative')) ? pmM[2] : 'global';
@@ -45065,6 +45878,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     let _userConfigArg = {}      // --config <json> parsed object
     let _viewConfigMode = false  // --viewconfig present
     let _testMode = false        // --test present
+    let _headlessMode = false    // --headless present
+    let _syncPort = null         // --sync <port> (headless sync host)
+    let _syncOwner = 0           // --sync-owner <pid> (watchdog owner)
     const _plainArgs = []
 
     for (let i = 0; i < _rawCliArgs.length; i++) {
@@ -45144,6 +45960,20 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         } catch (e) {
           console.error(ColorText.brightRed(`❌ --config invalid JSON: ${e.message}`))
           process.exit(1)
+        }
+      } else if (a === '--headless') {
+        _headlessMode = true
+      } else if (a === '--sync') {
+        const nextSync = _rawCliArgs[i + 1]
+        if (nextSync && /^\d+$/.test(nextSync)) {
+          _syncPort = parseInt(nextSync, 10)
+          i++
+        }
+      } else if (a === '--sync-owner') {
+        const nextOwner = _rawCliArgs[i + 1]
+        if (nextOwner && /^\d+$/.test(nextOwner)) {
+          _syncOwner = parseInt(nextOwner, 10)
+          i++
         }
       } else if (a === '--test') {
         _testMode = true
@@ -45496,7 +46326,7 @@ ${_vc.brightYellow('NOTES')}
         } catch (_) {}
       }
 
-      const app = new SyAPP(FuncClass, { ..._userConfigArg, ...extraConfig })
+      const app = new SyAPP(FuncClass, { ..._userConfigArg, ...(_headlessMode ? { headless: true } : {}), ...extraConfig })
       _installCtrlC(app)
       if (_streamMode === 'server') {
         _startStreamingServer(app, _streamPort, _streamHost)
@@ -45628,6 +46458,15 @@ ${_vc.brightYellow('NOTES')}
 
     if (_manageMode) {
       _bootApp(SyPMManagerFunc);
+      return;
+    }
+
+    // --headless --sync <port> [--sync-owner <pid>] : auxiliary sync host
+    if (_syncPort !== null && !_plainArgs[0]) {
+      _bootApp(SyncHostFunc, {
+        headless: true,
+        sync: { role: 'host', port: _syncPort, owner: _syncOwner }
+      });
       return;
     }
 
