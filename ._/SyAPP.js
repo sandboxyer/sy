@@ -12084,6 +12084,80 @@ class SyAPP_Func {
     this.TextColor = ColorText
 
     /**
+     * Programmatic interface for managing the global hybrid-mode
+     * blacklist — the list of names (imported or referenced in an Emb's
+     * source) that force a hybrid-mode `this.Emb()` to spawn its own
+     * dedicated background process instead of sharing the auxiliary one.
+     *
+     * Every method maps 1-to-1 to the module-level helper of the same
+     * name. The full list is stored in `~/.syapp/hybrid_blacklist.json`
+     * and can also be managed via the CLI
+     * (`node SyAPP.js --blacklist`) or from the `--manage` screen's
+     * "🛡 Blacklist" button, or from the "🛡 Blacklist" access buttons
+     * inside this.Emb()'s panels.
+     *
+     * The built-in default pattern is `"SyDB"`. It is seeded on first
+     * use and — unlike older versions — fully manageable: you can edit
+     * it, delete it, or clear it together with every other pattern.
+     *
+     * @namespace
+     * @example
+     *   // Inspect
+     *   this.HybridBlacklist.List();              // ['SyDB', 'MyLib']
+     *   this.HybridBlacklist.IsDefaultEnabled();  // true
+     *
+     *   // Add / remove / rename
+     *   this.HybridBlacklist.Add('MyLib2');       // { ok: true }
+     *   this.HybridBlacklist.Edit('MyLib2', 'M2');// { ok: true }
+     *   this.HybridBlacklist.Delete('M2');        // { ok: true }
+     *
+     *   // Deactivate / reactivate the built-in default
+     *   this.HybridBlacklist.DisableDefault();    // SyDB removed
+     *   this.HybridBlacklist.EnableDefault();     // SyDB restored
+     *
+     *   // Clear EVERYTHING (including the default)
+     *   this.HybridBlacklist.Clear();
+     */
+    this.HybridBlacklist = {
+      /** Return the current effective list of patterns. */
+      List: () => _hybridBlacklistLoad(),
+
+      /** True when the given pattern is currently active. */
+      Has: (name) => _hybridBlacklistLoad().includes(String(name == null ? '' : name)),
+
+      /** True when the built-in default (`SyDB`) is currently active. */
+      IsDefaultEnabled: () => _hybridBlacklistLoad().includes(_HYBRID_BL_DEFAULT),
+
+      /** Add a pattern. */
+      Add: (name) => _hybridBlacklistAdd(name),
+
+      /** Remove a single pattern. */
+      Delete: (name) => _hybridBlacklistDelete(name),
+
+      /** Rename a pattern in place. */
+      Edit: (oldName, newName) => _hybridBlacklistEdit(oldName, newName),
+
+      /** Clear EVERY pattern, including the built-in default. */
+      Clear: () => _hybridBlacklistClear(),
+
+      /** Re-add the built-in default (`SyDB`). */
+      EnableDefault: () => _hybridBlacklistSetDefaultEnabled(true),
+
+      /** Remove the built-in default (`SyDB`). */
+      DisableDefault: () => _hybridBlacklistSetDefaultEnabled(false),
+
+      /**
+       * Check an Emb state for a blacklisted match (used internally by
+       * this.Emb()'s hybrid run mode). Exposed for advanced users that
+       * want to test a state before/after modifying the list.
+       */
+      Check: (state) => _hybridBlacklistCheck(state),
+
+      /** The well-known name of the built-in default pattern. */
+      get DEFAULT() { return _HYBRID_BL_DEFAULT; }
+    }
+
+    /**
      * Wait and log message
      * @param {string} message - Message to log
      * @param {number} ms - Milliseconds to wait
@@ -23652,6 +23726,15 @@ function levenshteinDistance(str1, str2) {
             name: ColorText.brightBlue('📁 Pick File'),
             props: { [P.pickFile]: true }
           });
+          // Direct access to the hybrid blacklist manager. Everything
+          // about hybrid-mode process selection (add / edit / delete
+          // patterns; enable / disable / restore the built-in default;
+          // clear all) is reachable from this one button, wherever the
+          // Emb widget is being used.
+          this.SideButton(id, {
+            name: ColorText.brightYellow('🛡 Blacklist'),
+            path: '__hybridblacklist__'
+          });
 
           if (state.pickMode) {
             await this.File(id, {
@@ -23725,6 +23808,15 @@ function levenshteinDistance(str1, str2) {
         this.SideButton(id, {
           name: ColorText.brightYellow('↻ Restart'),
           props: { [P.restartFunc]: true }
+        });
+        // Direct access to the hybrid blacklist manager — add / edit /
+        // delete patterns, disable / enable the built-in default,
+        // clear all. The manager handles the whole lifecycle (this
+        // Emb's Hybrid / BG / Same-process row already reflects the
+        // result on the next render).
+        this.SideButton(id, {
+          name: ColorText.brightYellow('🛡 Blacklist'),
+          path: '__hybridblacklist__'
         });
 
         if (state.pickMode) {
@@ -34168,6 +34260,11 @@ this.HUD = (userConfig.headless === true) ? new HeadlessHUD() : new TerminalHUD(
     // `node SyAPP.js --manage` to list / inspect / kill / connect-to
     // every background instance spawned by `node SyAPP.js --bg`.
     this.ProcessFuncs(SyPMManagerFunc);
+    // Pre-load the hybrid blacklist management func — the interface
+    // used by `node SyAPP.js --blacklist`, by the "🛡 Blacklist" button
+    // of the --manage screen, and by the "🛡 Blacklist" access buttons
+    // in this.Emb()'s setup/edit panels.
+    this.ProcessFuncs(HybridBlacklistFunc);
 
     // Sync host (`--sync <port>`): this instance is the headless auxiliary
     // that runs the build functions of Emb funcs in background.
@@ -42271,16 +42368,51 @@ function _hybridBlacklistValid(name) {
   return typeof name === 'string' && /^[A-Za-z_$][\w$.\-]{0,63}$/.test(name);
 }
 
+// ------------------------------------------------------------------
+// Persistence layer.
+//
+// The stored state is `{ patterns: string[] }`. The built-in default
+// (SyDB) is seeded into the file ONCE on first run. From that point on
+// it is treated as a REGULAR pattern: editable, deletable, and
+// clearable together with every other entry. Full operator control.
+//
+// Legacy array format (`["SyDB","Custom"]`, from older versions of
+// this feature) is auto-migrated on read so the upgrade preserves the
+// previous default-on behaviour.
+// ------------------------------------------------------------------
 function _hybridBlacklistLoad() {
-  let mtime = 0;
-  try { mtime = fs.statSync(_HYBRID_BL_FILE).mtimeMs; } catch (_) { mtime = 0; }
+  let mtime = -1;
+  try {
+    if (fs.existsSync(_HYBRID_BL_FILE)) mtime = fs.statSync(_HYBRID_BL_FILE).mtimeMs;
+  } catch (_) { mtime = -1; }
   if (_hybridBlCache.list && _hybridBlCache.mtime === mtime) return _hybridBlCache.list.slice();
   let raw = [];
-  try {
-    const j = JSON.parse(fs.readFileSync(_HYBRID_BL_FILE, 'utf8'));
-    raw = Array.isArray(j) ? j : (j && Array.isArray(j.patterns) ? j.patterns : []);
-  } catch (_) { raw = []; }
-  const list = [_HYBRID_BL_DEFAULT];
+  if (!fs.existsSync(_HYBRID_BL_FILE)) {
+    // Fresh install: seed the file with the default pattern so the
+    // interface shows it, and so a subsequent delete / clear-all
+    // really removes it (instead of being silently re-added on load).
+    try {
+      fs.mkdirSync(path.dirname(_HYBRID_BL_FILE), { recursive: true });
+      fs.writeFileSync(_HYBRID_BL_FILE, JSON.stringify({ patterns: [_HYBRID_BL_DEFAULT] }, null, 2), 'utf8');
+      mtime = fs.statSync(_HYBRID_BL_FILE).mtimeMs;
+    } catch (_) {}
+    raw = [_HYBRID_BL_DEFAULT];
+  } else {
+    try {
+      const j = JSON.parse(fs.readFileSync(_HYBRID_BL_FILE, 'utf8'));
+      if (Array.isArray(j)) {
+        // Legacy array format — the default was always implicit before
+        // this change, so add it back if it is missing.
+        raw = j;
+        if (!raw.some(x => String(x == null ? '' : x).trim() === _HYBRID_BL_DEFAULT)) {
+          raw = [_HYBRID_BL_DEFAULT].concat(raw);
+        }
+      } else if (j && Array.isArray(j.patterns)) {
+        raw = j.patterns;
+      }
+    } catch (_) { raw = [_HYBRID_BL_DEFAULT]; }
+  }
+  const list = [];
   for (const n of raw) {
     const s = String(n == null ? '' : n).trim();
     if (_hybridBlacklistValid(s) && !list.includes(s)) list.push(s);
@@ -42290,7 +42422,7 @@ function _hybridBlacklistLoad() {
 }
 
 function _hybridBlacklistSave(list) {
-  const clean = [_HYBRID_BL_DEFAULT];
+  const clean = [];
   for (const n of (Array.isArray(list) ? list : [])) {
     const s = String(n == null ? '' : n).trim();
     if (_hybridBlacklistValid(s) && !clean.includes(s)) clean.push(s);
@@ -42315,7 +42447,6 @@ function _hybridBlacklistAdd(name) {
 function _hybridBlacklistEdit(oldName, newName) {
   const o = String(oldName == null ? '' : oldName);
   const n = String(newName == null ? '' : newName).trim();
-  if (o === _HYBRID_BL_DEFAULT) return { ok: false, error: `"${_HYBRID_BL_DEFAULT}" is the fixed default` };
   if (!_hybridBlacklistValid(n)) return { ok: false, error: 'Invalid name (letters, digits, _ $ . - ; max 64)' };
   const list = _hybridBlacklistLoad();
   const i = list.indexOf(o);
@@ -42328,7 +42459,6 @@ function _hybridBlacklistEdit(oldName, newName) {
 
 function _hybridBlacklistDelete(name) {
   const o = String(name == null ? '' : name);
-  if (o === _HYBRID_BL_DEFAULT) return { ok: false, error: `"${_HYBRID_BL_DEFAULT}" is the fixed default and cannot be removed` };
   const list = _hybridBlacklistLoad();
   const i = list.indexOf(o);
   if (i < 0) return { ok: false, error: `"${o}" not found` };
@@ -42338,8 +42468,33 @@ function _hybridBlacklistDelete(name) {
 }
 
 function _hybridBlacklistClear() {
-  try { _hybridBlacklistSave([_HYBRID_BL_DEFAULT]); } catch (e) { return { ok: false, error: e.message }; }
+  // Clears EVERY pattern, including the built-in default.
+  // Use _hybridBlacklistSetDefaultEnabled(true) (or "Restore default"
+  // in the interface) to bring the default back.
+  try { _hybridBlacklistSave([]); } catch (e) { return { ok: false, error: e.message }; }
   return { ok: true };
+}
+
+/**
+ * Convenience toggle for the built-in default (SyDB).
+ * Equivalent to _hybridBlacklistAdd / _hybridBlacklistDelete on
+ * `_HYBRID_BL_DEFAULT`, with nicer return semantics.
+ * @param {boolean} enabled
+ * @returns {{ok: boolean, error?: string, changed?: boolean}}
+ * @private
+ */
+function _hybridBlacklistSetDefaultEnabled(enabled) {
+  const list = _hybridBlacklistLoad();
+  const has = list.includes(_HYBRID_BL_DEFAULT);
+  if (enabled && !has) list.unshift(_HYBRID_BL_DEFAULT);
+  else if (!enabled && has) {
+    const i = list.indexOf(_HYBRID_BL_DEFAULT);
+    if (i >= 0) list.splice(i, 1);
+  } else {
+    return { ok: true, changed: false };
+  }
+  try { _hybridBlacklistSave(list); } catch (e) { return { ok: false, error: e.message }; }
+  return { ok: true, changed: true };
 }
 
 /**
@@ -42479,9 +42634,17 @@ class HybridBlacklistFunc extends SyAPP_Func {
         const msgKey = 'hbl_msg';
 
         if (p.__hbl_del !== undefined) {
-          const r = _hybridBlacklistDelete(p.__hbl_del);
+          const nameDeleted = p.__hbl_del;
           delete p.__hbl_del;
-          if (!r.ok) this.Storages.Set(id, msgKey, r.error);
+          const r = _hybridBlacklistDelete(nameDeleted);
+          this.Storages.Set(id, msgKey,
+            r.ok ? `Removed "${nameDeleted}"` : r.error);
+        }
+        if (p.__hbl_restore_default) {
+          delete p.__hbl_restore_default;
+          const r = _hybridBlacklistAdd(_HYBRID_BL_DEFAULT);
+          this.Storages.Set(id, msgKey,
+            r.ok ? `Restored default "${_HYBRID_BL_DEFAULT}"` : r.error);
         }
         if (p.__hbl_edit !== undefined) {
           const nm = p.__hbl_edit;
@@ -42526,15 +42689,19 @@ class HybridBlacklistFunc extends SyAPP_Func {
         this.Text(id, ' ');
 
         for (const n of list) {
-          if (n === _HYBRID_BL_DEFAULT) {
-            this.Button(id, { name: `🔒 ${n}  ${ColorText.dim('(default, fixed)')}` });
-            continue;
-          }
+          const isDefault = n === _HYBRID_BL_DEFAULT;
           this.Buttons(id, [
-            { name: `• ${n}`, props: {} },
+            { name: isDefault ? `🔒 ${n}  ${ColorText.dim('(default)')}` : `• ${n}`, props: {} },
             { name: '✎', props: { __hbl_edit: n } },
             { name: ColorText.red('✕'), props: { __hbl_del: n } }
           ]);
+        }
+
+        if (!list.includes(_HYBRID_BL_DEFAULT)) {
+          this.Button(id, {
+            name: ColorText.brightYellow(`🔓 Restore default "${_HYBRID_BL_DEFAULT}"`),
+            props: { __hbl_restore_default: 1 }
+          });
         }
 
         this.Text(id, ' ');
@@ -42570,8 +42737,9 @@ class HybridBlacklistFunc extends SyAPP_Func {
 
         this.Text(id, ' ');
         if (confirming) {
-          this.Text(id, ColorText.brightRed('⚠ WARNING: this removes every custom pattern from the global list.'));
-          this.Text(id, ColorText.dim(`"${_HYBRID_BL_DEFAULT}" (default) will be kept.`));
+          this.Text(id, ColorText.brightRed('⚠ WARNING: this removes EVERY pattern from the global list,'));
+          this.Text(id, ColorText.brightRed(`including the built-in default "${_HYBRID_BL_DEFAULT}".`));
+          this.Text(id, ColorText.dim(`Use "Restore default" afterward to bring "${_HYBRID_BL_DEFAULT}" back.`));
           this.Buttons(id, [
             { name: ColorText.bgRed(ColorText.brightWhite(' ✓ Yes, clear all ')), props: { __hbl_clear_yes: 1 } },
             { name: ColorText.dim('✕ Cancel'), props: { __hbl_clear_no: 1 } }
@@ -46233,6 +46401,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     let _streamHost = _STREAM_DEFAULT_HOST
     let _bgMode = false
     let _manageMode = false
+    let _blacklistMode = false
     let _packMode = false
     let _noCommentStrip = false  // --comment present: skip comment removal
     let _nameFlag = false        // --name present
@@ -46275,6 +46444,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         _bgMode = true
       } else if (a === '--manage') {
         _manageMode = true
+      } else if (a === '--blacklist') {
+        _blacklistMode = true
       } else if (a === '--pack') {
         _packMode = true
       } else if (a === '--comment') {
@@ -46820,6 +46991,11 @@ ${_vc.brightYellow('NOTES')}
 
     if (_manageMode) {
       _bootApp(SyPMManagerFunc);
+      return;
+    }
+
+    if (_blacklistMode) {
+      _bootApp(HybridBlacklistFunc);
       return;
     }
 
