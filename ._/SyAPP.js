@@ -33510,6 +33510,137 @@ class SyncHostFunc extends SyAPP_Func {
   }
 }
 
+// --------------------------- EmbCliFunc / EmbsCliFunc Classes ---------------------------
+
+/**
+ * Main func of `node SyAPP.js emb`.
+ * Renders ONE this.Embs() manager (not a single this.Emb()).
+ * @extends SyAPP_Func
+ */
+class EmbCliFunc extends SyAPP_Func {
+  constructor() {
+    super(
+      '__embcli__',
+      async (props) => {
+        const id = props.session.UniqueID;
+
+        // Open the manager's dropdown once, on first entry.
+        const openedKey = '__embcli_opened';
+        if (!this.Storages.Get(id, openedKey)) {
+          this.Storages.Set(id, openedKey, true);
+          this.Storages.Set(id, 'dropdown-embs_main_dd', { dropped: true });
+        }
+
+        await this.Embs(id, { name: 'main' });
+      },
+      { refreshMode: true }
+    );
+  }
+}
+
+/**
+ * Main func of `node SyAPP.js embs`.
+ * Offers a "＋ New" button that creates more and more independent
+ * this.Embs() managers (one level above this.Emb()).
+ * @extends SyAPP_Func
+ */
+class EmbsCliFunc extends SyAPP_Func {
+  constructor() {
+    super(
+      '__embscli__',
+      async (props) => {
+        const id = props.session.UniqueID;
+        const P = this.Builds.get(id).Session.ActualProps || {};
+        const stKey = 'embscli_state';
+
+        let st = this.Storages.Get(id, stKey);
+        if (!st || typeof st !== 'object' || !Array.isArray(st.items)) {
+          st = { items: [], seq: 0 };
+          this.Storages.Set(id, stKey, st);
+        }
+
+        const mgrNameOf = (key) => `x${key}`;
+
+        // Fully remove one Embs manager: its Emb children (and their
+        // background process trees) and every storage entry it owns.
+        const destroyManager = (key) => {
+          const mgrName = mgrNameOf(key);
+          const all = this.Storages.GetAll(id) || {};
+          for (const k of Object.keys(all)) {
+            if (!k.startsWith(`emb_${mgrName}__`)) continue;
+            const es = all[k];
+            if (!es || typeof es !== 'object') continue;
+            try { if (es.hybrid) this._embHybridRelease(id, es, { name: k.slice(4) }); } catch (_) {}
+            try {
+              if (es.bgProcess && (es.bgProcess.pid || es.bgProcess.id)) {
+                _embKillBackgroundProcess(es.bgProcess);
+              }
+            } catch (_) {}
+          }
+          for (const k of Object.keys(all)) {
+            if (k === `embs_${mgrName}` ||
+                k.startsWith(`dropdown-embs_${mgrName}_`) ||
+                k.includes(`emb_${mgrName}__`)) {
+              this.Storages.Delete(id, k);
+            }
+          }
+          try { SyPM._pruneDeadEntries(); } catch (_) {}
+          const t = setTimeout(() => { try { SyPM._pruneDeadEntries(); } catch (_) {} }, 1500);
+          if (t.unref) t.unref();
+        };
+
+        // ---- ＋ New ----
+        if (P.__embscli_new) {
+          delete P.__embscli_new;
+          st.seq++;
+          st.items.push({ key: st.seq });
+          this.Storages.Set(id, `dropdown-embs_${mgrNameOf(st.seq)}_dd`, { dropped: true });
+          this.Storages.Set(id, stKey, st);
+        }
+
+        // ---- ✕ Delete ----
+        if (P.__embscli_del !== undefined) {
+          const key = parseInt(P.__embscli_del, 10);
+          delete P.__embscli_del;
+          if (st.items.some(i => i.key === key)) {
+            destroyManager(key);
+            st.items = st.items.filter(i => i.key !== key);
+            this.Storages.Set(id, stKey, st);
+          }
+        }
+
+        // ---- Render ----
+        this.Buttons(id, [
+          {
+            name: ColorText.bgGreen(ColorText.black(' ＋ New ')),
+            props: { __embscli_new: 1 }
+          }
+        ]);
+
+        if (st.items.length === 0) {
+          this.Text(id, ColorText.dim('  (no Embs managers yet — click "＋ New")'));
+          return;
+        }
+
+        for (const item of st.items) {
+          this.Buttons(id, [
+            { name: ColorText.dim(`Embs #${item.key}`), props: {} },
+            { name: ColorText.red('✕'), props: { __embscli_del: item.key } }
+          ]);
+          await this.Embs(id, {
+            name: mgrNameOf(item.key),
+            dropdown: {
+              up_buttontext: `◈ Embs #${item.key}`,
+              down_buttontext: `Hide Embs #${item.key}`
+            }
+          });
+        }
+      },
+      { refreshMode: true }
+    );
+  }
+}
+
 // --------------------------- AdminManager Class ---------------------------
 
 /**
@@ -47918,6 +48049,13 @@ ${_vc.brightYellow('NOTES')}
 
     const arg1 = _plainArgs[0];
     const arg2 = _plainArgs[1];
+
+    // --- `node SyAPP.js emb`  → ONE this.Embs() manager
+    // --- `node SyAPP.js embs` → "＋ New" creates more and more this.Embs()
+    if (arg1 === 'emb' || arg1 === 'embs') {
+      _bootApp(arg1 === 'emb' ? EmbCliFunc : EmbsCliFunc);
+      return;
+    }
 
     if (arg1 === 'list') {
       const saves = _listSaves();
