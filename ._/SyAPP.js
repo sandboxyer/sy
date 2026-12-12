@@ -28571,6 +28571,7 @@ class ${cls} extends SyAPP.Func() {
           hy.fallback = false;
           hy.blacklisted = false;
           hy.error = null;
+          hy.fallbackLogged = null;
           if (state.bgProcess && (state.bgProcess.pid || state.bgProcess.id)) {
             try { _embKillBackgroundProcess(state.bgProcess); } catch (_) {}
             state.bgProcess = null;
@@ -28581,6 +28582,20 @@ class ${cls} extends SyAPP.Func() {
 
       // Sticky fallback: a dedicated process owns this Emb now.
       if (hy.fallback) {
+        // Record each fallback once (not on every render).
+        if (hy.fallbackLogged !== String(hy.error || 'error')) {
+          hy.fallbackLogged = String(hy.error || 'error');
+          _hybridFallbackLogAdd({
+            type: hy.blacklisted ? 'blacklist' : 'aux-error',
+            pattern: hy.blacklisted ? (hy.blacklistHit || null) : null,
+            reason: hy.fallbackLogged,
+            emb: cfg.name,
+            func: this.Name,
+            file: state.filePath || null,
+            hostFile: syapp._mainSourceFile || null,
+            pid: process.pid
+          });
+        }
         if (hy.fallbackNotice) {
           hy.fallbackNotice = false;
           try {
@@ -43106,6 +43121,30 @@ async function _hybridEnsureAux(syapp) {
 // ============================================================
 const _HYBRID_BL_DEFAULT = 'SyDB';
 const _HYBRID_BL_FILE = path.join(os.homedir(), '.syapp', 'hybrid_blacklist.json');
+const _HYBRID_FB_LOG_FILE = path.join(os.homedir(), '.syapp', 'hybrid_fallback_log.json');
+const _HYBRID_FB_LOG_MAX = 100;
+
+/** Read the global hybrid fallback log (oldest first). Never throws. */
+function _hybridFallbackLogLoad() {
+  try {
+    const j = JSON.parse(fs.readFileSync(_HYBRID_FB_LOG_FILE, 'utf8'));
+    return Array.isArray(j) ? j.filter(e => e && typeof e === 'object') : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+/** Append one fallback event to the global log. Never throws. */
+function _hybridFallbackLogAdd(entry) {
+  try {
+    const list = _hybridFallbackLogLoad();
+    list.push({ at: new Date().toISOString(), ...entry });
+    fs.mkdirSync(path.dirname(_HYBRID_FB_LOG_FILE), { recursive: true });
+    const tmp = `${_HYBRID_FB_LOG_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(list.slice(-_HYBRID_FB_LOG_MAX), null, 2), 'utf8');
+    fs.renameSync(tmp, _HYBRID_FB_LOG_FILE);
+  } catch (_) { /* logging must never break the Emb */ }
+}
 let _hybridBlCache = { mtime: -1, list: null };
 const _hybridBlScanCache = new Map();
 
@@ -43524,6 +43563,40 @@ class HybridBlacklistFunc extends SyAPP_Func {
             { name: ColorText.red('🗑 Clear all'), props: { __hbl_clear_ask: 1 } },
             { name: '← Back', path: returnTo }
           ]);
+        }
+
+        // ---------- Fallback logs (newest first) ----------
+        const logsKey = 'hbl_logs_open';
+        if (p.__hbl_logs) {
+          delete p.__hbl_logs;
+          this.Storages.Set(id, logsKey, this.Storages.Get(id, logsKey) !== true);
+        }
+        const logs = _hybridFallbackLogLoad().reverse();
+        const logsOpen = this.Storages.Get(id, logsKey) === true;
+        this.Button(id, {
+          name: ColorText.brightCyan(`${logsOpen ? '▼' : '▶'} 📜 Fallback logs (${logs.length})`),
+          props: { __hbl_logs: 1 }
+        });
+        if (logsOpen) {
+          const width = Math.max(20, (stdout.columns || 80) - 6);
+          const clean = (v) => String(v == null ? '' : v).replace(/[\x00-\x1f]+/g, ' ');
+          this.Button(id, { name: ColorText.dim(_fit(`File: ${_HYBRID_FB_LOG_FILE}`, width)) });
+          if (logs.length === 0) {
+            this.Button(id, { name: ColorText.dim('No fallbacks recorded yet.') });
+          }
+          for (const e of logs.slice(0, 10)) {
+            const when = e.at ? new Date(e.at).toLocaleString() : 'unknown date';
+            this.Button(id, {
+              name: ColorText.brightYellow(_fit(clean(`${when} · Emb "${e.emb}" in ${e.func} · PID ${e.pid}`), width))
+            });
+            this.Button(id, { name: _fit(clean(`   Reason: ${e.reason}`), width) });
+            const source = e.file || e.hostFile;
+            if (source) {
+              this.Button(id, {
+                name: ColorText.dim(_fit(clean(`   ${e.file ? 'File' : 'Host'}: ${source}`), width))
+              });
+            }
+          }
         }
       },
       { refreshMode: true }
