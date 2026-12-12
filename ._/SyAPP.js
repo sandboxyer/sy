@@ -23576,6 +23576,8 @@ function levenshteinDistance(str1, str2) {
           state.fallbackReadline = false;
           state.fallbackOriginal = null;
           state._fallbackClass = null;
+          // Drop the previous source's args; keep only the command's own.
+          state.args = (resolved && Array.isArray(resolved.args)) ? resolved.args.slice() : [];
 
           if (resolved && resolved.file) {
             // Resolved to a SyAPP_Func file → normal func source.
@@ -23615,6 +23617,7 @@ function levenshteinDistance(str1, str2) {
         const v = String(curProps.inputValue || '').trim();
         delete curProps.inputValue;
         if (v) {
+          state.args = [];
           state.filePath = v;
           state.source = 'file';
           state.saveMode = 'inline';
@@ -23706,6 +23709,7 @@ function levenshteinDistance(str1, str2) {
         const raw = String(curProps.inputValue || '');
         delete curProps.inputValue;
         if (raw) {
+          state.args = [];
           state.code = raw.replace(/\\n/g, '\n');
           state.source = 'code';
           state.saveMode = 'inline';
@@ -23813,6 +23817,8 @@ function levenshteinDistance(str1, str2) {
           state.fallbackReadline = false;
           state.fallbackOriginal = null;
           state.command = null;
+          // A newly picked source starts without the old source's args.
+          state.args = [];
 
           // Extract the inline source IMMEDIATELY so the widget reflects
           // inline mode right away and the very next _embResolveClass
@@ -26887,8 +26893,40 @@ class ${cls} extends SyAPP.Func() {
       if (!fs.existsSync(abs)) {
         throw new Error(`Embedded func file not found: ${filePath}`);
       }
-      const mod = await this._embImportAsEsm(abs, fs.readFileSync(abs, 'utf8'));
+      const raw = fs.readFileSync(abs, 'utf8');
+      // Never execute a plain script inside this process: import() would run
+      // it with SyAPP's own argv/stdin. Same message as _embPickClass, so the
+      // ReadLine fallback takes over and spawns it clean.
+      if (!this._embMayExportFunc(raw)) {
+        throw new Error(`No SyAPP_Func subclass exported from ${abs}`);
+      }
+      const mod = await this._embImportAsEsm(abs, raw);
       return this._embPickClass(mod, abs);
+    };
+
+    /**
+     * Static check (nothing is executed): can this source provide a
+     * SyAPP_Func class, directly or through a local module?
+     * @private
+     */
+    this._embMayExportFunc = (source) => {
+      const src = _stripJSComments(String(source || ''));
+      if (/\bSyAPP_Func\b|\bSyAPP\s*\.\s*Func\s*\(|\bextends\s+[A-Za-z_$][\w$]*\s*\.\s*Func\s*\(/.test(src)) return true;
+      if (/\bexport\s*(?:\*(?:\s*as\s+[\w$]+)?|\{[^}]*\})\s*from\s*['"](?:\.|\/|file:)/.test(src)) return true;
+      if (/\bmodule\.exports\s*=\s*require\s*\(\s*['"](?:\.|\/)/.test(src)) return true;
+      // A local import that is extended or exported again.
+      const importRe = /\bimport\b\s*([\w$\s{},*]+?)\s*\bfrom\s*['"](?:\.|\/|file:)[^'"]*['"]/g;
+      let m;
+      while ((m = importRe.exec(src)) !== null) {
+        for (const part of m[1].replace(/[{}]/g, ',').split(',')) {
+          const name = part.trim().split(/\s+/).pop();
+          if (!name || name === '*') continue;
+          const n = name.replace(/\$/g, '\\$');
+          const used = new RegExp(`(?:\\bextends\\s+|\\bexport\\s+default\\s+|\\bexport\\s*\\{[^}]*?(?<![\\w$]))${n}(?![\\w$])`);
+          if (used.test(src)) return true;
+        }
+      }
+      return false;
     };
 
     /**
@@ -26909,6 +26947,11 @@ class ${cls} extends SyAPP.Func() {
       );
 
       let source = this._embExtractInlineClass(String(code));
+
+      // Same guard as _embImportFile: plain scripts are never executed here.
+      if (!this._embMayExportFunc(source)) {
+        throw new Error('No SyAPP_Func subclass exported from inline code');
+      }
 
       // ------------------------------------------------------------------
       // REWRITE RELATIVE IMPORTS against the ORIGINAL source directory
