@@ -22173,6 +22173,12 @@ function levenshteinDistance(str1, str2) {
         saveAsInline:    `${nsKey}_saveinline`,
         editFilePath:    `${nsKey}_editfilepath`,
         editCode:        `${nsKey}_editcode`,
+        // NEW: "Command line" source entry (reached from the "+ More
+        // options" panel). Accepts a shell command (e.g. `node app.js`,
+        // `npm start`). Resolved as a SyAPP_Func via _rlResolveFunc; if
+        // that fails, the widget switches into the standard ReadLine
+        // fallback — same behaviour as picking a non-func file.
+        editCommand:     `${nsKey}_editcommand`,
         argsAdd:         `${nsKey}_argsadd`,
         argsClear:       `${nsKey}_argsclear`,
         argsDelPrefix:   `${nsKey}_argsdel_`,
@@ -22184,6 +22190,13 @@ function levenshteinDistance(str1, str2) {
         enterFunc:       `${nsKey}_enterfunc`,
         writeSource:     `${nsKey}_writesource`,
         toggleEditPanel: `${nsKey}_toggleeditpanel`,
+        // NEW: toggles the "+ More options" sub-panel reached from the
+        // "+" tile of the 2x2 setup grid. Hosts secondary entry points
+        // (Command line, Blacklist, File path).
+        toggleMorePanel: `${nsKey}_togglemorepanel`,
+        // NEW: exits the ReadLine fallback and opens the setup view so
+        // the user can pick a new source.
+        exitFallback:    `${nsKey}_exitfallback`,
         editUpText:      `${nsKey}_editUpText`,
         editDownText:    `${nsKey}_editDownText`,
         editBothText:    `${nsKey}_editBothText`,
@@ -22323,6 +22336,21 @@ function levenshteinDistance(str1, str2) {
           error: null,
           pickMode: false,
           editPanel: false,
+          // NEW: setup-view "+ More options" sub-panel visibility.
+          morePanel: false,
+          // NEW: automatic ReadLine fallback flag. When TRUE, the widget
+          // runs its source through this.ReadLine()'s exact internal
+          // mechanism (_rlBuildHostCode → host class in a bg process),
+          // which the standard ▶ Enter Func button then drives. Fully
+          // isolated from the normal func path: while this flag is on,
+          // the widget NEVER dispatches to _embRunHybrid, so the
+          // hybrid/blacklist flow of real funcs is untouched.
+          fallbackReadline: false,
+          // NEW: original source descriptor for the fallback
+          // ({ kind: 'file'|'command'|'code', filePath?, command?, code? }).
+          fallbackOriginal: null,
+          // NEW: raw command line (Command-line source mode).
+          command: null,
           args: Array.isArray(cfg.args) ? cfg.args.slice() : [],
           // Persistent dropdown text/emoji state. Initialized from the
           // call-site config so the widget renders with the caller's
@@ -22434,6 +22462,26 @@ function levenshteinDistance(str1, str2) {
         state.bgProcess = null;
         __embStateMutated = true;
       }
+      // Backwards compatibility: seed the newer fields for older
+      // persisted sessions. Every default keeps the widget in its
+      // PRE-EXISTING behaviour — no fallback, no more-panel, no
+      // command — so untouched widgets run 100% identically.
+      if (state.morePanel === undefined) {
+        state.morePanel = false;
+        __embStateMutated = true;
+      }
+      if (state.fallbackReadline === undefined) {
+        state.fallbackReadline = false;
+        __embStateMutated = true;
+      }
+      if (state.fallbackOriginal === undefined) {
+        state.fallbackOriginal = null;
+        __embStateMutated = true;
+      }
+      if (state.command === undefined) {
+        state.command = null;
+        __embStateMutated = true;
+      }
       if (__embStateMutated) {
         this.Storages.Set(id, storageKey, state);
       }
@@ -22454,6 +22502,36 @@ function levenshteinDistance(str1, str2) {
       if (curProps[P.pickFile]) {
         delete curProps[P.pickFile];
         state.pickMode = true;
+        this.Storages.Set(id, storageKey, state);
+      }
+
+      // NEW: toggle the "+ More options" sub-panel (the "+" tile of the
+      // 2x2 setup grid). Runs before class resolution so the setup view
+      // flips in the same render pass.
+      if (curProps[P.toggleMorePanel]) {
+        delete curProps[P.toggleMorePanel];
+        state.morePanel = !state.morePanel;
+        this.Storages.Set(id, storageKey, state);
+      }
+
+      // NEW: exit the ReadLine fallback and return to the setup view.
+      // Clears every fallback marker so the next source cycle starts
+      // cleanly. Does NOT touch state.hybrid — the widget's hybrid
+      // state (loaded / key / blacklisted) is left intact so a fresh
+      // func pick can start from scratch just like before.
+      if (curProps[P.exitFallback]) {
+        delete curProps[P.exitFallback];
+        state.fallbackReadline = false;
+        state.fallbackOriginal = null;
+        state.command = null;
+        state.code = null;
+        state.saveMode = null;
+        state.source = 'none';
+        state.filePath = null;
+        state.error = null;
+        state.editPanel = false;
+        state.morePanel = false;
+        state.runMode = 'hybrid';
         this.Storages.Set(id, storageKey, state);
       }
 
@@ -22569,7 +22647,8 @@ function levenshteinDistance(str1, str2) {
         Object.assign(state, {
           source: 'none', filePath: null, code: null,
           saveMode: null, error: null, pickMode: false,
-          editPanel: false, args: [],
+          editPanel: false, morePanel: false, fallbackReadline: false,
+          fallbackOriginal: null, command: null, runMode: 'hybrid', args: [],
           // NEW: explicitly null out the bgProcess record so subsequent
           // renders do not try to reuse the (now dead) process. Without
           // this, the next render's `process.kill(existing.pid, 0)` would
@@ -23464,6 +23543,64 @@ function levenshteinDistance(str1, str2) {
         }
       }
 
+      // NEW: "Command line" source entry (reached from the "+ More
+      // options" panel). Behaves EXACTLY like 📁 Pick File:
+      //   • If the command resolves to a SyAPP_Func file (via the same
+      //     heuristics this.ReadLine()'s _rlResolveFunc uses), it is
+      //     loaded as a normal func source — no fallback.
+      //   • Otherwise it enters the standard ReadLine fallback.
+      if (curProps[P.editCommand] === 'start') {
+        delete curProps[P.editCommand];
+        this.WaitInput(id, {
+          question: 'Command line (e.g. "node app.js", "npm start"): ',
+          path: this.Name,
+          props: { ...passProps, [P.editCommand]: 'commit' }
+        });
+        return null;
+      }
+      if (curProps[P.editCommand] === 'commit') {
+        delete curProps[P.editCommand];
+        const v = String(curProps.inputValue || '').trim();
+        delete curProps.inputValue;
+        if (v) {
+          let resolved = null;
+          try {
+            resolved = this._rlResolveFunc(
+              { command: v, filePath: null },
+              process.cwd(),
+              { args: [] }
+            );
+          } catch (_) { resolved = null; }
+
+          // Reset fallback first — the new cycle starts clean.
+          state.fallbackReadline = false;
+          state.fallbackOriginal = null;
+          state._fallbackClass = null;
+
+          if (resolved && resolved.file) {
+            // Resolved to a SyAPP_Func file → normal func source.
+            state.filePath = resolved.file;
+            state.code = null;
+            state.command = null;
+            state.source = 'file';
+            state.saveMode = 'inline';
+            state.error = null;
+          } else {
+            // Not a func → command source; _embResolveFallback will
+            // generate the ReadLine host code on the next resolve pass.
+            state.filePath = null;
+            state.code = null;
+            state.command = v;
+            state.source = 'command';
+            state.saveMode = 'inline';
+            state.error = null;
+          }
+          state.editPanel = false;
+          state.morePanel = false;
+          this.Storages.Set(id, storageKey, state);
+        }
+      }
+
       // Manual file path entry
       if (curProps[P.editFilePath] === 'start') {
         delete curProps[P.editFilePath];
@@ -23672,6 +23809,10 @@ function levenshteinDistance(str1, str2) {
           state.pickMode = false;
           state.error = null;
           state.editPanel = false;
+          // A fresh pick replaces any previous fallback / command state.
+          state.fallbackReadline = false;
+          state.fallbackOriginal = null;
+          state.command = null;
 
           // Extract the inline source IMMEDIATELY so the widget reflects
           // inline mode right away and the very next _embResolveClass
@@ -23822,7 +23963,19 @@ function levenshteinDistance(str1, str2) {
             ...cfg,
             args: Array.isArray(state.args) ? state.args.slice() : []
           };
-          if (state.runMode === 'hybrid') {
+          // ReadLine fallback MUST run in bg mode (the hybrid/aux
+          // process is headless and cannot give the target a real
+          // terminal). Matches this.ReadLine()'s own default.
+          //
+          // For EVERY OTHER case the original dispatch is preserved
+          // byte-for-byte, so the hybrid path (and its blacklist check
+          // inside _embRunHybrid) runs unchanged for real funcs.
+          if (state.fallbackReadline) {
+            embedded = await this._embRunBackground(
+              id, EmbClass, runCfg, state, cfg,
+              { waitForReady: false }
+            );
+          } else if (state.runMode === 'hybrid') {
             embedded = await this._embRunHybrid(id, EmbClass, runCfg, state, cfg);
           } else if (state.runMode === 'bg') {
             embedded = await this._embRunBackground(
@@ -23906,31 +24059,78 @@ function levenshteinDistance(str1, str2) {
       await this.DropDown(id, `${storageKey}_mgmt`, async () => {
         // ---------------- SETUP view (no source yet) ----------------
         if (state.source === 'none') {
-          this.SideButton(id, {
-            name: ColorText.brightMagenta('🧩 Self Build'),
-            props: { [P.selfBuild]: true }
-          });
-          this.SideButton(id, {
-            name: ColorText.brightBlue('📁 Pick File'),
-            props: { [P.pickFile]: true }
-          });
-          // Direct access to the hybrid blacklist manager. Everything
-          // about hybrid-mode process selection (add / edit / delete
-          // patterns; enable / disable / restore the built-in default;
-          // clear all) is reachable from this one button, wherever the
-          // Emb widget is being used.
+          // ---- "+ More options" sub-panel ----
+          // Reached from the "+" tile of the 2x2 setup grid below.
+          // Order: ⌨ Command line 1st, then 🛡 Blacklist, then ✎ File path.
+          if (state.morePanel) {
+            this.Button(id, {
+              name: ColorText.orange('◀ Back'),
+              props: { [P.toggleMorePanel]: true }
+            });
+
+            this.Text(id, ' ');
+            this.Text(id, ColorText.dim('More options:'));
+
+            this.SideButton(id, {
+              name: ColorText.brightGreen('⌨ Command line'),
+              props: { [P.editCommand]: 'start' }
+            });
+
+            // Direct access to the hybrid blacklist manager. Everything
+            // about hybrid-mode process selection (add / edit / delete
+            // patterns; enable / disable / restore the built-in default;
+            // clear all) is reachable from this one button, wherever the
+            // Emb widget is being used.
+            //
+            // `__hbl_return_to: this.Name` tells the blacklist screen
+            // where to send the user on "← Back", so returning from it
+            // always lands on THIS exact Emb dropdown — not on the
+            // generic --manage view. The Emb's dropdown / edit-panel
+            // state is preserved in storage and restored automatically,
+            // so the user comes back to the precise point they left.
+            this.SideButton(id, {
+              name: ColorText.brightYellow('🛡 Blacklist'),
+              path: '__hybridblacklist__',
+              props: { __hbl_return_to: this.Name }
+            });
+            this.SideButton(id, {
+              name: '✎ File path',
+              props: { [P.editFilePath]: 'start' }
+            });
+
+            if (state.error) {
+              this.Text(id, ' ');
+              this.Text(id, ColorText.red('⚠ ' + state.error));
+            }
+            return;
+          }
+
+          // ---- Primary setup grid (2x2 original style) ----
+          // Row 1 of 2 → [🧩 Self Build]  [📁 Pick File]
+          // Row 2 of 2 → [✎ Paste code]  [+]
           //
-          // `__hbl_return_to: this.Name` tells the blacklist screen where
-          // to send the user on "← Back", so returning from it always
-          // lands on THIS exact Emb dropdown — not on the generic
-          // --manage view. The Emb's dropdown / edit-panel state is
-          // preserved in storage and restored automatically, so the
-          // user comes back to the precise point they left.
-          this.SideButton(id, {
-            name: ColorText.brightYellow('🛡 Blacklist'),
-            path: '__hybridblacklist__',
-            props: { __hbl_return_to: this.Name }
-          });
+          // Two distinct this.Buttons(...) calls produce two distinct
+          // horizontal options groups, preserving the original 2x2 grid.
+          this.Buttons(id, [
+            {
+              name: ColorText.brightMagenta('🧩 Self Build'),
+              props: { [P.selfBuild]: true }
+            },
+            {
+              name: ColorText.brightBlue('📁 Pick File'),
+              props: { [P.pickFile]: true }
+            }
+          ]);
+          this.Buttons(id, [
+            {
+              name: '✎ Paste code',
+              props: { [P.editCode]: 'start' }
+            },
+            {
+              name: ColorText.brightCyan('+'),
+              props: { [P.toggleMorePanel]: true }
+            }
+          ]);
 
           if (state.pickMode) {
             await this.File(id, {
@@ -23946,13 +24146,6 @@ function levenshteinDistance(str1, str2) {
             this.Text(id, ' ');
             this.Text(id, ColorText.red('⚠ ' + state.error));
           }
-
-          this.Text(id, ' ');
-          this.Text(id, ColorText.dim('Or set the source manually:'));
-          this.Buttons(id, [
-            { name: '✎ File path',   props: { [P.editFilePath]: 'start' } },
-            { name: '✎ Paste code',  props: { [P.editCode]: 'start' } }
-          ]);
           return;
         }
 
@@ -23982,11 +24175,92 @@ function levenshteinDistance(str1, str2) {
           props: { [P.toggleEditPanel]: true }
         });
 
+        // NEW: ReadLine fallback — the current source is NOT a
+        // SyAPP_Func, so the widget is running it as a terminal via
+        // the standard ▶ Enter Func button. Show a dedicated banner
+        // with the ORIGINAL source (file / command / code) and hide
+        // the save-mode / snippet controls (they do not apply here).
+        // Every other Emb feature (args, dropdown text, restart,
+        // blacklist access, clear) stays available so the fallback
+        // widget is a first-class Emb.
+        if (state.fallbackReadline) {
+          const __origLabel = (state.fallbackOriginal && state.fallbackOriginal.kind === 'command')
+            ? `⌨ ${_fit(String(state.fallbackOriginal.command || ''), 40)}`
+            : (state.fallbackOriginal && state.fallbackOriginal.kind === 'file')
+              ? `📄 ${_fit(path.basename(state.fallbackOriginal.filePath || ''), 40)}`
+              : '⌨ inline code';
+
+          this.Text(id, `${ColorText.dim('Source:')} ${__origLabel}`);
+          this.Text(id, ColorText.yellow('⚠ This source is not a SyAPP_Func — running as a ReadLine terminal.'));
+          this.Button(id, {
+            name: ColorText.brightYellow('✎ Edit source'),
+            props: { [P.exitFallback]: true }
+          });
+
+          this.Text(id, ' ');
+
+          this.SideButton(id, {
+            name: ColorText.brightGreen('▶ Enter Func'),
+            props: { [P.enterFunc]: true }
+          });
+          this.SideButton(id, {
+            name: ColorText.brightYellow('↻ Restart'),
+            props: { [P.restartFunc]: true }
+          });
+          this.SideButton(id, {
+            name: ColorText.brightYellow('🛡 Blacklist'),
+            path: '__hybridblacklist__',
+            props: { __hbl_return_to: this.Name }
+          });
+
+          // Args editor (still useful: args are baked into the host
+          // code and forwarded to the target process).
+          const __fbArgs = Array.isArray(state.args) ? state.args : [];
+          if (__fbArgs.length === 0) {
+            this.SideButton(id, {
+              name: ColorText.dim('+ Add arg'),
+              props: { [P.argsAdd]: 'start' }
+            });
+          } else {
+            for (let __i = 0; __i < __fbArgs.length; __i++) {
+              this.SideButton(id, {
+                name: ColorText.cyan(`${__i + 1}: ${_fit(String(__fbArgs[__i]), 18)}`),
+                props: { [P.argsEditPrefix + __i]: true }
+              });
+              this.SideButton(id, {
+                name: ColorText.red('×'),
+                props: { [P.argsDelPrefix + __i]: true }
+              });
+            }
+            this.SideButton(id, {
+              name: ColorText.dim('+ Add'),
+              props: { [P.argsAdd]: 'start' }
+            });
+            this.SideButton(id, {
+              name: ColorText.brightRed('Clear'),
+              props: { [P.argsClear]: true }
+            });
+          }
+
+          if (state.error) {
+            this.Text(id, ' ');
+            this.Text(id, ColorText.red('⚠ ' + state.error));
+          }
+
+          this.Button(id, {
+            name: ColorText.red('✕ Clear Emb'),
+            props: { [P.clear]: true }
+          });
+          return;
+        }
+
         const srcLabel = state.source === 'file'
           ? `📄 ${_fit(path.basename(state.filePath || '?'), 40)}`
           : state.source === 'code'
             ? '⌨ inline code'
-            : '◆ class reference';
+            : state.source === 'command'
+              ? `⌨ ${_fit(String(state.command || ''), 40)}`
+              : '◆ class reference';
         this.Text(id, `${ColorText.dim('Source:')} ${srcLabel}`);
 
         this.SideButton(id, {
@@ -26387,7 +26661,150 @@ class ${cls} extends SyAPP.Func() {
      * or null on failure (with `state.error` set).
      * @private
      */
+    /**
+     * ReadLine fallback resolver.
+     *
+     * Mirrors the INTERNAL mechanism of this.ReadLine(): call
+     * this._rlBuildHostCode() — the exact helper this.ReadLine() uses —
+     * to produce a valid SyAPP_Func that spawns the target and drives a
+     * proper terminal. Instead of embedding that class directly, the
+     * host code is written into `state.code` (as inline code) and its
+     * imported class returned. The standard Emb machinery then treats
+     * it exactly like any other inline func: ▶ Enter Func spawns it
+     * through `_embRunBackground` in a real bg process, `_runRemoteSession`
+     * streams it, and the user gets a live terminal.
+     *
+     * Isolation contract — while this resolver is active:
+     *   • `state.fallbackReadline = true`      (dispatch forces _embRunBackground)
+     *   • `state.runMode = 'bg'`               (aux process cannot host a terminal)
+     *   • `state.code = <hostCode>`            (spawned by _embRunBackground)
+     *   • `state.filePath = null`
+     *   • `state.source = 'code'`
+     *
+     * All of these are REVERSED by every source-change handler (pick /
+     * edit path / edit code / edit command) and by the explicit
+     * ✎ Edit source button, so a fallback widget cleanly returns to
+     * the normal Emb flow when the source changes.
+     *
+     * This resolver NEVER runs for a widget whose source imported cleanly
+     * as a valid SyAPP_Func — that path returns from `_embResolveClass`
+     * BEFORE this method is consulted, so `_embRunHybrid` (and its
+     * blacklist check) is fully preserved for real funcs.
+     *
+     * @private
+     */
+    this._embResolveFallback = async (state, cfg) => {
+      // Guard: fire ONLY when the source really is a ReadLine target.
+      //   • isActive   — fallback already chosen, refresh regeneration.
+      //   • isCommand  — explicit Command-line source with a raw command.
+      //   • isNotAFunc — the previous resolve failed with the specific
+      //                  "No SyAPP_Func subclass exported" message (the
+      //                  auto-fallback from a pick of a non-func source).
+      const isActive = !!(state.fallbackReadline && state.fallbackOriginal);
+      const isCommand = state.source === 'command' && !!state.command;
+      const isNotAFunc = !!(state.error && /No SyAPP_Func subclass exported/i.test(state.error));
+      if (!isActive && !isCommand && !isNotAFunc) return null;
+
+      // Resolve the ORIGINAL source descriptor (once).
+      let orig = state.fallbackOriginal;
+      if (!orig) {
+        if (isCommand) {
+          orig = { kind: 'command', command: state.command };
+        } else if (state.filePath && fs.existsSync(state.filePath)) {
+          orig = { kind: 'file', filePath: state.filePath };
+        } else if (state.code && String(state.code).trim()) {
+          orig = { kind: 'code', code: state.code };
+        } else {
+          return null;
+        }
+      }
+
+      // Compute what the host code must spawn.
+      let targetFile = null;
+      let targetCommand = null;
+      if (orig.kind === 'command' && orig.command) {
+        targetCommand = orig.command;
+      } else if (orig.kind === 'file' && orig.filePath && fs.existsSync(orig.filePath)) {
+        targetFile = orig.filePath;
+      } else if (orig.kind === 'code' && orig.code && String(orig.code).trim()) {
+        // Inline source: written once to a stable, content-hashed
+        // temp file so the host can spawn it like any on-disk entry.
+        try {
+          const __safe = String(cfg.name || 'default').replace(/[^a-zA-Z0-9_\-]/g, '_');
+          const __hash = createHash('sha1').update(orig.code).digest('hex').slice(0, 12);
+          const __isEsm = /^\s*(?:import|export)\s/m.test(orig.code);
+          const __ext = __isEsm ? '.mjs' : '.js';
+          const __dir = path.join(os.tmpdir(), 'syapp_emb_readline');
+          if (!fs.existsSync(__dir)) fs.mkdirSync(__dir, { recursive: true });
+          const __file = path.join(__dir, `emb_${__safe}_${__hash}${__ext}`);
+          let __nw = true;
+          try {
+            if (fs.existsSync(__file)) {
+              __nw = fs.readFileSync(__file, 'utf8') !== orig.code;
+            }
+          } catch (_) {}
+          if (__nw) fs.writeFileSync(__file, orig.code, 'utf8');
+          targetFile = __file;
+        } catch (_) { return null; }
+      }
+
+      if (!targetFile && !targetCommand) return null;
+
+      // Generate the host code via this.ReadLine()'s exact internal
+      // generator. The result is a class extending SyAPP.Func() that
+      // spawns the target with proper PTY handling and renders the
+      // stream through the standard HUD.
+      const hostCode = this._rlBuildHostCode({
+        name: cfg.name,
+        file: targetFile,
+        command: targetCommand,
+        args: Array.isArray(state.args) ? state.args.slice() : [],
+        cwd: process.cwd(),
+        maxLines: 500,
+        autoTerminal: true
+      });
+
+      // Flip the widget into the fallback contract. Every field below
+      // is reverted by a source-change handler, so this state is
+      // strictly scoped to the fallback lifecycle.
+      state.fallbackReadline = true;
+      state.fallbackOriginal = orig;
+      state.code = hostCode;
+      state.saveMode = 'inline';
+      state.source = 'code';
+      state.filePath = null;
+      state.command = null;
+      state.error = null;
+      state.runMode = 'bg';
+
+      // Hash-cached import: re-imports only when the host code changes.
+      const hostKey = createHash('sha1').update(hostCode).digest('hex');
+      if (state._hostCodeKey === hostKey && state._fallbackClass) {
+        return state._fallbackClass;
+      }
+      state._hostCodeKey = hostKey;
+      state._fallbackClass = null;
+
+      try {
+        // _embImportCode prepends `import SyAPP from ...` and appends
+        // `export default ReadLineHost_xxx;` automatically — exactly
+        // what the host code needs to be importable as a module.
+        const cls = await this._embImportCode(hostCode, null);
+        state._fallbackClass = cls;
+        return cls;
+      } catch (e) {
+        state.error = 'Fallback error: ' + (e.message || String(e));
+        return null;
+      }
+    };
+
     this._embResolveClass = async (state, cfg) => {
+      // Fast path: fallback is already active — regenerate / return the
+      // cached ReadLine host class. Never returns a normal func here.
+      if (state.fallbackReadline && state.fallbackOriginal) {
+        return await this._embResolveFallback(state, cfg);
+      }
+
       if (state.source === 'class' && cfg.funcClass) return cfg.funcClass;
 
       const tryFile = async () => {
@@ -26415,26 +26832,29 @@ class ${cls} extends SyAPP.Func() {
         } catch (_) {}
       }
 
+      let result = null;
       if (state.saveMode === 'inline') {
-        const c = await tryCode();
-        if (c) return c;
-        return await tryFile();
-      }
-      if (state.saveMode === 'path') {
-        const f = await tryFile();
-        if (f) return f;
-        return await tryCode();
+        result = await tryCode();
+        if (!result) result = await tryFile();
+      } else if (state.saveMode === 'path') {
+        result = await tryFile();
+        if (!result) result = await tryCode();
+      } else if (state.source === 'file') {
+        result = await tryFile();
+      } else if (state.source === 'code') {
+        result = await tryCode();
       }
 
-      if (state.source === 'file') {
-        const f = await tryFile();
-        if (f) return f;
-      }
-      if (state.source === 'code') {
-        const c = await tryCode();
-        if (c) return c;
-      }
-      return null;
+      // A valid SyAPP_Func resolved: return it untouched. The rest of
+      // the Emb flow (dispatch → _embRunHybrid → blacklist check →
+      // dedicated-process fallback for SyDB-style sources) runs
+      // EXACTLY as before — this new code never interferes with it.
+      if (result) return result;
+
+      // The normal resolve failed. Try the ReadLine fallback (its guard
+      // checks state.error for the specific "No SyAPP_Func subclass
+      // exported" message, or state.source === 'command').
+      return await this._embResolveFallback(state, cfg);
     };
 
     /**
