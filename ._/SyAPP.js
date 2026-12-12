@@ -18229,6 +18229,36 @@ function levenshteinDistance(str1, str2) {
         let awaitingConfirm = false;
         // Ctrl+Arrow hold-to-jump (15 columns per jump, accelerating)
         const ctrlJump = { dir: null, last: 0, seen: 0, interval: 450 };
+        // Toggle-mode jump (Ctrl+T toggles ON/OFF, shows a badge in the
+        // header). When ON, plain Left/Right arrows jump 15 chars with
+        // the same progressive acceleration as Ctrl+Arrow, continuing
+        // across line boundaries. Uses its own acceleration state so the
+        // two paths never interfere, and stays OFF by default so the
+        // familiar per-character arrow behaviour is preserved until the
+        // user explicitly enables it.
+        let jump15Mode = false;
+        const jump15State = { dir: null, last: 0, seen: 0, interval: 450 };
+        // ANSI escape char, built without a literal escape sequence so
+        // header badges can be composed without confusing tooling.
+        const ESC_CHR = String.fromCharCode(27);
+        // Measure the visible length of a string, ignoring SGR codes.
+        // Used by the header layout when the badge is present.
+        const ansiVisibleLen = (s) => {
+          let n = 0;
+          let i = 0;
+          const str = String(s);
+          while (i < str.length) {
+            if (str.charCodeAt(i) === 27 && str[i + 1] === '[') {
+              i += 2;
+              while (i < str.length && str[i] !== 'm') i++;
+              i++;
+              continue;
+            }
+            n++;
+            i++;
+          }
+          return n;
+        };
 
         const getCols = () => Math.max(20, stdout.columns || 80);
         const getRows = () => Math.max(5, stdout.rows || 24);
@@ -18254,9 +18284,12 @@ function levenshteinDistance(str1, str2) {
             // Header
             out.push('\x1b[H');
             const modTag = modified ? ' [Modified]' : '';
-            const hLeft = ` ${title}${modTag}`;
+            const jumpBadge = jump15Mode
+              ? ESC_CHR + '[1m' + ESC_CHR + '[42m' + ESC_CHR + '[30m JUMP15:ON ' + ESC_CHR + '[0m'
+              : ESC_CHR + '[90m JUMP15:OFF ' + ESC_CHR + '[0m';
+            const hLeft = ` ${title}${modTag} ` + jumpBadge;
             const hRight = ` Ln ${cursorRow + 1}, Col ${cursorCol + 1} `;
-            let hPad = cols - hLeft.length - hRight.length;
+            let hPad = cols - ansiVisibleLen(hLeft) - hRight.length;
             if (hPad < 0) hPad = 0;
             out.push('\x1b[7m' + hLeft + (hPad > 0 ? ' '.repeat(hPad) : '') + hRight + '\x1b[0m');
 
@@ -18281,7 +18314,9 @@ function levenshteinDistance(str1, str2) {
 
             // Help line
             out.push('\x1b[' + rows + ';1H\x1b[2K\x1b[7m');
-            const helpText = '^S Save  ^X Exit  ^K Cut line  ^U Paste  Arrows: Move';
+            const arrowLabel = jump15Mode ? 'JUMP15' : 'Move';
+            const tglLabel = jump15Mode ? 'ON' : 'OFF';
+            const helpText = '^S Save  ^X Exit  ^T Jump15[' + tglLabel + ']  ^K Cut  ^U Paste  Arrows: ' + arrowLabel;
             let hDisp = helpText.length > cols ? helpText.slice(0, cols) : helpText;
             out.push(hDisp + (hDisp.length < cols ? ' '.repeat(cols - hDisp.length) : ''));
             out.push('\x1b[0m');
@@ -18307,6 +18342,74 @@ function levenshteinDistance(str1, str2) {
               }
             }, ms);
           }
+        };
+
+        // Jump `amount` characters in `dir` ('C' right / 'D' left),
+        // continuing the count across line boundaries. When the jump
+        // would run past the end of the current line, the remainder
+        // carries over to the next line start (matches per-char arrow
+        // behaviour at line edges), and vice versa for the left jump.
+        const jumpAcross = (dir, amount) => {
+          let remaining = Math.max(0, amount | 0);
+          if (remaining === 0) return;
+          if (dir === 'C') {
+            while (remaining > 0) {
+              const lineLen = (lines[cursorRow] || '').length;
+              const avail = lineLen - cursorCol;
+              if (remaining <= avail) {
+                cursorCol += remaining;
+                remaining = 0;
+              } else {
+                remaining -= avail;
+                if (cursorRow < lines.length - 1) {
+                  cursorRow++;
+                  cursorCol = 0;
+                } else {
+                  cursorCol = lineLen;
+                  remaining = 0;
+                }
+              }
+            }
+          } else {
+            while (remaining > 0) {
+              if (cursorCol >= remaining) {
+                cursorCol -= remaining;
+                remaining = 0;
+              } else {
+                remaining -= cursorCol;
+                if (cursorRow > 0) {
+                  cursorRow--;
+                  cursorCol = (lines[cursorRow] || '').length;
+                } else {
+                  cursorCol = 0;
+                  remaining = 0;
+                }
+              }
+            }
+          }
+        };
+
+        // One progressive-jump step — throttled acceleration identical
+        // to the Ctrl+Arrow behaviour. The first jump fires immediately,
+        // then the interval shrinks geometrically (450ms -> *0.7, min
+        // 25ms), so a fast-held arrow accelerates from a slow start
+        // into a rapid jump stream. A pause of >250ms resets the curve;
+        // a direction change starts over. Returns false when throttled
+        // out on this tick, so callers can distinguish a real jump from
+        // a suppressed one.
+        const doProgressiveJump = (dir, state) => {
+          const nowT = Date.now();
+          if (state.dir !== dir || nowT - state.seen > 250) {
+            state.dir = dir;
+            state.interval = 450;
+            state.last = 0;
+          }
+          state.seen = nowT;
+          if (nowT - state.last < state.interval) return false;
+          state.last = nowT;
+          state.interval = Math.max(25, Math.floor(state.interval * 0.7));
+          jumpAcross(dir, 15);
+          return true;
         };
 
         const cleanup = () => {
@@ -18398,6 +18501,24 @@ function levenshteinDistance(str1, str2) {
             return;
           }
 
+          // ---- Ctrl+T (0x14): toggle Jump-15 mode ----
+          // Single plain key press — no modifier hold required. When ON,
+          // plain Left/Right arrows jump 15 chars with the same
+          // progressive acceleration as Ctrl+Arrow, continuing across
+          // line boundaries. Toggling OFF restores the normal
+          // per-character arrow behaviour.
+          if (str.length === 1 && str.charCodeAt(0) === 20) {
+            jump15Mode = !jump15Mode;
+            setStatus(
+              jump15Mode
+                ? 'Jump-15 mode: ON   (Arrows jump 15 chars;  Ctrl+T disables)'
+                : 'Jump-15 mode: OFF  (Arrows move 1 char;   Ctrl+T enables)',
+              1800
+            );
+            drawScreen();
+            return;
+          }
+
           // ---- Ctrl+C / Ctrl+D: exit without saving ----
           if (str === '\x03' || str === '\x04') {
             finish(null);
@@ -18438,12 +18559,20 @@ function levenshteinDistance(str1, str2) {
                 if (cursorRow < lines.length - 1) cursorRow++;
                 cursorCol = Math.min(cursorCol, (lines[cursorRow] || '').length);
               } else if (last === 'C') {
-                const l = lines[cursorRow] || '';
-                if (cursorCol < l.length) cursorCol++;
-                else if (cursorRow < lines.length - 1) { cursorRow++; cursorCol = 0; }
+                if (jump15Mode) {
+                  doProgressiveJump('C', jump15State);
+                } else {
+                  const l = lines[cursorRow] || '';
+                  if (cursorCol < l.length) cursorCol++;
+                  else if (cursorRow < lines.length - 1) { cursorRow++; cursorCol = 0; }
+                }
               } else if (last === 'D') {
-                if (cursorCol > 0) cursorCol--;
-                else if (cursorRow > 0) { cursorRow--; cursorCol = (lines[cursorRow] || '').length; }
+                if (jump15Mode) {
+                  doProgressiveJump('D', jump15State);
+                } else {
+                  if (cursorCol > 0) cursorCol--;
+                  else if (cursorRow > 0) { cursorRow--; cursorCol = (lines[cursorRow] || '').length; }
+                }
               } else if (last === 'H') {
                 cursorCol = 0;
               } else if (last === 'F') {
