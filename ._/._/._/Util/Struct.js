@@ -110,6 +110,20 @@ function openTextEditor(initialText = '', titleText = 'USER REQUEST') {
         // accidentally typed into the buffer while confirming.
         let pendingClear = false;
 
+        // Ctrl+Left/Right jumps CTRL_JUMP characters. While held, the
+        // jumps start slow and speed up until the key is released.
+        // Terminals send no "key released" event, so a pause longer
+        // than CTRL_HOLD_GAP_MS between repeats counts as a new press.
+        const CTRL_JUMP = 15;
+        const CTRL_HOLD_GAP_MS = 100;
+        const CTRL_START_INTERVAL_MS = 350;
+        const CTRL_MIN_INTERVAL_MS = 60;
+        const CTRL_RAMP_MS = 2500;
+        let ctrlLastKey = '';
+        let ctrlLastEventTime = 0;
+        let ctrlLastJumpTime = 0;
+        let ctrlHoldStart = 0;
+
         process.stdin.setRawMode(true);
         process.stdin.resume();
         process.stdin.setEncoding('utf8');
@@ -277,6 +291,42 @@ function openTextEditor(initialText = '', titleText = 'USER REQUEST') {
                 if (row < lines.length - 1) row++;
                 render(); return;
             }
+            const isCtrlRight = key === '\x1b[1;5C' || key === '\x1b[5C' || key === '\x1bOc';
+            const isCtrlLeft = key === '\x1b[1;5D' || key === '\x1b[5D' || key === '\x1bOd';
+            if (isCtrlRight || isCtrlLeft) {
+                const now = Date.now();
+                const isHeld = key === ctrlLastKey && now - ctrlLastEventTime <= CTRL_HOLD_GAP_MS;
+                ctrlLastKey = key;
+                ctrlLastEventTime = now;
+
+                if (isHeld) {
+                    const progress = Math.min(1, (now - ctrlHoldStart) / CTRL_RAMP_MS);
+                    const interval = CTRL_START_INTERVAL_MS -
+                        (CTRL_START_INTERVAL_MS - CTRL_MIN_INTERVAL_MS) * progress;
+                    if (now - ctrlLastJumpTime < interval) return;
+                } else {
+                    ctrlHoldStart = now;
+                }
+                ctrlLastJumpTime = now;
+
+                for (let i = 0; i < CTRL_JUMP; i++) {
+                    if (isCtrlRight) {
+                        if (col < lines[row].length) {
+                            col++;
+                        } else if (row < lines.length - 1) {
+                            row++;
+                            col = 0;
+                        }
+                    } else if (col > 0) {
+                        col--;
+                    } else if (row > 0) {
+                        row--;
+                        col = lines[row].length;
+                    }
+                }
+                render(); return;
+            }
+
             if (key === '\x1b[C' || key === '\x1bOC') {
                 if (col < lines[row].length) {
                     col++;
