@@ -18288,7 +18288,11 @@ function levenshteinDistance(str1, str2) {
               ? ESC_CHR + '[1m' + ESC_CHR + '[42m' + ESC_CHR + '[30m JUMP15:ON ' + ESC_CHR + '[0m'
               : ESC_CHR + '[90m JUMP15:OFF ' + ESC_CHR + '[0m';
             const hLeft = ` ${title}${modTag} ` + jumpBadge;
-            const hRight = ` Ln ${cursorRow + 1}, Col ${cursorCol + 1} `;
+            const __curLineLen = (lines[cursorRow] || '').length;
+            const __moreLeft = scrollCol > 0;
+            const __moreRight = __curLineLen > scrollCol + cols;
+            const __scrollMarks = (__moreLeft ? '<' : '') + (__moreRight ? '>' : '');
+            const hRight = ` Ln ${cursorRow + 1}, Col ${cursorCol + 1}${__scrollMarks ? ' ' + __scrollMarks : ''} `;
             let hPad = cols - ansiVisibleLen(hLeft) - hRight.length;
             if (hPad < 0) hPad = 0;
             out.push('\x1b[7m' + hLeft + (hPad > 0 ? ' '.repeat(hPad) : '') + hRight + '\x1b[0m');
@@ -18563,15 +18567,45 @@ function levenshteinDistance(str1, str2) {
                   doProgressiveJump('C', jump15State);
                 } else {
                   const l = lines[cursorRow] || '';
-                  if (cursorCol < l.length) cursorCol++;
-                  else if (cursorRow < lines.length - 1) { cursorRow++; cursorCol = 0; }
+                  if (cursorCol < l.length) {
+                    cursorCol++;
+                    // PAGINATION (horizontal): when the cursor reaches the
+                    // right edge of the visible window and there is still
+                    // more content in the line, jump the view to reveal the
+                    // NEXT part of the line in one step (instead of sliding
+                    // one column at a time), so "all the other part" gets
+                    // loaded like a page.
+                    const visW = getCols();
+                    if (cursorCol >= scrollCol + visW) {
+                      scrollCol = (cursorCol < l.length)
+                        ? cursorCol
+                        : Math.max(0, l.length - visW + 1);
+                    }
+                  } else if (cursorRow < lines.length - 1) {
+                    cursorRow++; cursorCol = 0; scrollCol = 0;
+                  }
                 }
               } else if (last === 'D') {
                 if (jump15Mode) {
                   doProgressiveJump('D', jump15State);
                 } else {
-                  if (cursorCol > 0) cursorCol--;
-                  else if (cursorRow > 0) { cursorRow--; cursorCol = (lines[cursorRow] || '').length; }
+                  if (cursorCol > 0) {
+                    cursorCol--;
+                    // PAGINATION (horizontal, reverse): when the cursor
+                    // reaches the left edge of the visible window and there
+                    // is content before it, jump the view back to reveal the
+                    // PREVIOUS part of the line in one step.
+                    const visW = getCols();
+                    if (cursorCol < scrollCol) {
+                      scrollCol = Math.max(0, cursorCol - (visW - 1));
+                    }
+                  } else if (cursorRow > 0) {
+                    cursorRow--;
+                    const prevLen = (lines[cursorRow] || '').length;
+                    cursorCol = prevLen;
+                    const visW = getCols();
+                    scrollCol = Math.max(0, prevLen - visW + 1);
+                  }
                 }
               } else if (last === 'H') {
                 cursorCol = 0;
