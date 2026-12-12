@@ -24074,8 +24074,8 @@ function levenshteinDistance(str1, str2) {
               props: { [P.toggleMorePanel]: true }
             });
 
-            this.Text(id, ' ');
-            this.Text(id, ColorText.dim('More options:'));
+            this.Button(id, { name: ' ' });
+            this.Button(id, { name: ColorText.dim('More options:') });
 
             this.SideButton(id, {
               name: ColorText.brightGreen('⌨ Command line'),
@@ -24105,8 +24105,8 @@ function levenshteinDistance(str1, str2) {
             });
 
             if (state.error) {
-              this.Text(id, ' ');
-              this.Text(id, ColorText.red('⚠ ' + state.error));
+              this.Button(id, { name: ' ' });
+              this.Button(id, { name: ColorText.red('⚠ ' + state.error) });
             }
             return;
           }
@@ -24149,8 +24149,8 @@ function levenshteinDistance(str1, str2) {
           }
 
           if (state.error) {
-            this.Text(id, ' ');
-            this.Text(id, ColorText.red('⚠ ' + state.error));
+            this.Button(id, { name: ' ' });
+            this.Button(id, { name: ColorText.red('⚠ ' + state.error) });
           }
           return;
         }
@@ -24169,8 +24169,8 @@ function levenshteinDistance(str1, str2) {
           ]);
 
           if (state.error) {
-            this.Text(id, ' ');
-            this.Text(id, ColorText.red('⚠ ' + state.error));
+            this.Button(id, { name: ' ' });
+            this.Button(id, { name: ColorText.red('⚠ ' + state.error) });
           }
           return;
         }
@@ -24196,14 +24196,14 @@ function levenshteinDistance(str1, str2) {
               ? `📄 ${_fit(path.basename(state.fallbackOriginal.filePath || ''), 40)}`
               : '⌨ inline code';
 
-          this.Text(id, `${ColorText.dim('Source:')} ${__origLabel}`);
-          this.Text(id, ColorText.yellow('⚠ This source is not a SyAPP_Func — running as a ReadLine terminal.'));
+          this.Button(id, { name: `${ColorText.dim('Source:')} ${__origLabel}` });
+          this.Button(id, { name: ColorText.yellow('⚠ This source is not a SyAPP_Func — running as a ReadLine terminal.') });
           this.Button(id, {
             name: ColorText.brightYellow('✎ Edit source'),
             props: { [P.exitFallback]: true }
           });
 
-          this.Text(id, ' ');
+          this.Button(id, { name: ' ' });
 
           this.SideButton(id, {
             name: ColorText.brightGreen('▶ Enter Func'),
@@ -24249,8 +24249,8 @@ function levenshteinDistance(str1, str2) {
           }
 
           if (state.error) {
-            this.Text(id, ' ');
-            this.Text(id, ColorText.red('⚠ ' + state.error));
+            this.Button(id, { name: ' ' });
+            this.Button(id, { name: ColorText.red('⚠ ' + state.error) });
           }
 
           this.Button(id, {
@@ -24267,7 +24267,7 @@ function levenshteinDistance(str1, str2) {
             : state.source === 'command'
               ? `⌨ ${_fit(String(state.command || ''), 40)}`
               : '◆ class reference';
-        this.Text(id, `${ColorText.dim('Source:')} ${srcLabel}`);
+        this.Button(id, { name: `${ColorText.dim('Source:')} ${srcLabel}` });
 
         this.SideButton(id, {
           name: ColorText.brightMagenta('🧩 Self Build'),
@@ -24348,8 +24348,8 @@ function levenshteinDistance(str1, str2) {
           });
         }
 
-        this.Text(id, ' ');
-        this.Text(id, ColorText.dim('Dropdown text:'));
+        this.Button(id, { name: ' ' });
+        this.Button(id, { name: ColorText.dim('Dropdown text:') });
 
         this.SideButton(id, {
           name: ColorText.cyan(`Up: ${_fit(state.dropdown.up_buttontext, 20)}`),
@@ -24378,7 +24378,7 @@ function levenshteinDistance(str1, str2) {
           }
         ]);
 
-        this.Text(id, ' ');
+        this.Button(id, { name: ' ' });
 
         const __inlineSelected = state.saveMode === 'inline';
         const __pathSelected   = state.saveMode === 'path';
@@ -24440,8 +24440,8 @@ function levenshteinDistance(str1, str2) {
               : ColorText.dim(' (starting)'))
           : '';
 
-        this.Text(id, ' ');
-        this.Text(id, ColorText.dim('Run mode:'));
+        this.Button(id, { name: ' ' });
+        this.Button(id, { name: ColorText.dim('Run mode:') });
 
         {
           const __isHy = state.runMode === 'hybrid';
@@ -24486,8 +24486,8 @@ function levenshteinDistance(str1, str2) {
         }
 
         // EmbOutput on/off — ON by default for every new this.Emb().
-        this.Text(id, ' ');
-        this.Text(id, ColorText.dim('Embedded output (this.EmbOutput):'));
+        this.Button(id, { name: ' ' });
+        this.Button(id, { name: ColorText.dim('Embedded output (this.EmbOutput):') });
         this.Button(id, {
           name: state.outputEnabled !== false
             ? ColorText.bgGreen(ColorText.black(' ✓ Output: ON ')) +
@@ -24517,8 +24517,8 @@ function levenshteinDistance(str1, str2) {
         }
 
         if (state.error) {
-          this.Text(id, ' ');
-          this.Text(id, ColorText.red('⚠ ' + state.error));
+          this.Button(id, { name: ' ' });
+          this.Button(id, { name: ColorText.red('⚠ ' + state.error) });
         }
 
         this.Button(id, {
@@ -24919,7 +24919,7 @@ function levenshteinDistance(str1, str2) {
         }
 
         if (state.items.length === 0) {
-          this.Text(id, ColorText.dim('  (no Embs yet — click "＋ New")'));
+          this.Button(id, { name: ColorText.dim('  (no Embs yet — click "＋ New")') });
           return;
         }
 
@@ -25787,12 +25787,12 @@ class ${cls} extends SyAPP.Func() {
       publish()
       const alive = !!H.proc
       const status = alive ? ('● pid ' + H.proc.pid) : (H.exited ? '○ exited' : '○ idle')
-      this.Text(id, (alive ? this.TextColor.green(status) : this.TextColor.dim(status)) + '  ' + this.TextColor.dim(CFG.file ? CFG.file : CFG.command))
+      this.Button(id, { name: (alive ? this.TextColor.green(status) : this.TextColor.dim(status)) + '  ' + this.TextColor.dim(CFG.file ? CFG.file : CFG.command) })
 
       const cols = Math.max(20, (process.stdout.columns || 80) - 6)
       const tail = (H.partial ? H.lines.concat([H.partial]) : H.lines).slice(-8)
-      if (tail.length === 0) this.Text(id, this.TextColor.dim('(no output yet)'))
-      for (const l of tail) this.Text(id, this.TextColor.dim(fit(l.replace(/[\x00-\x1f]/g, ' '), cols)))
+      if (tail.length === 0) this.Button(id, { name: this.TextColor.dim('(no output yet)') })
+      for (const l of tail) this.Button(id, { name: this.TextColor.dim(fit(l.replace(/[\x00-\x1f]/g, ' '), cols)) })
 
       this.Buttons(id, [
         { name: this.TextColor.bgGreen(this.TextColor.black(' ▶ Terminal ')), props: { __rl_term: 1 } },
@@ -26354,18 +26354,18 @@ class ${cls} extends SyAPP.Func() {
         }
 
         if (!hasSource) {
-          this.Text(id, ColorText.dim('Pick a .js file that starts a readline interface, or type a global command line.'));
+          this.Button(id, { name: ColorText.dim('Pick a .js file that starts a readline interface, or type a global command line.') });
           return;
         }
 
-        this.Text(id, `${ColorText.dim('Source:')} ${srcLabel}`);
+        this.Button(id, { name: `${ColorText.dim('Source:')} ${srcLabel}` });
         if (state.filePath && !fs.existsSync(state.filePath)) {
-          this.Text(id, ColorText.red('⚠ file not found: ' + state.filePath));
+          this.Button(id, { name: ColorText.red('⚠ file not found: ' + state.filePath) });
         }
 
         if (funcInfo) {
-          this.Text(id, ColorText.dim('SyAPP func detected: running embedded, like this.Emb()' +
-            (funcInfo.file !== state.filePath ? ' → ' + _fit(path.basename(funcInfo.file), 30) : '')));
+          this.Button(id, { name: ColorText.dim('SyAPP func detected: running embedded, like this.Emb()' +
+            (funcInfo.file !== state.filePath ? ' → ' + _fit(path.basename(funcInfo.file), 30) : '')) });
           await this.Emb(id, {
             name: embName,
             filePath: funcInfo.file,
