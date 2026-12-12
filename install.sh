@@ -2009,7 +2009,18 @@ build_config_interface() {
                                 else
                                     lines_per_patch=0
                                 fi
-                                version_extra=" (${days}d, ${sub_count} ${label}, +${lines_added} lines, ${lines_per_patch} lines/${label%?})"
+                                if [ "$days" -gt 0 ] 2>/dev/null; then
+                                    lines_per_day=$(( lines_added / days ))
+                                else
+                                    lines_per_day=0
+                                fi
+                                case "$label" in
+                                    "micro-patches") label_short="micro-patch" ;;
+                                    "patches") label_short="patch" ;;
+                                    "minors") label_short="minor" ;;
+                                    *) label_short="$label" ;;
+                                esac
+                                version_extra=" (${days}d | ${sub_count} ${label_short} | +${lines_added} lines | ${lines_per_patch} lines/${label_short} | ${lines_per_day} lines/day)"
                             fi
                         fi
                         printf "  %2s. %8s %s %s %s%s%s\n" "$counter" "$size_display" "$short_hash" "$date" "$shortened_msg" "$version_extra" "$marker"
