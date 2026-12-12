@@ -11751,6 +11751,52 @@ const _EMB_DEFAULT_DROPDOWN = {
   down_emoji: '▼'
 };
 
+/**
+ * Add ES6 default imports for Node built-in modules that the given
+ * source USES (as `name.`) but neither imports nor declares.
+ *
+ * Used by the Emb import paths so embedded funcs loaded in the hybrid
+ * auxiliary process do not fail with "crypto is not defined" /
+ * "os is not defined" and needlessly fall back to a dedicated process.
+ * Names already imported/declared are never touched. Best-effort: on any
+ * failure the original source is returned unchanged.
+ * @param {string} source
+ * @returns {string}
+ * @private
+ */
+function _embAutofixNativeImports(source) {
+  try {
+    if (typeof source !== 'string' || !source) return source;
+    let code = source;
+    try { code = _stripJSComments(source); } catch (_) { code = source; }
+    const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const isBound = (name) => {
+      const e = escRe(name);
+      if (new RegExp('\\b(?:const|let|var|class|function\\*?)\\s+' + e + '\\b').test(code)) return true;
+      if (new RegExp('\\b(?:const|let|var)\\s*[\\[{][^=;]*\\b' + e + '\\b').test(code)) return true;
+      const impRe = /^[ \t]*import\b([^;'"]*?)\bfrom\s*['"][^'"]+['"]/gm;
+      let m;
+      while ((m = impRe.exec(code)) !== null) {
+        if (new RegExp('\\b' + e + '\\b').test(m[1])) return true;
+      }
+      return false;
+    };
+    const names = ['fs', 'path', 'os', 'url', 'crypto', 'http', 'https', 'util', 'zlib', 'readline',
+      'net', 'child_process', 'events', 'stream', 'assert', 'dns', 'tls', 'cluster', 'worker_threads',
+      'vm', 'querystring', 'string_decoder', 'timers', 'perf_hooks'];
+    const add = [];
+    for (const n of names) {
+      if (new RegExp('(?<![\\w$.])' + escRe(n) + '\\s*\\.').test(code) && !isBound(n)) {
+        add.push(`import ${n} from ${JSON.stringify(n)};`);
+      }
+    }
+    if (add.length === 0) return source;
+    return add.join('\n') + '\n' + source;
+  } catch (_) {
+    return source;
+  }
+}
+
 // --------------------------- SyAPP_Func Class ---------------------------
 
 /**
@@ -27075,6 +27121,8 @@ class ${cls} extends SyAPP.Func() {
           });
       }
 
+      source = _embAutofixNativeImports(source);
+
       source = `import SyAPP from ${JSON.stringify(import.meta.url)};\n` + source;
 
       if (!/\bexport\b/.test(source)) {
@@ -27159,7 +27207,10 @@ class ${cls} extends SyAPP.Func() {
     this._embImportAsEsm = async (srcPath, source) => {
       // `.mjs` (or `.cjs`) already tell Node the module system. Import
       // the original file directly.
-      if (srcPath.endsWith('.mjs') || srcPath.endsWith('.cjs')) {
+      if (srcPath.endsWith('.mjs') && _embAutofixNativeImports(source) !== source) {
+        // Missing native-module imports detected: fall through to the
+        // mirror below, which writes the fixed source.
+      } else if (srcPath.endsWith('.mjs') || srcPath.endsWith('.cjs')) {
         const fileUrl = url.pathToFileURL(srcPath).href + '?t=' + Date.now();
         return await import(fileUrl);
       }
@@ -27220,6 +27271,10 @@ class ${cls} extends SyAPP.Func() {
         });
 
       fs.writeFileSync(mirrorFile, mirrorSource, 'utf8');
+      {
+        const __fixedMirror = _embAutofixNativeImports(mirrorSource);
+        if (__fixedMirror !== mirrorSource) fs.writeFileSync(mirrorFile, __fixedMirror, 'utf8');
+      }
       this._embEsmMirrorCache.set(srcPath, { file: mirrorFile, hash: srcHash });
 
       const fileUrl = url.pathToFileURL(mirrorFile).href + '?t=' + Date.now();
