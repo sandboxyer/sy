@@ -25864,7 +25864,7 @@ class ${cls} extends SyAPP.Func() {
         } catch (_) { return null; }
       };
       const funcFileOf = (f, depth) => {
-        if (!f || !isJs(f) || depth > 3) return null;
+        if (!f || depth > 3 || !(isJs(f) || looksNodeScript(f))) return null;
         const src = readSrc(f);
         if (src === null) return null;
         if (/\bclass\s+[A-Za-z_$][\w$]*\s+extends\s+(?:SyAPP_Func\b|[A-Za-z_$][\w$]*\s*\.\s*Func\s*\()/.test(src)) return f;
@@ -25925,6 +25925,82 @@ class ${cls} extends SyAPP.Func() {
         } catch (_) { return false; }
       };
 
+      // Shell wrapper / launcher script: find the node file it executes.
+      const resolveWrapper = (exe, wargs) => {
+        let txt = null;
+        try {
+          const st = fs.statSync(exe);
+          if (!st.isFile() || st.size > 256 * 1024) return null;
+          const buf = fs.readFileSync(exe);
+          if (buf.indexOf(0) >= 0) return null;
+          txt = buf.toString('utf8');
+        } catch (_) { return null; }
+        const exeDir = path.dirname(exe);
+        const re = /[^\s"'`|&;<>()=:]+\.(?:m?js|cjs)\b/g;
+        let m;
+        while ((m = re.exec(txt)) !== null) {
+          const p = m[0].replace(/^\$\{?[A-Za-z_]\w*\}?\/?/, '');
+          if (!p || /^SyAPP\.(?:m?js|cjs)$/i.test(path.basename(p))) continue;
+          const cands = [];
+          if (path.isAbsolute(p)) cands.push(p);
+          cands.push(path.resolve(exeDir, p), path.resolve(cwdDir, p),
+            path.resolve(exeDir, path.basename(p)), path.resolve(cwdDir, path.basename(p)));
+          for (const c of cands) {
+            try {
+              if (!fs.existsSync(c) || !fs.statSync(c).isFile()) continue;
+            } catch (_) { continue; }
+            const ff2 = funcFileOf(c, 0);
+            if (ff2) return { file: ff2, args: wargs };
+          }
+        }
+        return null;
+      };
+
+      // npm / yarn / pnpm: resolve the package.json script they run.
+      const resolveNpm = (ptoks) => {
+        const depth = (cfg && cfg._rlDepth) || 0;
+        if (depth > 3) return null;
+        const mgr = path.basename(ptoks[0]).replace(/\.(?:cmd|exe)$/i, '');
+        const dd = ptoks.indexOf('--');
+        const extra = dd >= 0 ? ptoks.slice(dd + 1) : [];
+        const core = dd >= 0 ? ptoks.slice(0, dd) : ptoks;
+        let name = null;
+        if (core[1] === 'run' || core[1] === 'run-script' || core[1] === 'rum') name = core[2];
+        else if (mgr === 'npm') name = (core[1] === 'start' || core[1] === 'test' || core[1] === 'stop') ? core[1] : null;
+        else name = core[1];
+        if (!name || name.startsWith('-')) return null;
+        let dir = cwdDir;
+        for (let i = 0; i < 6; i++) {
+          const pj = path.join(dir, 'package.json');
+          try {
+            if (fs.existsSync(pj)) {
+              const pkg = JSON.parse(fs.readFileSync(pj, 'utf8'));
+              const sc = pkg && pkg.scripts && pkg.scripts[name];
+              if (typeof sc === 'string' && sc.trim()) {
+                const r = this._rlResolveFunc(
+                  { command: sc, filePath: null },
+                  baseDir,
+                  Object.assign({}, cfg || {}, { cwd: dir, args: [], _rlDepth: depth + 1 })
+                );
+                return r ? { file: r.file, args: r.args.concat(extra) } : null;
+              }
+              if (name === 'start') {
+                const srv = path.join(dir, 'server.js');
+                if (fs.existsSync(srv)) {
+                  const ff3 = funcFileOf(srv, 0);
+                  if (ff3) return { file: ff3, args: extra };
+                }
+              }
+              return null;
+            }
+          } catch (_) { return null; }
+          const up = path.dirname(dir);
+          if (up === dir) break;
+          dir = up;
+        }
+        return null;
+      };
+
       if (state.filePath) {
         const ff = funcFileOf(state.filePath, 0);
         return ff ? { file: ff, args: cfgArgs } : null;
@@ -25948,8 +26024,12 @@ class ${cls} extends SyAPP.Func() {
         script = path.resolve(cwdDir, toks[k]);
         rest = toks.slice(k + 1);
       } else {
+        if (/^(?:npm|yarn|pnpm)(?:\.cmd|\.exe)?$/i.test(path.basename(toks[0]))) {
+          return resolveNpm(toks);
+        }
         const exe = resolveExec(toks[0]);
-        if (!exe || !looksNodeScript(exe)) return null;
+        if (!exe) return null;
+        if (!looksNodeScript(exe)) return resolveWrapper(exe, toks.slice(1));
         script = exe;
         rest = toks.slice(1);
       }
