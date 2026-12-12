@@ -6899,9 +6899,15 @@ async function interactiveMode(initialState = null) {
         await fs.writeFile(diffPath, diffText, 'utf8');
         await selectFile(diffPath);
 
+        // Auto-mark the commit diff as REFERENCE-ONLY so the user can
+        // generate directly with P or G without going through the C
+        // (customize) flow just to mark it. A diff is context for the
+        // AI - it must never be edited or modified by the AI.
+        referenceOnlyFiles.add(diffPath);
+
         console.log(`\n${GREEN}(*) Diff written: ${diffPath}${RESET}`);
         console.log(`${GREEN}(*) Size: ${formatNumber(diffText.length)} characters${RESET}`);
-        console.log(`${GREEN}(*) Added to selection (${selectedFiles.size} file(s) total).${RESET}`);
+        console.log(`${GREEN}(*) Added to selection and marked REFERENCE-ONLY (${selectedFiles.size} file(s) total).${RESET}`);
         await askQuestion('Press Enter to return...');
     }
 
@@ -7460,6 +7466,11 @@ async function interactiveMode(initialState = null) {
             // output format = Tagged replacements. This is the old D key
             // behaviour, now on G.
             //
+            // The shared REFERENCE-ONLY set is honoured here so that the
+            // commit diff auto-marked by the `s` flow (and any other
+            // reference-only file) is included as context without the
+            // user having to go through the C (customize) flow.
+            //
             // Safe with no files selected: just render and return, no
             // listener is ever detached/re-attached here, so repeated
             // presses cannot accumulate duplicate listeners.
@@ -7476,14 +7487,14 @@ async function interactiveMode(initialState = null) {
             console.log(`AI instructions: yes`);
             console.log(`Output format:   Tagged replacements`);
             console.log(`Parsing:         skipped (default)`);
-            console.log(`Reference-only:  none (default)\n`);
+            console.log(`Reference-only:  ${referenceOnlyFiles.size === 0 ? 'none (default)' : referenceOnlyFiles.size}\n`);
 
             await generateStruct([...selectedFiles], 'struct.txt', {
                 includeInstructions: true,
                 userDemand: '',
                 outputFormat: 'tagged',
                 parsedFiles: new Map(),
-                referenceOnlyFiles: new Set(),
+                referenceOnlyFiles,
             });
 
             // Update fixed "last" state (direct generation - no wizard).
@@ -7494,7 +7505,7 @@ async function interactiveMode(initialState = null) {
                 userDemand: '',
                 outputFormat: 'tagged',
                 parsed: {},
-                referenceOnly: [],
+                referenceOnly: [...referenceOnlyFiles],
                 deepthinkInstruction: false,
                 deepthinkBudget: 4000,
                 deepthinkStrategy: 'auto',
@@ -7577,7 +7588,7 @@ async function interactiveMode(initialState = null) {
             console.log(`AI instructions: yes`);
             console.log(`Output format:   Tagged replacements`);
             console.log(`Parsing:         skipped`);
-            console.log(`Reference-only:  none
+            console.log(`Reference-only:  ${referenceOnlyFiles.size === 0 ? 'none' : referenceOnlyFiles.size}
 `);
 
             await generateStruct([...selectedFiles], 'struct.txt', {
@@ -7585,7 +7596,7 @@ async function interactiveMode(initialState = null) {
                 userDemand: userDemand.trim(),
                 outputFormat: 'tagged',
                 parsedFiles: new Map(),
-                referenceOnlyFiles: new Set(),
+                referenceOnlyFiles,
             });
 
             // Update fixed "last" state (P flow - remember the prompt
@@ -7597,7 +7608,7 @@ async function interactiveMode(initialState = null) {
                 userDemand: userDemand.trim(),
                 outputFormat: 'tagged',
                 parsed: {},
-                referenceOnly: [],
+                referenceOnly: [...referenceOnlyFiles],
                 deepthinkInstruction: false,
                 deepthinkBudget: 4000,
                 deepthinkStrategy: 'auto',
