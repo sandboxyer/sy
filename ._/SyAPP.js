@@ -18227,6 +18227,8 @@ function levenshteinDistance(str1, str2) {
         let clipboard = null;
         let running = true, finished = false;
         let awaitingConfirm = false;
+        // Ctrl+Arrow hold-to-jump (15 columns per jump, accelerating)
+        const ctrlJump = { dir: null, last: 0, seen: 0, interval: 450 };
 
         const getCols = () => Math.max(20, stdout.columns || 80);
         const getRows = () => Math.max(5, stdout.rows || 24);
@@ -18399,6 +18401,29 @@ function levenshteinDistance(str1, str2) {
           // ---- Ctrl+C / Ctrl+D: exit without saving ----
           if (str === '\x03' || str === '\x04') {
             finish(null);
+            return;
+          }
+
+          // ---- Ctrl+Left / Ctrl+Right: jump 15 columns, starting slow and accelerating while held ----
+          if (/^(?:\x1b\[(?:1;)?5[CD])+$/.test(str)) {
+            const ctrlEvs = str.match(/\x1b\[(?:1;)?5[CD]/g) || [];
+            for (const ev of ctrlEvs) {
+              const dir = ev[ev.length - 1];
+              const nowT = Date.now();
+              if (ctrlJump.dir !== dir || nowT - ctrlJump.seen > 250) {
+                ctrlJump.dir = dir;
+                ctrlJump.interval = 450;
+                ctrlJump.last = 0;
+              }
+              ctrlJump.seen = nowT;
+              if (nowT - ctrlJump.last < ctrlJump.interval) continue;
+              ctrlJump.last = nowT;
+              ctrlJump.interval = Math.max(25, Math.floor(ctrlJump.interval * 0.7));
+              const lineLen = (lines[cursorRow] || '').length;
+              if (dir === 'C') cursorCol = Math.min(lineLen, cursorCol + 15);
+              else cursorCol = Math.max(0, cursorCol - 15);
+            }
+            drawScreen();
             return;
           }
 
