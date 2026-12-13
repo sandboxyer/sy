@@ -33513,8 +33513,10 @@ class SyncHostFunc extends SyAPP_Func {
 // --------------------------- EmbCliFunc / EmbsCliFunc Classes ---------------------------
 
 /**
- * Main func of `node SyAPP.js emb`.
- * Renders ONE this.Embs() manager (not a single this.Emb()).
+ * Main func of `node SyAPP.js emb [n]`.
+ *   • no number → ONE empty this.Embs() manager
+ *   • 0         → ONE single this.Emb() (no this.Embs() manager)
+ *   • n > 0     → ONE this.Embs() manager with n this.Emb() pre-created
  * @extends SyAPP_Func
  */
 class EmbCliFunc extends SyAPP_Func {
@@ -33523,15 +33525,32 @@ class EmbCliFunc extends SyAPP_Func {
       '__embcli__',
       async (props) => {
         const id = props.session.UniqueID;
+        const count = this._syappInstance?._userConfig?.embCliCount;
+        const single = count === 0;
 
-        // Open the manager's dropdown once, on first entry.
+        // Open the widget's dropdown once, on first entry.
         const openedKey = '__embcli_opened';
         if (!this.Storages.Get(id, openedKey)) {
           this.Storages.Set(id, openedKey, true);
-          this.Storages.Set(id, 'dropdown-embs_main_dd', { dropped: true });
+          this.Storages.Set(id, single ? 'dropdown-emb_main_mgmt' : 'dropdown-embs_main_dd', { dropped: true });
         }
 
-        await this.Embs(id, { name: 'main' });
+        if (single) {
+          await this.Emb(id, { name: 'main' });
+          return;
+        }
+
+        const embsConfig = { name: 'main' };
+        if (count > 0) {
+          // this.Embs() only reads `items` when it is first created, so
+          // later deletes / clones are not overwritten on refresh.
+          embsConfig.items = Array.from({ length: count }, (_, i) => ({
+            key: `e${i + 1}`,
+            label: `Emb ${i + 1}`
+          }));
+        }
+
+        await this.Embs(id, embsConfig);
       },
       { refreshMode: true }
     );
@@ -48053,7 +48072,11 @@ ${_vc.brightYellow('NOTES')}
     // --- `node SyAPP.js emb`  → ONE this.Embs() manager
     // --- `node SyAPP.js embs` → "＋ New" creates more and more this.Embs()
     if (arg1 === 'emb' || arg1 === 'embs') {
-      _bootApp(arg1 === 'emb' ? EmbCliFunc : EmbsCliFunc);
+      // Optional number, only for `emb`: `node SyAPP.js emb [0|1|2|...]`
+      const _embCliConfig = (arg1 === 'emb' && /^\d+$/.test(String(arg2 || '')))
+        ? { embCliCount: parseInt(arg2, 10) }
+        : {};
+      _bootApp(arg1 === 'emb' ? EmbCliFunc : EmbsCliFunc, _embCliConfig);
       return;
     }
 
