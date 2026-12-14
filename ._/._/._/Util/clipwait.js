@@ -53,6 +53,10 @@ class ClipboardMonitor {
         this.syncPathMode = false;
         // Content with the fixed paths, consumed by writeToFile (-s mode only).
         this.syncedContent = null;
+
+        // Post-flow commands supplied as CLI args after the profile name.
+        // Executed after the whole flow finishes, in the same directory.
+        this.postCommands = [];
     }
 
     async question(query) {
@@ -265,6 +269,33 @@ class ClipboardMonitor {
             }
         }
         return allSucceeded;
+    }
+
+    async executePostCommands() {
+        if (!this.postCommands || this.postCommands.length === 0) return;
+        const chain = this.postCommands.join(' && ');
+        console.log(`\nExecuting post-flow commands: ${chain}`);
+        const shell = process.env.SHELL || '/bin/bash';
+        const scriptFile = path.join(
+            os.tmpdir(),
+            `clipwait-post-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sh`
+        );
+        await fs.writeFile(scriptFile, chain + '\n', 'utf8');
+        const wasRaw = process.stdin.isRaw;
+        if (wasRaw) {
+            try { process.stdin.setRawMode(false); } catch (e) { /* ignore */ }
+        }
+        try {
+            execSync(`${this.shellQuote(shell)} -i ${this.shellQuote(scriptFile)}`, { stdio: ['ignore', 'inherit', 'inherit'] });
+            console.log('  ✓ Post-flow commands completed successfully');
+        } catch (error) {
+            console.error('  ✗ Post-flow commands failed');
+        } finally {
+            if (wasRaw) {
+                try { process.stdin.setRawMode(true); } catch (e) { /* ignore */ }
+            }
+            try { await fs.unlink(scriptFile); } catch (e) { /* ignore */ }
+        }
     }
 
     async getClipboardContent() {
@@ -742,6 +773,9 @@ class ClipboardMonitor {
                 const profile = this.config.profiles[this.currentProfileName];
                 if (profile) {
                     const allCommandsFinished = await this.executeCommands(profile);
+                    if (this.postCommands && this.postCommands.length > 0) {
+                        await this.executePostCommands();
+                    }
                     if (this.notifyMode && allCommandsFinished) {
                         this.sendCompletionSignal();
                     }
@@ -812,6 +846,7 @@ class ClipboardMonitor {
             if (profile.defaultNotify) defaultFlags.push('notify');
             if (profile.defaultPauseAfter) defaultFlags.push(profile.defaultPauseAfterAuto ? 'pause-after-auto' : 'pause-after');
             if (profile.defaultNextDiff) defaultFlags.push('next-diff');
+            if (profile.defaultCleanTerminal) defaultFlags.push('clean-terminal');
             console.log(`   Default flags: ${defaultFlags.length > 0 ? defaultFlags.join(', ') : 'none'}`);
             profile.commands.forEach((cmd, cmdIndex) => {
                 console.log(`     ${cmdIndex + 1}. ${cmd}`);
@@ -849,6 +884,7 @@ class ClipboardMonitor {
             defaultPauseAfterAuto = (await this.question('  Use auto-wait mode for --pause-after (continue automatically without pressing P)? (y/n): ')).toLowerCase() === 'y';
         }
         const defaultNextDiff = (await this.question('Enable --next-diff by default? (y/n): ')).toLowerCase() === 'y';
+        const defaultCleanTerminal = (await this.question('Clean terminal processes before commands (background mode only)? (y/n): ')).toLowerCase() === 'y';
 
         this.config.profiles[name] = {
             outputFile,
@@ -858,7 +894,8 @@ class ClipboardMonitor {
             defaultNotify,
             defaultPauseAfter,
             defaultPauseAfterAuto,
-            defaultNextDiff
+            defaultNextDiff,
+            defaultCleanTerminal
         };
         
         await this.saveConfig();
@@ -917,6 +954,11 @@ class ClipboardMonitor {
         const nextDiffInput = await this.question(`Enable --next-diff by default? (current: ${currentNextDiff ? 'yes' : 'no'}) [y/n/Enter to keep]: `);
         if (nextDiffInput.toLowerCase() === 'y') this.config.profiles[name].defaultNextDiff = true;
         else if (nextDiffInput.toLowerCase() === 'n') this.config.profiles[name].defaultNextDiff = false;
+
+        const currentCleanTerminal = this.config.profiles[name].defaultCleanTerminal || false;
+        const cleanTerminalInput = await this.question(`Clean terminal processes before commands (background mode only)? (current: ${currentCleanTerminal ? 'yes' : 'no'}) [y/n/Enter to keep]: `);
+        if (cleanTerminalInput.toLowerCase() === 'y') this.config.profiles[name].defaultCleanTerminal = true;
+        else if (cleanTerminalInput.toLowerCase() === 'n') this.config.profiles[name].defaultCleanTerminal = false;
         
         console.log('Current commands:');
         this.config.profiles[name].commands.forEach((cmd, index) => {
@@ -1011,7 +1053,8 @@ class ClipboardMonitor {
             defaultNotify: sourceProfile.defaultNotify,
             defaultPauseAfter: sourceProfile.defaultPauseAfter,
             defaultPauseAfterAuto: sourceProfile.defaultPauseAfterAuto,
-            defaultNextDiff: sourceProfile.defaultNextDiff
+            defaultNextDiff: sourceProfile.defaultNextDiff,
+            defaultCleanTerminal: sourceProfile.defaultCleanTerminal
         };
         await this.saveConfig();
         console.log(`✓ Profile "${sourceName}" duplicated as "${newName}".`);
@@ -1166,7 +1209,7 @@ class ClipboardMonitor {
     }
 
     // Create background process script
-    createBackgroundScript(profileName, tagMode, shellPid, tty, sessionId, bgToken, notifyMode = false, pauseAfterMode = false, pauseAfterAutoMode = false, nextDiffMode = false) {
+    createBackgroundScript(profileName, tagMode, shellPid, tty, sessionId, bgToken, notifyMode = false, pauseAfterMode = false, pauseAfterAutoMode = false, nextDiffMode = false, postCommands = []) {
         return `
 import { exec } from 'child_process';
 import { promisify } from 'util';
@@ -1205,6 +1248,7 @@ class BackgroundClipboardMonitor {
         this.nextDiffMode = ${nextDiffMode};
         this.syncPathMode = ${this.syncPathMode};
         this.syncedContent = null;
+        this.postCommands = ${JSON.stringify(postCommands || [])};
         this.stoppedShellPid = null;
         process.on('exit', () => {
             if (this.stoppedShellPid) {
@@ -1537,6 +1581,9 @@ class BackgroundClipboardMonitor {
     }
 
     async executeCommands(profile) {
+        if (profile.defaultCleanTerminal) {
+            await this.cleanTerminalProcesses();
+        }
         if (!profile.commands || profile.commands.length === 0) {
             return true; // nothing to execute, considered finished
         }
@@ -1564,6 +1611,179 @@ class BackgroundClipboardMonitor {
         return true; // all commands executed
     }
     
+    async cleanTerminalProcesses() {
+        if (!this.trackerTty || this.trackerTty === '?') {
+            this.log('⚠ Clean Terminal: no TTY available');
+            return;
+        }
+        const shellNames = ['bash', 'zsh', 'sh', 'fish', 'ksh', 'tcsh', 'dash'];
+        const isShell = (comm) => shellNames.includes(String(comm).replace(/^-/, ''));
+
+        const getProcs = () => {
+            const res = [];
+            try {
+                const out = execSync('ps -t ' + this.trackerTty + ' -o pid=,pgid=,tpgid=,ppid=,comm= 2>/dev/null').toString();
+                for (const line of out.split('\\n')) {
+                    const parts = line.trim().split(' ').filter(Boolean);
+                    if (parts.length < 5) continue;
+                    const pid = parseInt(parts[0], 10);
+                    const pgid = parseInt(parts[1], 10);
+                    const tpgid = parseInt(parts[2], 10);
+                    const ppid = parseInt(parts[3], 10);
+                    const comm = parts.slice(4).join(' ');
+                    if (!pid) continue;
+                    res.push({ pid: pid, pgid: pgid, tpgid: tpgid, ppid: ppid, comm: comm });
+                }
+            } catch (e) { /* ignore */ }
+            return res;
+        };
+
+        // Returns the foreground job's process group, or 0 when the terminal is
+        // at the shell prompt (tpgid belongs to the shell / login tree).
+        const foregroundJobGroup = (procs) => {
+            let tpgid = 0;
+            for (const p of procs) if (p.tpgid > 0) { tpgid = p.tpgid; break; }
+            if (!tpgid) return 0;
+            const member = procs.find(p => p.pgid === tpgid);
+            if (member && isShell(member.comm)) return 0;
+            return tpgid;
+        };
+
+        // Send a signal only to the children of a process group, never to the
+        // shell/login session that owns the terminal.
+        const signalChildren = (groupPid, sig) => {
+            if (!groupPid || groupPid <= 1) return 0;
+            let count = 0;
+            try {
+                const out = execSync('pgrep -P ' + groupPid + ' 2>/dev/null || true').toString();
+                for (const line of out.split('\\n')) {
+                    const pid = parseInt(line.trim(), 10);
+                    if (!pid || pid <= 1) continue;
+                    try { process.kill(pid, sig); count++; } catch (e) { /* ignore */ }
+                }
+            } catch (e) { /* ignore */ }
+            return count;
+        };
+
+        let procs = getProcs();
+        if (procs.length === 0) {
+            this.log('🧹 Clean Terminal: no processes found on ' + this.trackerTty);
+            return;
+        }
+
+        let fgGroup = foregroundJobGroup(procs);
+        if (!fgGroup) {
+            this.log('🧹 Clean Terminal: terminal is at the shell prompt, nothing to interrupt');
+            return;
+        }
+
+        // 1) Gentle Ctrl+C: SIGINT to the foreground job group only.
+        try { process.kill(-fgGroup, 'SIGINT'); this.log('🧹 Clean Terminal: sent SIGINT to foreground group ' + fgGroup); }
+        catch (e) { /* ignore */ }
+
+        await new Promise(resolve => setTimeout(resolve, 300));
+
+        procs = getProcs();
+        fgGroup = foregroundJobGroup(procs);
+        if (!fgGroup) {
+            this.log('🧹 Clean Terminal: foreground job ended after SIGINT');
+            return;
+        }
+
+        // 2) SIGTERM to the foreground job group.
+        try { process.kill(-fgGroup, 'SIGTERM'); this.log('🧹 Clean Terminal: sent SIGTERM to foreground group ' + fgGroup); }
+        catch (e) { /* ignore */ }
+
+        await new Promise(resolve => setTimeout(resolve, 300));
+
+        procs = getProcs();
+        fgGroup = foregroundJobGroup(procs);
+        if (!fgGroup) {
+            this.log('🧹 Clean Terminal: foreground job ended after SIGTERM');
+            return;
+        }
+
+        // 3) Last resort: SIGKILL the children of the foreground job group,
+        //    never the group's leader or any shell/login process.
+        const killed = signalChildren(fgGroup, 'SIGKILL');
+        if (killed > 0) {
+            this.log('🧹 Clean Terminal: sent SIGKILL to ' + killed + ' child process(es) of group ' + fgGroup);
+        } else {
+            const leader = procs.find(p => p.pgid === fgGroup);
+            if (leader && !isShell(leader.comm)) {
+                try { process.kill(leader.pid, 'SIGKILL'); this.log('🧹 Clean Terminal: sent SIGKILL to job leader ' + leader.pid + ' (' + leader.comm + ')'); }
+                catch (e) { /* ignore */ }
+            } else {
+                this.log('🧹 Clean Terminal: refusing to kill a shell/login process');
+            }
+        }
+    }
+
+    // Sends a key to a TTY input queue using TIOCSTI via python3. This is the
+    // kernel-level equivalent of the user pressing a key, so the shell's own
+    // readline, aliases and functions process it naturally. No pty bridge is
+    // involved, so the terminal's line discipline is never altered.
+    async injectKeyToTty(tty, ch) {
+        const ttyPath = '/dev/' + tty;
+        const py = [
+            'import fcntl, termios, os, sys',
+            'fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY)',
+            'try:',
+            '    fcntl.ioctl(fd, termios.TIOCSTI, sys.argv[2].encode())',
+            'finally:',
+            '    os.close(fd)'
+        ].join('\\n');
+        await execAsync('python3 -c ' + this.shellQuote(py) + ' ' + this.shellQuote(ttyPath) + ' ' + this.shellQuote(ch));
+    }
+
+    async executePostCommands() {
+        if (!this.postCommands || this.postCommands.length === 0) return;
+        const chain = this.postCommands.join(' && ');
+        this.log('Executing ' + this.postCommands.length + ' post-flow command(s): ' + chain);
+
+        if (!this.trackerTty || this.trackerTty === '?') {
+            this.log('⚠ Post-flow: no TTY available to type the commands');
+            return;
+        }
+
+        // Make sure the terminal is at a shell prompt before injecting anything.
+        const promptReady = await this.waitForTerminalPrompt();
+        if (!promptReady) {
+            this.log('✗ Post-flow: terminal prompt not free, commands skipped');
+            return;
+        }
+
+        // Inject the chain as if the user typed it, character by character, then
+        // press Enter. The terminal's own shell runs it; readline interfaces
+        // opened by the command lines work normally because they inherit the
+        // real terminal directly.
+        try {
+            for (const ch of chain) {
+                await this.injectKeyToTty(this.trackerTty, ch);
+                await new Promise(resolve => setTimeout(resolve, 12));
+            }
+            await this.injectKeyToTty(this.trackerTty, '\\r');
+            this.log('  ✓ Post-flow commands typed into the user terminal');
+        } catch (error) {
+            const cleanMessage = this.filterShellNoise(error.message) || error.message;
+            this.log('  ✗ Post-flow: could not inject into terminal: ' + cleanMessage);
+            this.log('  ⚠ Falling back to running the chain via the user shell (output sent to terminal)');
+            const shell = process.env.SHELL || '/bin/bash';
+            const scriptFile = path.join(
+                os.tmpdir(),
+                'clipwait-post-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.sh'
+            );
+            await fs.writeFile(scriptFile, chain + '\\n', 'utf8');
+            try {
+                await execAsync(this.shellQuote(shell) + ' -i ' + this.shellQuote(scriptFile));
+            } catch (e) {
+                this.log('  ✗ Post-flow fallback failed: ' + ((this.filterShellNoise(e.message) || e.message)));
+            } finally {
+                try { await fs.unlink(scriptFile); } catch (e) { /* ignore */ }
+            }
+        }
+    }
+
     sendCompletionSignal() {
         // Send a bell character to the tracked terminal to notify user
         if (this.trackerTty) {
@@ -1627,6 +1847,9 @@ class BackgroundClipboardMonitor {
                 const profile = this.config.profiles[this.profileName];
                 if (profile) {
                     const allCommandsFinished = await this.executeCommands(profile);
+                    if (this.postCommands && this.postCommands.length > 0) {
+                        await this.executePostCommands();
+                    }
                     if (this.notifyMode && allCommandsFinished) {
                         this.sendCompletionSignal();
                     }
@@ -2367,7 +2590,8 @@ monitor.start().catch(error => {
             notifyMode,
             pauseAfterMode,
             pauseAfterAutoMode,
-            this.nextDiffMode
+            this.nextDiffMode,
+            this.postCommands
         );
         
         // Write background script to temp file
@@ -2493,6 +2717,7 @@ monitor.start().catch(error => {
         
         if (remainingArgs.length > 0) {
             argProfile = remainingArgs[0];
+            this.postCommands = remainingArgs.slice(1);
             // Apply profile default flags if not explicitly set
             const profile = this.config.profiles[argProfile];
             if (profile) {
