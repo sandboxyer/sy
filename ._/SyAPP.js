@@ -25578,7 +25578,15 @@ class ${cls} extends SyAPP.Func() {
         try { sin.removeAllListeners('keypress') } catch (_) {}
         try { sin.setRawMode(true) } catch (_) {}
         try { sin.resume() } catch (_) {}
-        try { sout.write('\x1b[?1000h\x1b[?1006h\x1b[2J') } catch (_) {}
+        let mouseOn = false
+        try { sout.write('\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[2J') } catch (_) {}
+
+        const syncMouse = () => {
+          const want = !!(H.pty && H.mouse)
+          if (want === mouseOn) return
+          mouseOn = want
+          try { sout.write(want ? '\x1b[?1000h\x1b[?1006h' : '\x1b[?1000l\x1b[?1006l') } catch (_) {}
+        }
 
         let done = false
         let pending = ''
@@ -25665,6 +25673,7 @@ class ${cls} extends SyAPP.Func() {
         }
         const render = (force) => {
           if (done) return
+          syncMouse()
           const f = frame()
           const n = clientsN()
           const now = Date.now()
@@ -25691,7 +25700,7 @@ class ${cls} extends SyAPP.Func() {
           try { sin.removeListener('data', onData) } catch (_) {}
           try { sout.removeListener('resize', onResize) } catch (_) {}
           H.inTerm = false
-          try { sout.write('\x1b[?25h\x1b[2J\x1b[H') } catch (_) {}
+          try { sout.write('\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[2J\x1b[H') } catch (_) {}
           try { if (!wasRaw) sin.setRawMode(false) } catch (_) {}
           resolve()
         }
@@ -35560,6 +35569,13 @@ this.HUD = (userConfig.headless === true) ? new HeadlessHUD() : new TerminalHUD(
         // boundaries (rare, but possible).
         let pathMarkerBuffer = '';
 
+        // Mirrors whether the REMOTE currently wants mouse tracking. When the
+        // remote turned it off (e.g. a ReadLine terminal), the local redraws
+        // below must NOT turn it back on, otherwise the terminal's own paste
+        // (right-click menu / Shift+Insert / Ctrl+Shift+V) would stop working.
+        let remoteMouse = true;
+        const mouseOnSeq = () => (remoteMouse ? '\x1b[?1000h\x1b[?1006h' : '');
+
         // NEW: extract `\x1b]7000;<base64-json>\x07` path-update markers
         // from a chunk and return the cleaned text + parsed paths.
         const extractPathMarkers = (text) => {
@@ -35678,7 +35694,7 @@ this.HUD = (userConfig.headless === true) ? new HeadlessHUD() : new TerminalHUD(
             }
 
             const padded = line + ' '.repeat(Math.max(0, cols - line.length));
-            stdout.write(`\x1b[?1000h\x1b[?1006h\x1b7\x1b[${treeRow};1H\x1b[36m${padded}\x1b[0m\x1b8`);
+            stdout.write(`${mouseOnSeq()}\x1b7\x1b[${treeRow};1H\x1b[36m${padded}\x1b[0m\x1b8`);
           } catch (_) {}
         };
 
@@ -35739,7 +35755,7 @@ this.HUD = (userConfig.headless === true) ? new HeadlessHUD() : new TerminalHUD(
             // rendering; without this, the clickable area would
             // silently disappear whenever the remote flipped mouse
             // off — leaving the user without a way to click back.
-            stdout.write(`\x1b[?1000h\x1b[?1006h\x1b7\x1b[${rows};1H\x1b[7m${padded}\x1b[0m\x1b8`);
+            stdout.write(`${mouseOnSeq()}\x1b7\x1b[${rows};1H\x1b[7m${padded}\x1b[0m\x1b8`);
           } catch (_) {}
         };
 
@@ -35860,7 +35876,16 @@ this.HUD = (userConfig.headless === true) ? new HeadlessHUD() : new TerminalHUD(
                   } catch (_) {}
                 }
 
-                if (cleaned) stdout.write(cleaned);
+                if (cleaned) {
+                  try {
+                    const mRe = /\x1b\[\?([0-9;]+)([hl])/g;
+                    let mm;
+                    while ((mm = mRe.exec(cleaned)) !== null) {
+                      if (mm[1].split(';').indexOf('1000') >= 0) remoteMouse = (mm[2] === 'h');
+                    }
+                  } catch (_) {}
+                  stdout.write(cleaned);
+                }
                 drawReturnHint();
                 drawPathTree();
               } catch (_) {}
