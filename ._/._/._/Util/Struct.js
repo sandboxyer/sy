@@ -1359,7 +1359,7 @@ async function generateStruct(filePaths, outputFileName = 'struct.txt', options 
         deepthinkCustomStrategy = '',    // NEW: free-text strategy when deepthinkStrategy === 'custom'
         splitEnabled = false,            // NEW: split struct into multiple parts
         splitMode = 'tokens',            // NEW: 'tokens' | 'parts'
-        splitTokensPerPart = 20000,      // NEW: token budget per part (when splitMode='tokens')
+        splitTokensPerPart = 27000,      // NEW: token budget per part (when splitMode='tokens')
         splitPartsCount = 5,             // NEW: number of parts (when splitMode='parts')
     } = options;
 
@@ -1793,7 +1793,7 @@ async function loadState(saveName) {
                 deepthinkCustomStrategy: typeof parsed.deepthinkCustomStrategy === 'string' ? parsed.deepthinkCustomStrategy : '',
                 splitEnabled: !!parsed.splitEnabled,
                 splitMode: typeof parsed.splitMode === 'string' ? parsed.splitMode : 'tokens',
-                splitTokensPerPart: Number.isFinite(parsed.splitTokensPerPart) ? parsed.splitTokensPerPart : 20000,
+                splitTokensPerPart: Number.isFinite(parsed.splitTokensPerPart) ? parsed.splitTokensPerPart : 27000,
                 splitPartsCount: Number.isFinite(parsed.splitPartsCount) ? parsed.splitPartsCount : 5,
             };
         }
@@ -1820,7 +1820,7 @@ async function loadState(saveName) {
         deepthinkCustomStrategy: '',
         splitEnabled: false,
         splitMode: 'tokens',
-        splitTokensPerPart: 20000,
+        splitTokensPerPart: 27000,
         splitPartsCount: 5,
     };
 }
@@ -1922,7 +1922,7 @@ async function regenerateFromState(state) {
         deepthinkCustomStrategy = '',
         splitEnabled = false,
         splitMode = 'tokens',
-        splitTokensPerPart = 20000,
+        splitTokensPerPart = 27000,
         splitPartsCount = 5,
     } = state;
 
@@ -3333,7 +3333,7 @@ async function interactiveMode(initialState = null) {
     let flowDeepthinkCustomStrategy = '';
     let flowSplitEnabled = !!structDefaultSplit;
     let flowSplitMode = structDefaultSplit ? structDefaultSplit.splitMode : 'tokens';
-    let flowSplitTokensPerPart = structDefaultSplit ? structDefaultSplit.splitTokensPerPart : 30000;
+    let flowSplitTokensPerPart = structDefaultSplit ? structDefaultSplit.splitTokensPerPart : 27000;
     let flowSplitPartsCount = structDefaultSplit ? structDefaultSplit.splitPartsCount : 5;
     let flowSaveName = '';
 
@@ -3381,7 +3381,7 @@ async function interactiveMode(initialState = null) {
             deepthinkCustomStrategy: '',
             splitEnabled: false,
             splitMode: 'tokens',
-            splitTokensPerPart: 30000,
+            splitTokensPerPart: 27000,
             splitPartsCount: 5,
             context: 'browser',
         };
@@ -3799,7 +3799,7 @@ async function interactiveMode(initialState = null) {
         let deepthinkCustomStrategy = ''; // string (only used when strategy === 'custom')
         let splitEnabled = !!structDefaultSplit;  // bool (default: OFF, ON when re-opened from struct_parts/)
         let splitMode = structDefaultSplit ? structDefaultSplit.splitMode : 'tokens';         // 'tokens' | 'parts' (default: tokens)
-        let splitTokensPerPart = structDefaultSplit ? structDefaultSplit.splitTokensPerPart : 30000;   // int (default: 30000 tokens per part)
+        let splitTokensPerPart = structDefaultSplit ? structDefaultSplit.splitTokensPerPart : 27000;   // int (default: 27000 tokens per part)
         let splitPartsCount = structDefaultSplit ? structDefaultSplit.splitPartsCount : 5;          // int (default: 5 parts, only used when splitMode='parts')
         let saveName = '';                // string
 
@@ -4197,7 +4197,7 @@ async function interactiveMode(initialState = null) {
             } else if (currentRow === ROW.SPLIT_TOKENS) {
                 const est = estimatedStructTokens();
                 const parts = Math.max(1, Math.ceil(est / Math.max(1, splitTokensPerPart)));
-                console.log(`\n  ${BOLD}Target tokens per part${RESET} (default 30000). The last part may be`);
+                console.log(`\n  ${BOLD}Target tokens per part${RESET} (default 27000). The last part may be`);
                 console.log(`  smaller if the content finishes before the quota.`);
                 console.log(`  ${MAGENTA}Live estimate:${RESET} ~${parts} part(s) @ ~${formatNumber(splitTokensPerPart)} tokens each`);
                 console.log(`  ${MAGENTA}(actual count may vary slightly - it uses real FILE boundaries)${RESET}`);
@@ -4578,7 +4578,7 @@ async function interactiveMode(initialState = null) {
                     if (!splitEnabled) {
                         // Reset split sub-state when disabled.
                         splitMode = 'tokens';
-                        splitTokensPerPart = 30000;
+                        splitTokensPerPart = 27000;
                         splitPartsCount = 5;
                     }
 
@@ -5044,7 +5044,7 @@ async function interactiveMode(initialState = null) {
                         deepthinkCustomStrategy: '',
                         splitEnabled: false,
                         splitMode: 'tokens',
-                        splitTokensPerPart: 20000,
+                        splitTokensPerPart: 27000,
                         splitPartsCount: 5,
                     });
 
@@ -5136,7 +5136,7 @@ async function interactiveMode(initialState = null) {
                         deepthinkCustomStrategy: '',
                         splitEnabled: false,
                         splitMode: 'tokens',
-                        splitTokensPerPart: 20000,
+                        splitTokensPerPart: 27000,
                         splitPartsCount: 5,
                         promptFlow: {
                             enabled: true,
@@ -5307,7 +5307,7 @@ async function interactiveMode(initialState = null) {
         let deepthinkCustomStrategy = '';
         let splitEnabled = !!structDefaultSplit;
         let splitMode = structDefaultSplit ? structDefaultSplit.splitMode : 'tokens';
-        let splitTokensPerPart = structDefaultSplit ? structDefaultSplit.splitTokensPerPart : 30000;
+        let splitTokensPerPart = structDefaultSplit ? structDefaultSplit.splitTokensPerPart : 27000;
         let splitPartsCount = structDefaultSplit ? structDefaultSplit.splitPartsCount : 5;
 
         // Restore from a resumed in-progress flow-view state (`-r`).
@@ -5361,7 +5361,7 @@ async function interactiveMode(initialState = null) {
         let focusedRow = 'prompt';
         // Restore the focused row when resuming from an in-progress flow view.
         if (resumeState && typeof resumeState.focusedRow === 'string') {
-            const validFlowRows = ['prompt', 'ai', 'format', 'deepthink', 'split', 'parse', 'parse-files', 'ref', 'ref-files', 'files', 'generate'];
+            const validFlowRows = ['prompt', 'ai', 'format', 'deepthink', 'split', 'split-mode', 'split-tokens', 'split-parts', 'parse', 'parse-files', 'ref', 'ref-files', 'files', 'generate'];
             if (validFlowRows.includes(resumeState.focusedRow)) {
                 focusedRow = resumeState.focusedRow;
             }
@@ -5444,6 +5444,11 @@ async function interactiveMode(initialState = null) {
         // ------------------------------------------------------------
         const getRowsList = () => {
             const rows = ['prompt', 'ai', 'format', 'deepthink', 'split'];
+            if (splitEnabled) {
+                rows.push('split-mode');
+                if (splitMode === 'tokens') rows.push('split-tokens');
+                else rows.push('split-parts');
+            }
             if (jsFiles.length > 0) {
                 rows.push('parse');
                 if (parseChoice === 'yes') rows.push('parse-files');
@@ -5462,6 +5467,9 @@ async function interactiveMode(initialState = null) {
                 case 'format':      return 'Output format';
                 case 'deepthink':   return 'Deep-thinking <thinking> block';
                 case 'split':       return 'Split struct into multiple parts';
+                case 'split-mode':  return '  Split mode';
+                case 'split-tokens': return '  Tokens per part';
+                case 'split-parts': return '  Number of parts';
                 case 'parse':       return 'Parse JS files with CodeParser';
                 case 'parse-files': return '  Which files to parse';
                 case 'ref':         return 'Mark files as reference-only';
@@ -5493,6 +5501,18 @@ async function interactiveMode(initialState = null) {
                     if (!splitEnabled) return 'no';
                     if (splitMode === 'tokens') return `yes  (${formatNumber(splitTokensPerPart)} tokens/part)`;
                     return `yes  (${splitPartsCount} part(s))`;
+                case 'split-mode':
+                    return splitMode === 'parts' ? 'By number of parts' : 'By tokens per part';
+                case 'split-tokens': {
+                    const est = totalTokens + 5000;
+                    const parts = Math.max(1, Math.ceil(est / Math.max(1, splitTokensPerPart)));
+                    return `${formatNumber(splitTokensPerPart)} tok/part  (~${parts} part${parts === 1 ? '' : 's'})`;
+                }
+                case 'split-parts': {
+                    const est = totalTokens + 5000;
+                    const perPart = Math.max(1, Math.ceil(est / Math.max(1, splitPartsCount)));
+                    return `${splitPartsCount} part${splitPartsCount === 1 ? '' : 's'}  (~${formatNumber(perPart)} tok each)`;
+                }
                 case 'parse':
                     if (jsFiles.length === 0) return '(no JS files selected)';
                     return parseChoice === 'yes' ? 'yes' : 'no';
@@ -5644,6 +5664,9 @@ async function interactiveMode(initialState = null) {
                 else if (row === 'format') bullet = '·';
                 else if (row === 'deepthink') bullet = deepthinkInstruction ? '✔' : '·';
                 else if (row === 'split') bullet = splitEnabled ? '✔' : '·';
+                else if (row === 'split-mode') bullet = '·';
+                else if (row === 'split-tokens') bullet = '·';
+                else if (row === 'split-parts') bullet = '·';
                 else if (row === 'parse') bullet = parseChoice === 'yes' ? '✔' : '·';
                 else if (row === 'parse-files') bullet = '·';
                 else if (row === 'ref') bullet = refChoice === 'yes' ? '✔' : '·';
@@ -6334,9 +6357,55 @@ async function interactiveMode(initialState = null) {
                         splitEnabled = !splitEnabled;
                         if (!splitEnabled) {
                             splitMode = 'tokens';
-                            splitTokensPerPart = 30000;
+                            splitTokensPerPart = 27000;
                             splitPartsCount = 5;
                         }
+                        renderFlowConfig();
+                        return;
+                    }
+
+                    if (focusedRow === 'split-mode') {
+                        splitMode = splitMode === 'parts' ? 'tokens' : 'parts';
+                        renderFlowConfig();
+                        return;
+                    }
+
+                    if (focusedRow === 'split-tokens') {
+                        process.stdin.removeListener('data', onFlowKey);
+                        process.stdin.setRawMode(false);
+                        const ans = await askQuestion(`Tokens per part (current ${formatNumber(splitTokensPerPart)}, empty to keep):`);
+                        if (ans && ans.trim() !== '') {
+                            const parsed = parseCustomTokenBudget(ans.trim());
+                            if (parsed !== null) {
+                                splitTokensPerPart = parsed;
+                            } else {
+                                console.log(`${RED}Invalid value - keeping ${formatNumber(splitTokensPerPart)}.${RESET}`);
+                                await askQuestion('Press Enter to return...');
+                            }
+                        }
+                        process.stdin.setRawMode(true);
+                        process.stdin.resume();
+                        process.stdin.on('data', onFlowKey);
+                        renderFlowConfig();
+                        return;
+                    }
+
+                    if (focusedRow === 'split-parts') {
+                        process.stdin.removeListener('data', onFlowKey);
+                        process.stdin.setRawMode(false);
+                        const ans = await askQuestion(`Number of parts (current ${splitPartsCount}, empty to keep):`);
+                        if (ans && ans.trim() !== '') {
+                            const parsed = parseCustomTokenBudget(ans.trim());
+                            if (parsed !== null) {
+                                splitPartsCount = parsed;
+                            } else {
+                                console.log(`${RED}Invalid value - keeping ${splitPartsCount}.${RESET}`);
+                                await askQuestion('Press Enter to return...');
+                            }
+                        }
+                        process.stdin.setRawMode(true);
+                        process.stdin.resume();
+                        process.stdin.on('data', onFlowKey);
                         renderFlowConfig();
                         return;
                     }
@@ -7512,7 +7581,7 @@ async function interactiveMode(initialState = null) {
                 deepthinkCustomStrategy: '',
                 splitEnabled: false,
                 splitMode: 'tokens',
-                splitTokensPerPart: 20000,
+                splitTokensPerPart: 27000,
                 splitPartsCount: 5,
             });
 
@@ -7615,7 +7684,7 @@ async function interactiveMode(initialState = null) {
                 deepthinkCustomStrategy: '',
                 splitEnabled: false,
                 splitMode: 'tokens',
-                splitTokensPerPart: 20000,
+                splitTokensPerPart: 27000,
                 splitPartsCount: 5,
                 promptFlow: {
                     enabled: true,
@@ -7868,7 +7937,7 @@ async function interactiveMode(initialState = null) {
             deepthinkCustomStrategy: '',
             splitEnabled: false,
             splitMode: 'tokens',
-            splitTokensPerPart: 20000,
+            splitTokensPerPart: 27000,
             splitPartsCount: 5,
             promptFlow: {
                 enabled: true,
@@ -8096,7 +8165,7 @@ async function extractStateFromStruct(structFilePath) {
         deepthinkCustomStrategy: '',
         splitEnabled: false,
         splitMode: 'tokens',
-        splitTokensPerPart: 20000,
+        splitTokensPerPart: 27000,
         splitPartsCount: 5,
     };
 
@@ -8135,7 +8204,7 @@ async function extractStateFromStruct(structFilePath) {
 //  Purely additive: this does NOT touch the interactive flow,
 //  the wizard, the generate flow, or any save/load behavior.
 // ============================================================
-async function splitStructFile(structFilePath, tokensPerPart = 30000) {
+async function splitStructFile(structFilePath, tokensPerPart = 27000) {
     let content;
 
     try {
@@ -8380,7 +8449,7 @@ async function buildMergedPartsState(merged, stats, partsCount, singleMode) {
     } else {
         const tokens = (partsCount > 1 && stats && stats.partTokens && stats.partTokens.length > 0)
             ? Math.max(...stats.partTokens)
-            : 30000;
+            : 27000;
         state.splitEnabled = true;
         state.splitMode = 'tokens';
         state.splitTokensPerPart = Math.max(1, tokens);
@@ -8398,6 +8467,30 @@ async function main() {
     const args = process.argv.slice(2);
 
     if (args.length > 0) {
+        // `node Struct.js --token <file>` (aliases: -t, --t, -token) ->
+        // print the estimated token count for one file.
+        if (args[0] === '--token' || args[0] === '-t' || args[0] === '--t' || args[0] === '-token') {
+            if (args.length < 2) {
+                console.error('Usage: node Struct.js --token <file>');
+                console.error('   or: node Struct.js -t <file>');
+                process.exit(1);
+            }
+            const tokenFilePath = args[1];
+            let tokenFileExists = true;
+            try {
+                await fs.access(tokenFilePath);
+            } catch {
+                tokenFileExists = false;
+            }
+            if (!tokenFileExists) {
+                console.error(`File not found: ${tokenFilePath}`);
+                process.exit(1);
+            }
+            const tokenCount = await getFileTokenCount(tokenFilePath);
+            console.log(`${formatNumber(tokenCount)} tokens  (${tokenFilePath})`);
+            return;
+        }
+
         // `node Struct.js <struct_parts_dir> [--single] [--file [out]]` ->
         // merge the parts written by `split` back into one struct.
         //   (default)  return to the prompt / customize flow; finishing
@@ -8493,7 +8586,7 @@ async function main() {
         // Parts are written to ./struct_parts/struct_part_N.txt.
         // Additive: does NOT touch the save/load flow below.
         if (args[0] === 'split') {
-            let tokensPerPart = 30000;
+            let tokensPerPart = 27000;
             let structFileArg = null;
 
             if (args.length === 2) {
