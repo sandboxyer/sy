@@ -27,6 +27,11 @@ const LE_CLEANUP_HOOK = path.join(LE_HOOK_DIR, 'cleanup-hook.cjs')
 const LE_LIVE         = '/etc/letsencrypt/live'
 const LE_INTERVAL_MS  = 12 * 60 * 60 * 1000
 
+// Global (per-machine) persistence for the GoDaddy API token and the
+// Let's Encrypt contact email, so the user only has to enter them once.
+const DM_GLOBAL_DIR   = path.join(os.homedir(), '.sypm', 'domainmanager')
+const DM_GLOBAL_FILE  = path.join(DM_GLOBAL_DIR, 'config.json')
+
 /**
  * Small promise wrapper around node:https so we don't depend on global fetch.
  * Returns { ok, status, data }.
@@ -118,9 +123,46 @@ class GoDaddyManager extends SyAPP.Func() {
   }
 
   // ------------------------------------------------------------------
+  // Global (per-machine) config helpers — persist the GoDaddy token and
+  // the Let's Encrypt contact email so the user never has to re-enter
+  // them per session.
+  // ------------------------------------------------------------------
+  _dmLoadGlobal() {
+    try {
+      if (fs.existsSync(DM_GLOBAL_FILE)) {
+        const raw = fs.readFileSync(DM_GLOBAL_FILE, 'utf8')
+        const data = JSON.parse(raw)
+        if (data && typeof data === 'object') return data
+      }
+    } catch (_) {}
+    return {}
+  }
+
+  _dmSaveGlobal(patch) {
+    try {
+      if (!fs.existsSync(DM_GLOBAL_DIR)) fs.mkdirSync(DM_GLOBAL_DIR, { recursive: true })
+      const merged = { ...this._dmLoadGlobal(), ...(patch || {}) }
+      fs.writeFileSync(DM_GLOBAL_FILE, JSON.stringify(merged, null, 2), 'utf8')
+      return true
+    } catch (_) { return false }
+  }
+
+  // ------------------------------------------------------------------
   // State helpers
   // ------------------------------------------------------------------
-  _token(id)    { return this.Storages.Get(id, 'godaddy_token') || '' }
+  _token(id) {
+    const sess = this.Storages.Get(id, 'godaddy_token')
+    if (sess) return sess
+    const g = this._dmLoadGlobal()
+    const t = g.token || ''
+    if (t) this.Storages.Set(id, 'godaddy_token', t)
+    return t
+  }
+  _setToken(id, v) {
+    const val = String(v == null ? '' : v)
+    this.Storages.Set(id, 'godaddy_token', val)
+    this._dmSaveGlobal({ token: val })
+  }
   _page(id)     { return this.Storages.Get(id, 'gd_page') || 'main' }
   _domain(id)   { return this.Storages.Get(id, 'gd_domain') || '' }
   _recordId(id) { return this.Storages.Get(id, 'gd_recordId') || '' }
@@ -156,8 +198,19 @@ class GoDaddyManager extends SyAPP.Func() {
     try { return fs.existsSync(this._leCertPath(domain)) } catch (_) { return false }
   }
 
-  _leEmail(id)          { return this.Storages.Get(id, 'le_email') || '' }
-  _setEmail(id, e)      { this.Storages.Set(id, 'le_email', String(e || '')) }
+  _leEmail(id) {
+    const sess = this.Storages.Get(id, 'le_email')
+    if (sess) return sess
+    const g = this._dmLoadGlobal()
+    const e = g.email || ''
+    if (e) this.Storages.Set(id, 'le_email', e)
+    return e
+  }
+  _setEmail(id, e) {
+    const val = String(e == null ? '' : e)
+    this.Storages.Set(id, 'le_email', val)
+    this._dmSaveGlobal({ email: val })
+  }
   _leAutoRenew(id)      { return this.Storages.Get(id, 'le_auto_renew') === true }
   _setAutoRenew(id, v)  { this.Storages.Set(id, 'le_auto_renew', !!v) }
   _leStatus(id, domain) { return this.Storages.Get(id, 'le_status_' + domain) || null }
@@ -432,7 +485,9 @@ class GoDaddyManager extends SyAPP.Func() {
     if (!zone) throw new Error('no GoDaddy zone found for ' + domain)
 
     const label = domain === zone ? '@' : domain.slice(0, -(zone.length + 1))
-    const names = [label, label === '@' ? 'www' : 'www.' + label]
+    // Apex (@) → add both apex and www (unchanged behaviour).
+    // Subdomain   → add only the subdomain's own A record.
+    const names = label === '@' ? [label, 'www'] : [label]
 
     const list = await godaddyRequest('GET', `/zones/${encodeURIComponent(zone)}/dns-records?pageSize=100&totalRequired=true`, token)
     if (!list.ok) throw new Error('could not list DNS records (' + list.status + ')')
@@ -690,31 +745,100 @@ class GoDaddyManager extends SyAPP.Func() {
     }
 
     // -- Let's Encrypt: generate certificate for a domain --
+    // Progress is shown inline on the current page (Domains/Records/Certs)
+    // via the per-domain status. We no longer navigate to the Certs page.
+    // If the Let's Encrypt email is not yet configured, the process does
+    // not start (the user is told to configure it on the Certs page).
     if (p.gd_le_gen) {
       const domain = p.gd_le_gen
       delete p.gd_le_gen
-      this._setStatus(id, domain, { status: 'generating', startedAt: Date.now() })
-      this._go(id, 'certs')
-      const self = this
-      setImmediate(async () => {
-        try {
-          await self._leGenerateCert(id, domain)
-          let dnsMsg = null
+      const curSt = this._leStatus(id, domain)
+      if (curSt && curSt.status === 'generating') {
+        this.Alert(id, `⏳ Already generating for ${domain}`, { duration: 2000 })
+      } else if (!this._leEmail(id)) {
+        this.Alert(id, '❌ Set the LE email first (open the Certs page)', { duration: 4000 })
+      } else {
+        this._setStatus(id, domain, { status: 'generating', startedAt: Date.now() })
+        const self = this
+        setImmediate(async () => {
           try {
-            dnsMsg = await self._leSetupARecords(id, domain)
-          } catch (dnsErr) {
-            dnsMsg = 'DNS A records failed: ' + dnsErr.message
+            await self._leGenerateCert(id, domain)
+            let dnsMsg = null
+            try {
+              dnsMsg = await self._leSetupARecords(id, domain)
+            } catch (dnsErr) {
+              dnsMsg = 'DNS A records failed: ' + dnsErr.message
+            }
+            self.Storages.Delete(id, 'gd_records_cache_' + domain)
+            self._setStatus(id, domain, { status: 'ok', finishedAt: Date.now(), dns: dnsMsg })
+          } catch (e) {
+            self._setStatus(id, domain, { status: 'error', finishedAt: Date.now(), error: e.message })
           }
-          self.Storages.Delete(id, 'gd_records_cache_' + domain)
-          self._setStatus(id, domain, { status: 'ok', finishedAt: Date.now(), dns: dnsMsg })
-        } catch (e) {
-          self._setStatus(id, domain, { status: 'error', finishedAt: Date.now(), error: e.message })
+          setTimeout(() => {
+            try { self._syappInstance.LoadScreen(self.Name, {}).catch(() => {}) } catch (_) {}
+          }, 300)
+        })
+        this.Alert(id, `⏳ Generating certificate for ${domain}...`, { duration: 3000 })
+      }
+    }
+
+    // -- Let's Encrypt: open / close the per-domain subdomain panel --
+    if (p.gd_sub_open !== undefined) {
+      const d = p.gd_sub_open
+      delete p.gd_sub_open
+      this.Storages.Set(id, 'gd_sub_domain', d)
+      this.Storages.Delete(id, 'field_gd_sub_name')
+    }
+    if (p.gd_sub_close) {
+      delete p.gd_sub_close
+      this.Storages.Delete(id, 'gd_sub_domain')
+      this.Storages.Delete(id, 'field_gd_sub_name')
+    }
+
+    // -- Let's Encrypt: generate certificate for a subdomain --
+    // Same flow as apex: certbot + auto A-record. The A-record is only
+    // added for the subdomain itself (see _leSetupARecords).
+    if (p.gd_le_gen_sub) {
+      const parentDomain = p.gd_le_gen_sub
+      delete p.gd_le_gen_sub
+      const raw = String(this.Storages.Get(id, 'field_gd_sub_name') || '')
+        .trim()
+        .replace(/^\.+|\.+$/g, '')
+      const fullDomain = raw
+        ? (raw.includes('.') ? raw : `${raw}.${parentDomain}`)
+        : ''
+      if (!fullDomain) {
+        this.Alert(id, '❌ Type a subdomain first', { duration: 3000 })
+      } else {
+        const curSt = this._leStatus(id, fullDomain)
+        if (curSt && curSt.status === 'generating') {
+          this.Alert(id, `⏳ Already generating for ${fullDomain}`, { duration: 2000 })
+        } else if (!this._leEmail(id)) {
+          this.Alert(id, '❌ Set the LE email first (open the Certs page)', { duration: 4000 })
+        } else {
+          this._setStatus(id, fullDomain, { status: 'generating', startedAt: Date.now() })
+          const self = this
+          setImmediate(async () => {
+            try {
+              await self._leGenerateCert(id, fullDomain)
+              let dnsMsg = null
+              try {
+                dnsMsg = await self._leSetupARecords(id, fullDomain)
+              } catch (dnsErr) {
+                dnsMsg = 'DNS A records failed: ' + dnsErr.message
+              }
+              self.Storages.Delete(id, 'gd_records_cache_' + parentDomain)
+              self._setStatus(id, fullDomain, { status: 'ok', finishedAt: Date.now(), dns: dnsMsg })
+            } catch (e) {
+              self._setStatus(id, fullDomain, { status: 'error', finishedAt: Date.now(), error: e.message })
+            }
+            setTimeout(() => {
+              try { self._syappInstance.LoadScreen(self.Name, {}).catch(() => {}) } catch (_) {}
+            }, 300)
+          })
+          this.Alert(id, `⏳ Generating certificate for ${fullDomain}...`, { duration: 3000 })
         }
-        setTimeout(() => {
-          try { self._syappInstance.LoadScreen(self.Name, {}).catch(() => {}) } catch (_) {}
-        }, 300)
-      })
-      this.Alert(id, `⏳ Generating certificate for ${domain}...`, { duration: 3000 })
+      }
     }
 
     // -- Let's Encrypt: delete a domain's certificate --
@@ -749,7 +873,7 @@ class GoDaddyManager extends SyAPP.Func() {
     this.Field(id, 'godaddy_token', {
       label: 'Token',
       initialValue: existing,
-      onChange: (v) => this.Storages.Set(id, 'godaddy_token', v)
+      onChange: (v) => this._setToken(id, v)
     })
     this.Text(id, ' ')
     this.Buttons(id, [
@@ -889,16 +1013,65 @@ class GoDaddyManager extends SyAPP.Func() {
                       : d.status === 'EXPIRED' ? '🔴' : '🟡'
         const expires = d.expiresAt ? new Date(d.expiresAt).toISOString().slice(0, 10) : '?'
         const hasCert = this._leHasCert(d.domain)
+        const st      = this._leStatus(id, d.domain)
+
+        // Inline status for the apex certificate (no navigation to Certs page).
+        let apexLabel
+        if (st && st.status === 'generating') apexLabel = '⏳ Generating...'
+        else if (st && st.status === 'error') {
+          const e = String(st.error || '').replace(/\s+/g, ' ').slice(0, 22)
+          apexLabel = `❌ Cert · ${e}`
+        } else if (st && st.status === 'ok') apexLabel = '✅ Cert OK'
+        else apexLabel = hasCert ? '🔒 Cert ✓' : '🔒 Cert'
+
         this.Buttons(id, [
           {
             name: `${status} ${d.domain}  (exp ${expires})`,
             props: { gd_open_domain: d.domain }
           },
           {
-            name: hasCert ? '🔒 Cert ✓' : '🔒 Cert',
+            name: apexLabel,
             props: { gd_le_gen: d.domain }
+          },
+          {
+            name: '＋ Sub',
+            props: { gd_sub_open: d.domain }
           }
         ])
+
+        // Per-domain subdomain panel — only rendered for the currently
+        // open domain. Same behaviour as apex cert generation: certbot
+        // + auto A record.
+        if (this.Storages.Get(id, 'gd_sub_domain') === d.domain) {
+          const sub = this.Storages.Get(id, 'field_gd_sub_name') || ''
+          this.Field(id, 'gd_sub_name', {
+            label: `subdomain for ${d.domain}`,
+            initialValue: sub,
+            maxWidth: 40
+          })
+
+          const trimmed = String(sub).trim().replace(/^\.+|\.+$/g, '')
+          const fullDomain = trimmed
+            ? (trimmed.includes('.') ? trimmed : `${trimmed}.${d.domain}`)
+            : ''
+          const subSt  = fullDomain ? this._leStatus(id, fullDomain) : null
+          const subHas = fullDomain ? this._leHasCert(fullDomain) : false
+
+          let subLabel
+          if (!fullDomain) subLabel = '🔒 Generate Sub Cert'
+          else if (subSt && subSt.status === 'generating') subLabel = `⏳ Generating ${fullDomain}...`
+          else if (subSt && subSt.status === 'error') {
+            const e = String(subSt.error || '').replace(/\s+/g, ' ').slice(0, 30)
+            subLabel = `❌ ${fullDomain} · ${e}`
+          } else if (subSt && subSt.status === 'ok') subLabel = `✅ ${fullDomain} OK`
+          else if (subHas) subLabel = `🔒 Cert ✓  ${fullDomain}`
+          else subLabel = `🔒 Generate ${fullDomain}`
+
+          this.Buttons(id, [
+            { name: subLabel, props: { gd_le_gen_sub: d.domain } },
+            { name: '✕ Close', props: { gd_sub_close: 1 } }
+          ])
+        }
       }
     })
   }
@@ -937,9 +1110,18 @@ class GoDaddyManager extends SyAPP.Func() {
       }
     }
 
+    const __st = this._leStatus(id, domain)
+    let __certLbl
+    if (__st && __st.status === 'generating') __certLbl = '⏳ Generating...'
+    else if (__st && __st.status === 'error') {
+      const __e = String(__st.error || '').replace(/\s+/g, ' ').slice(0, 22)
+      __certLbl = `❌ Cert · ${__e}`
+    } else if (__st && __st.status === 'ok') __certLbl = '✅ Cert OK'
+    else __certLbl = this._leHasCert(domain) ? '🔒 Cert ✓' : '🔒 Cert'
+
     this.Buttons(id, [
       { name: '＋ New Record', props: { gd_new_record: 1 } },
-      { name: this._leHasCert(domain) ? '🔒 Cert ✓' : '🔒 Cert', props: { gd_le_gen: domain } },
+      { name: __certLbl,      props: { gd_le_gen: domain } },
       { name: '↻ Refresh',    props: { gd_refresh: 1 } },
       { name: '← Domains',    props: { gd_nav: 'domains' } }
     ])
