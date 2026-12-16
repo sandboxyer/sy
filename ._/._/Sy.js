@@ -15,7 +15,8 @@ class SyInstances {
     Status: { required: true, type: 'string', default: 'Online' },
     ProcessId: { required: false, type: 'string', default: null },
     ProcessType: { required: false, type: 'string', default: null },
-    ProcessSource: { required: false, type: 'string', default: null }
+    ProcessSource: { required: false, type: 'string', default: null },
+    ProcessWorkdir: { required: false, type: 'string', default: null }
   });
 }
 
@@ -282,7 +283,8 @@ class Sy extends SyAPP.Func() {
             name,
             autoRestart: true,
             restartTries: 5,
-            daemon: !!options.daemon
+            daemon: !!options.daemon,
+            workingDir: (options.workingDir || instance.ProcessWorkdir) || undefined
           };
           try {
             if (type === 'file')    return SyPM.run(source, opts);
@@ -519,6 +521,12 @@ class Sy extends SyAPP.Func() {
         // spawn already goes through the init system when enabled.
         // NOTE: this handler does NOT need targetInstance — it only
         // flips a pending preference stored on manage_state.
+        // Toggle the optional "run in directory" choice in the setup views.
+        if (props.process_toggle_pending_workdir) {
+          const cur = getManageState();
+          setManageState({ pendingWorkdir: !cur.pendingWorkdir });
+        }
+
         if (props.process_toggle_pending_daemon) {
           const cur = getManageState();
           setManageState({ pendingDaemon: !cur.pendingDaemon });
@@ -696,6 +704,42 @@ class Sy extends SyAPP.Func() {
             ? instances.find(i => i._id === targetInstanceId)
             : null;
 
+          // ---------- OPTIONAL WORKING DIRECTORY (file explorer) ----------
+          const wdPickerName = targetInstance ? `proc_wd_${targetInstance._id}` : 'proc_wd';
+          const getPendingWorkdir = () => {
+            if (!targetInstance || !getManageState().pendingWorkdir) return undefined;
+            const sel = this.FileManager.GetSelected(uid, wdPickerName);
+            if (sel.length === 0) return undefined;
+            try {
+              return fs.statSync(sel[0]).isDirectory() ? sel[0] : undefined;
+            } catch (e) {
+              return undefined;
+            }
+          };
+          const renderWorkdirSelector = async () => {
+            if (!targetInstance) return;
+            const on = !!getManageState().pendingWorkdir;
+            this.Button(uid, {
+              name: on ? '📂 Run in directory: ON' : '📂 Run in directory: OFF',
+              props: { process_toggle_pending_workdir: true, page: 'manage', target_instance: targetInstance._id }
+            });
+            if (on) {
+              await this.File(uid, {
+                name: wdPickerName,
+                multiple: false,
+                directoriesOnly: true,
+                selectDirectories: true,
+                startPath: targetInstance.ProcessWorkdir || os.homedir(),
+                displayName: '📁 Select directory',
+                itemsPerPage: 8
+              });
+              const sel = this.FileManager.GetSelected(uid, wdPickerName);
+              this.Text(uid, sel.length > 0
+                ? `Directory: ${sel[0]}`
+                : 'Tip: press "Dir" in the browser, then pick a folder or "Select current".');
+            }
+          };
+
           // ---------- PROCESS ACTION HANDLERS ----------
           if (props.process_action && targetInstance) {
             const _pa = props.process_action;
@@ -722,7 +766,7 @@ class Sy extends SyAPP.Func() {
               else if (_t === 'flow') setManageState({ processView: 'link_flow' });
             } else if (_pa === 'unlink') {
               stopLinkedProcess(targetInstance);
-              await SyInstances.Model.update(targetInstance._id, { ProcessId: null, ProcessType: null, ProcessSource: null });
+              await SyInstances.Model.update(targetInstance._id, { ProcessId: null, ProcessType: null, ProcessSource: null, ProcessWorkdir: null });
               instances = await SyInstances.Model.find();
               targetInstance = instances.find(i => i._id === targetInstanceId);
               setManageState({ processView: 'menu', pendingDaemon: false });
@@ -808,6 +852,7 @@ class Sy extends SyAPP.Func() {
                   stopLinkedProcess(targetInstance);
                   await new Promise(r => setTimeout(r, 200));
                   const _new = SyPM.run(_sel[0], {
+                    workingDir: getPendingWorkdir(),
                     name: SyLink.nameFor(targetInstance),
                     autoRestart: true, restartTries: 5, daemon: _wantDaemon
                   });
@@ -830,6 +875,7 @@ class Sy extends SyAPP.Func() {
                   stopLinkedProcess(targetInstance);
                   await new Promise(r => setTimeout(r, 200));
                   const _new = SyPM.run(_code, {
+                    workingDir: getPendingWorkdir(),
                     name: SyLink.nameFor(targetInstance),
                     autoRestart: true, restartTries: 5, daemon: _wantDaemon
                   });
@@ -851,6 +897,7 @@ class Sy extends SyAPP.Func() {
                   stopLinkedProcess(targetInstance);
                   await new Promise(r => setTimeout(r, 200));
                   const _new = SyPM.exec(_cmd, {
+                    workingDir: getPendingWorkdir(),
                     name: SyLink.nameFor(targetInstance),
                     autoRestart: true, restartTries: 5, daemon: _wantDaemon
                   });
@@ -875,6 +922,7 @@ class Sy extends SyAPP.Func() {
                   fs.writeFileSync(_flowFile, '#!/bin/bash\nset -e\n' + _flow, 'utf-8');
                   fs.chmodSync(_flowFile, 0o755);
                   const _new = SyPM.exec(`bash "${_flowFile}"`, {
+                    workingDir: getPendingWorkdir(),
                     name: SyLink.nameFor(targetInstance),
                     autoRestart: true, restartTries: 5, daemon: _wantDaemon
                   });
@@ -1038,6 +1086,9 @@ class Sy extends SyAPP.Func() {
                   : this.TextColor.red('○ OFFLINE');
                 this.Text(uid, `Status: ${statusText}`);
                 this.Text(uid, `Type:   ${targetInstance.ProcessType || 'unknown'}`);
+                if (targetInstance.ProcessWorkdir) {
+                  this.Text(uid, `Directory: ${targetInstance.ProcessWorkdir}`);
+                }
 
                 if (_procAlive) {
                   this.Buttons(uid, [
@@ -1063,6 +1114,7 @@ class Sy extends SyAPP.Func() {
               }
             } else if (_pv === 'link_file') {
               this.Text(uid, 'Select a .js file to run as a process:');
+              await renderWorkdirSelector();
               await this.File(uid, {
                 name: `proc_file_${targetInstance._id}`,
                 multiple: false,
@@ -1084,6 +1136,7 @@ class Sy extends SyAPP.Func() {
               }
             } else if (_pv === 'link_code') {
               this.Text(uid, 'Write Node.js code to run as a process:');
+              await renderWorkdirSelector();
               await this.TextEditor(uid, `proc_code_${targetInstance._id}`, {
                 label: 'Process Code',
                 title: `Code: ${targetInstance.Name}`,
@@ -1098,6 +1151,7 @@ class Sy extends SyAPP.Func() {
               this.Button(uid, { name: '✅ Save & Start', props: { process_action: 'commit_code', page: 'manage', target_instance: targetInstance._id } });
             } else if (_pv === 'link_command') {
               this.Text(uid, 'Enter a global command line:');
+              await renderWorkdirSelector();
               this.Field(uid, `proc_cmd_${targetInstance._id}`, {
                 label: 'Command',
                 initialValue: targetInstance.ProcessSource || '',
@@ -1112,6 +1166,7 @@ class Sy extends SyAPP.Func() {
               this.Button(uid, { name: '✅ Save & Start', props: { process_action: 'commit_command', page: 'manage', target_instance: targetInstance._id } });
             } else if (_pv === 'link_flow') {
               this.Text(uid, 'Command flow — one command per line (runs sequentially):');
+              await renderWorkdirSelector();
               await this.TextEditor(uid, `proc_flow_${targetInstance._id}`, {
                 label: 'Command Flow',
                 title: `Flow: ${targetInstance.Name}`,
