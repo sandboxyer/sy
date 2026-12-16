@@ -211,8 +211,18 @@ class GoDaddyManager extends SyAPP.Func() {
     this.Storages.Set(id, 'le_email', val)
     this._dmSaveGlobal({ email: val })
   }
-  _leAutoRenew(id)      { return this.Storages.Get(id, 'le_auto_renew') === true }
-  _setAutoRenew(id, v)  { this.Storages.Set(id, 'le_auto_renew', !!v) }
+  _leAutoRenew(id) {
+    const sess = this.Storages.Get(id, 'le_auto_renew')
+    if (sess !== undefined) return sess === true
+    const g = this._dmLoadGlobal()
+    const v = g.autoRenew === true
+    this.Storages.Set(id, 'le_auto_renew', v)
+    return v
+  }
+  _setAutoRenew(id, v) {
+    this.Storages.Set(id, 'le_auto_renew', !!v)
+    this._dmSaveGlobal({ autoRenew: !!v })
+  }
   _leStatus(id, domain) { return this.Storages.Get(id, 'le_status_' + domain) || null }
   _setStatus(id, domain, s) { this.Storages.Set(id, 'le_status_' + domain, s) }
 
