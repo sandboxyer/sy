@@ -8186,6 +8186,8 @@ async function extractStateFromStruct(structFilePath) {
 //  Usage:
 //      node Struct.js split <structfile>
 //      node Struct.js split <size_in_k> <structfile>
+//      node Struct.js split -parts <count> <structfile>
+//      node Struct.js split --parts <count> <structfile>
 //
 //  Behavior:
 //      * Reads the struct file as UTF-8 text.
@@ -8196,6 +8198,10 @@ async function extractStateFromStruct(structFilePath) {
 //      * A numeric argument right before the struct file lets
 //        you customize the target, expressed in THOUSANDS of
 //        tokens: 10 -> 10.000, 30 -> 30.000, 50 -> 50.000, ...
+//      * Alternatively, -parts <count> (or --parts <count>)
+//        specifies the target NUMBER OF PARTS; the per-part
+//        token target is derived from the actual total size
+//        (same math as the wizard's splitMode === 'parts').
 //      * Parts are written to ./struct_parts/struct_part_N.txt
 //        (same layout as the wizard split). Part 1 is prepended
 //        with the multi-part notice so the AI knows how many
@@ -8580,33 +8586,90 @@ async function main() {
 
         // `node Struct.js split [size] <structfile>` -> split a struct
         // file into multiple parts.
-        //   - No size:    default = 30k tokens per part.
-        //   - With size:  the number is in THOUSANDS of tokens
-        //                 (10 = 10k, 30 = 30k, 50 = 50k, ...).
+        //   - No size:             default = 27k tokens per part.
+        //   - With size:           the number is in THOUSANDS of tokens
+        //                          (10 = 10k, 30 = 30k, 50 = 50k, ...).
+        //   - With -parts/--parts: the number after the flag is the
+        //                          target NUMBER OF PARTS (e.g. 2),
+        //                          and the per-part target is derived
+        //                          from the actual total file size.
         // Parts are written to ./struct_parts/struct_part_N.txt.
         // Additive: does NOT touch the save/load flow below.
         if (args[0] === 'split') {
+            // Parse the optional -parts / --parts pair out of the args
+            // (in any position). The remaining positional args follow
+            // the existing layout:
+            //   [<file>]           (default size)
+            //   [<size_in_k>, <file>]
+            let partsCount = null;
+            const remaining = [];
+            for (let i = 1; i < args.length; i++) {
+                if (args[i] === '-parts' || args[i] === '--parts') {
+                    const next = args[i + 1];
+                    const p = parseInt(next, 10);
+                    if (next === undefined || !Number.isFinite(p) || p <= 0) {
+                        console.error(`Invalid parts count: "${next}". Expected a positive number.`);
+                        console.error('Usage: node Struct.js split <structfile>');
+                        console.error('   or: node Struct.js split <size_in_k> <structfile>');
+                        console.error('   or: node Struct.js split -parts <count> <structfile>');
+                        process.exit(1);
+                    }
+                    partsCount = p;
+                    i++; // skip the value
+                    continue;
+                }
+                remaining.push(args[i]);
+            }
+
             let tokensPerPart = 27000;
             let structFileArg = null;
 
-            if (args.length === 2) {
-                // struct split <structfile>  -> 30k default
-                structFileArg = args[1];
-            } else if (args.length === 3) {
+            if (remaining.length === 1) {
+                // struct split <structfile>  -> default size
+                structFileArg = remaining[0];
+            } else if (remaining.length === 2) {
                 // struct split <size_in_k> <structfile>
-                const sizeInK = parseInt(args[1], 10);
-                if (!Number.isFinite(sizeInK) || sizeInK <= 0) {
-                    console.error(`Invalid split size: "${args[1]}". Expected a positive number (e.g. 10, 30, 50).`);
+                // (mutually exclusive with -parts - the two ways
+                //  to describe the split target cannot be combined)
+                if (partsCount !== null) {
+                    console.error('Cannot combine -parts with a size argument.');
                     console.error('Usage: node Struct.js split <structfile>');
                     console.error('   or: node Struct.js split <size_in_k> <structfile>');
+                    console.error('   or: node Struct.js split -parts <count> <structfile>');
+                    process.exit(1);
+                }
+                const sizeInK = parseInt(remaining[0], 10);
+                if (!Number.isFinite(sizeInK) || sizeInK <= 0) {
+                    console.error(`Invalid split size: "${remaining[0]}". Expected a positive number (e.g. 10, 30, 50).`);
+                    console.error('Usage: node Struct.js split <structfile>');
+                    console.error('   or: node Struct.js split <size_in_k> <structfile>');
+                    console.error('   or: node Struct.js split -parts <count> <structfile>');
                     process.exit(1);
                 }
                 tokensPerPart = sizeInK * 1000;
-                structFileArg = args[2];
+                structFileArg = remaining[1];
             } else {
                 console.error('Usage: node Struct.js split <structfile>');
                 console.error('   or: node Struct.js split <size_in_k> <structfile>');
+                console.error('   or: node Struct.js split -parts <count> <structfile>');
                 process.exit(1);
+            }
+
+            // If -parts was given, read the file to compute the
+            // tokens-per-part target from the ACTUAL total size -
+            // this is the exact same computation the wizard uses
+            // when splitMode === 'parts' (see generateStruct).
+            if (partsCount !== null) {
+                let content;
+                try {
+                    content = await fs.readFile(structFileArg, 'utf8');
+                } catch (err) {
+                    console.error(`Error reading struct file "${structFileArg}": ${err.message}`);
+                    process.exit(1);
+                }
+                content = content.replace(/\r\n/g, '\n');
+                const totalTokens = estimateStructTokens(content);
+                tokensPerPart = Math.max(1, Math.ceil(totalTokens / partsCount));
             }
 
             await splitStructFile(structFileArg, tokensPerPart);
