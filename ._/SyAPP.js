@@ -22240,6 +22240,8 @@ function levenshteinDistance(str1, str2) {
         // "+" tile of the 2x2 setup grid. Hosts secondary entry points
         // (Command line, Blacklist, File path).
         toggleMorePanel: `${nsKey}_togglemorepanel`,
+        menuCustomize:   `${nsKey}_menucustomize`,
+        menuAct:         `${nsKey}_menuact`,
         // NEW: exits the ReadLine fallback and opens the setup view so
         // the user can pick a new source.
         exitFallback:    `${nsKey}_exitfallback`,
@@ -22554,9 +22556,69 @@ function levenshteinDistance(str1, str2) {
       // NEW: toggle the "+ More options" sub-panel (the "+" tile of the
       // 2x2 setup grid). Runs before class resolution so the setup view
       // flips in the same render pass.
+      const __menuItems = {
+        selfBuild: { name: ColorText.brightMagenta('🧩 Self Build'), props: { [P.selfBuild]: true } },
+        pickFile:  { name: ColorText.brightBlue('📁 Pick File'), props: { [P.pickFile]: true } },
+        command:   { name: ColorText.brightGreen('⌨ Command line'), props: { [P.editCommand]: 'start' } },
+        paste:     { name: '✎ Paste code', props: { [P.editCode]: 'start' } },
+        blacklist: { name: ColorText.brightYellow('🛡 Blacklist'), path: '__hybridblacklist__', props: { __hbl_return_to: this.Name } },
+        filePath:  { name: '✎ File path', props: { [P.editFilePath]: 'start' } }
+      };
+      const __menuFile = path.join(os.homedir(), '.syapp', 'emb_menu.json');
+      const __loadMenu = () => {
+        const keys = Object.keys(__menuItems);
+        let order = [];
+        let count = 3;
+        try {
+          const j = JSON.parse(fs.readFileSync(__menuFile, 'utf8'));
+          if (j && Array.isArray(j.order)) {
+            order = j.order.filter((k, i) => keys.includes(k) && j.order.indexOf(k) === i);
+          }
+          if (j && Number.isInteger(j.count)) count = j.count;
+        } catch (_) {}
+        for (const k of keys) if (!order.includes(k)) order.push(k);
+        return { order, count: Math.max(0, Math.min(order.length, count)) };
+      };
+
+      if (curProps[P.menuCustomize]) {
+        delete curProps[P.menuCustomize];
+        state.customizePanel = !state.customizePanel;
+        this.Storages.Set(id, storageKey, state);
+      }
+
+      if (curProps[P.menuAct]) {
+        const [act, key] = String(curProps[P.menuAct]).split(':');
+        delete curProps[P.menuAct];
+        const m = __loadMenu();
+        const i = m.order.indexOf(key);
+        if (act === 'less') m.count = Math.max(0, m.count - 1);
+        else if (act === 'more') m.count = Math.min(m.order.length, m.count + 1);
+        else if (act === 'all') m.count = m.order.length;
+        else if (act === 'reset') { m.order = Object.keys(__menuItems); m.count = 3; }
+        else if (act === 'up' && i > 0) [m.order[i - 1], m.order[i]] = [m.order[i], m.order[i - 1]];
+        else if (act === 'down' && i >= 0 && i < m.order.length - 1) [m.order[i + 1], m.order[i]] = [m.order[i], m.order[i + 1]];
+        else if (act === 'toggle' && i >= 0) {
+          m.order.splice(i, 1);
+          if (i < m.count) {
+            m.count--;
+            m.order.push(key);
+          } else {
+            m.order.splice(m.count, 0, key);
+            m.count++;
+          }
+        }
+        try {
+          fs.mkdirSync(path.dirname(__menuFile), { recursive: true });
+          fs.writeFileSync(__menuFile, JSON.stringify(m, null, 2), 'utf8');
+        } catch (e) {
+          this.Alert(id, `❌ Could not save menu: ${e.message}`, { duration: 4000 });
+        }
+      }
+
       if (curProps[P.toggleMorePanel]) {
         delete curProps[P.toggleMorePanel];
         state.morePanel = !state.morePanel;
+        state.customizePanel = false;
         this.Storages.Set(id, storageKey, state);
       }
 
@@ -24120,35 +24182,53 @@ function levenshteinDistance(str1, str2) {
               props: { [P.toggleMorePanel]: true }
             });
 
+            const __menu = __loadMenu();
             this.Button(id, { name: ' ' });
+
+            if (state.customizePanel) {
+              this.Button(id, { name: ColorText.dim('Customize visible options:') });
+              this.Buttons(id, [
+                { name: '−', props: { [P.menuAct]: 'less' } },
+                { name: `Visible: ${__menu.count}/${__menu.order.length}`, props: {} },
+                { name: '+', props: { [P.menuAct]: 'more' } },
+                { name: 'All', props: { [P.menuAct]: 'all' } }
+              ]);
+              __menu.order.forEach((k, i) => {
+                this.Buttons(id, [
+                  {
+                    name: `${i < __menu.count ? ColorText.green('☑') : ColorText.dim('☐')} ${__menuItems[k].name}`,
+                    props: { [P.menuAct]: `toggle:${k}` }
+                  },
+                  { name: '↑', props: { [P.menuAct]: `up:${k}` } },
+                  { name: '↓', props: { [P.menuAct]: `down:${k}` } }
+                ]);
+              });
+              this.Buttons(id, [
+                { name: ColorText.brightRed('↺ Reset'), props: { [P.menuAct]: 'reset' } },
+                { name: ColorText.green('✓ Done'), props: { [P.menuCustomize]: true } }
+              ]);
+              return;
+            }
+
             this.Button(id, { name: ColorText.dim('More options:') });
-
-            this.SideButton(id, {
-              name: ColorText.brightGreen('⌨ Command line'),
-              props: { [P.editCommand]: 'start' }
+            const __hidden = __menu.order.slice(__menu.count).map(k => __menuItems[k]);
+            for (let i = 0; i < __hidden.length; i += 3) {
+              this.Buttons(id, __hidden.slice(i, i + 3));
+            }
+            this.Button(id, {
+              name: ColorText.brightCyan('⚙ Customize'),
+              props: { [P.menuCustomize]: true }
             });
 
-            // Direct access to the hybrid blacklist manager. Everything
-            // about hybrid-mode process selection (add / edit / delete
-            // patterns; enable / disable / restore the built-in default;
-            // clear all) is reachable from this one button, wherever the
-            // Emb widget is being used.
-            //
-            // `__hbl_return_to: this.Name` tells the blacklist screen
-            // where to send the user on "← Back", so returning from it
-            // always lands on THIS exact Emb dropdown — not on the
-            // generic --manage view. The Emb's dropdown / edit-panel
-            // state is preserved in storage and restored automatically,
-            // so the user comes back to the precise point they left.
-            this.SideButton(id, {
-              name: ColorText.brightYellow('🛡 Blacklist'),
-              path: '__hybridblacklist__',
-              props: { __hbl_return_to: this.Name }
-            });
-            this.SideButton(id, {
-              name: '✎ File path',
-              props: { [P.editFilePath]: 'start' }
-            });
+            if (state.pickMode) {
+              await this.File(id, {
+                name: pickerName,
+                multiple: false,
+                filter: (p, isDir) => isDir || /\.(js|mjs|cjs)$/i.test(p),
+                startPath: cfg.startPath || process.cwd(),
+                displayName: '📁 Choose a Func .js file'
+              });
+            }
 
             if (state.error) {
               this.Button(id, { name: ' ' });
@@ -24157,32 +24237,16 @@ function levenshteinDistance(str1, str2) {
             return;
           }
 
-          // ---- Primary setup grid (2x2 original style) ----
-          // Row 1 of 2 → [🧩 Self Build]  [📁 Pick File]
-          // Row 2 of 2 → [✎ Paste code]  [+]
-          //
-          // Two distinct this.Buttons(...) calls produce two distinct
-          // horizontal options groups, preserving the original 2x2 grid.
-          this.Buttons(id, [
-            {
-              name: ColorText.brightMagenta('🧩 Self Build'),
-              props: { [P.selfBuild]: true }
-            },
-            {
-              name: ColorText.brightBlue('📁 Pick File'),
-              props: { [P.pickFile]: true }
-            }
-          ]);
-          this.Buttons(id, [
-            {
-              name: '✎ Paste code',
-              props: { [P.editCode]: 'start' }
-            },
-            {
-              name: ColorText.brightCyan('+'),
-              props: { [P.toggleMorePanel]: true }
-            }
-          ]);
+          // ---- Primary setup grid: configured visible options + "+" ----
+          const __menu = __loadMenu();
+          const __visible = __menu.order.slice(0, __menu.count).map(k => __menuItems[k]);
+          __visible.push({
+            name: ColorText.brightCyan('+'),
+            props: { [P.toggleMorePanel]: true }
+          });
+          for (let i = 0; i < __visible.length; i += 2) {
+            this.Buttons(id, __visible.slice(i, i + 2));
+          }
 
           if (state.pickMode) {
             await this.File(id, {
