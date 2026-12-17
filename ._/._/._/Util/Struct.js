@@ -5,6 +5,7 @@ import os from 'os';
 import readline from 'readline';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
+import { fileURLToPath } from 'url';
 import { CodeParser, Selection, CodeEmitter, CLIMenu } from './CodeParser.js';
 
 const execFileAsync = promisify(execFile);
@@ -1603,7 +1604,7 @@ async function generateStruct(filePaths, outputFileName = 'struct.txt', options 
             structContent += `    - Did I use any abbreviation? (If yes -> rewrite the file.)\n`;
             structContent += `    - Does my output LOOK like the original but with my changes?\n`;
             structContent += `    - Is the closing brace of the file present?\n`;
-            structContent += `  If ANY answer is wrong, REWRITE the ENTIRE FILE from scratch.\n\n`;
+            structContent += `  If ANY answer is wrong, REWRITE THE ENTIRE FILE from scratch.\n\n`;
 
             structContent += `For each file, start the code block with the exact same file path header\n`;
             structContent += `as provided below (FILE: <path>) so it is clear which code belongs to which file.\n\n`;
@@ -7951,6 +7952,260 @@ async function interactiveMode(initialState = null) {
 }
 
 // ============================================================
+//  SELF-TEST RUNNER
+//
+//  Usage:
+//      node Struct.js --test
+//      node Struct.js -test
+//
+//  Runs ONE general end-to-end test of the struct interface,
+//  using THIS file itself as the input. It exercises the core
+//  pipeline the tool depends on and reports PASS/FAIL for every
+//  check:
+//
+//    * token estimation
+//    * generateStruct on the file itself (FILE: header,
+//      AI INSTRUCTIONS, USER REQUEST, safety warning, real
+//      source content present)
+//    * splitContentIntoParts (multiple parts, lossless
+//      reconstruction of the original content)
+//    * extractStateFromStruct (FILE: paths + USER REQUEST
+//      round-trip)
+//    * extractImportSpecifiers (relative + bare specifiers)
+//    * parseCustomTokenBudget (valid + invalid inputs)
+//    * temperatureToThreshold (monotonic, ends at 0)
+//    * scoreFileMatch (filename hit beats unrelated file)
+//    * hasSpecialPathPattern (._ detection)
+//
+//  The test writes everything inside a dedicated temporary
+//  directory that is removed at the end, so it never touches
+//  the user's working tree. Exits with code 1 when any check
+//  fails (so it can be chained in scripts).
+// ============================================================
+async function runStructTest() {
+    const TEST_DIR = path.join(os.tmpdir(), `struct_test_${Date.now()}_${process.pid}`);
+    const SELF_FILE = fileURLToPath(import.meta.url);
+
+    let passed = 0;
+    let failed = 0;
+
+    const check = (name, condition, detail = '') => {
+        if (condition) {
+            passed++;
+            console.log(`${GREEN}✓ PASS${RESET}  ${name}`);
+        } else {
+            failed++;
+            console.log(`${RED}✗ FAIL${RESET}  ${name}${detail ? '  ' + RED + '(' + detail + ')' + RESET : ''}`);
+        }
+    };
+
+    console.log(`${BOLD}${GREEN}=== STRUCT SELF-TEST ===${RESET}`);
+    console.log(`Test input file: ${SELF_FILE}`);
+    console.log(`Test workspace:  ${TEST_DIR}\n`);
+
+    // ------------------------------------------------------------------
+    //  Test 1: token estimation (4 chars == 1 token, project-wide ratio)
+    // ------------------------------------------------------------------
+    try {
+        const tokens = estimateStructTokens('a'.repeat(4000));
+        check('estimateStructTokens: 4000 chars -> 1000 tokens', tokens === 1000, `got ${tokens}`);
+    } catch (err) {
+        check('estimateStructTokens', false, err.message);
+    }
+
+    // ------------------------------------------------------------------
+    //  Test 2: generateStruct on THIS file (end-to-end pipeline).
+    // ------------------------------------------------------------------
+    let generatedPath = null;
+    try {
+        await fs.mkdir(TEST_DIR, { recursive: true });
+        generatedPath = path.join(TEST_DIR, 'test_struct.txt');
+
+        await generateStruct([SELF_FILE], generatedPath, {
+            includeInstructions: true,
+            userDemand: 'SELF TEST REQUEST',
+            outputFormat: 'tagged',
+        });
+
+        const content = await fs.readFile(generatedPath, 'utf8');
+
+        check('generateStruct: output file created and non-empty', content.length > 0);
+        check('generateStruct: contains AI INSTRUCTIONS header', content.includes('AI INSTRUCTIONS'));
+        check('generateStruct: contains USER REQUEST line',
+            content.includes('USER REQUEST: SELF TEST REQUEST'));
+        check('generateStruct: contains FILE: header for THIS file',
+            content.includes(`FILE: ${SELF_FILE}`));
+        check('generateStruct: contains real source content from this file',
+            content.includes('async function main()'));
+        check('generateStruct: contains safety warning block',
+            content.includes('CRITICAL WARNING  -  THE CODE IS 100% WORKING'));
+    } catch (err) {
+        check('generateStruct on self', false, err.message);
+    }
+
+    // ------------------------------------------------------------------
+    //  Test 3: splitContentIntoParts - multiple parts + lossless join.
+    // ------------------------------------------------------------------
+    try {
+        if (generatedPath) {
+            const content = await fs.readFile(generatedPath, 'utf8');
+            const smallTarget = 1000;
+            const parts = splitContentIntoParts(content, smallTarget);
+
+            check('splitContentIntoParts: produced multiple parts',
+                parts.length > 1, `got ${parts.length}`);
+
+            let reconstructed = '';
+            for (const p of parts) reconstructed += p.content;
+
+            check('splitContentIntoParts: lossless reconstruction',
+                reconstructed === content,
+                `orig=${content.length} recon=${reconstructed.length}`);
+        } else {
+            check('splitContentIntoParts', false, 'skipped - generateStruct did not produce a file');
+        }
+    } catch (err) {
+        check('splitContentIntoParts', false, err.message);
+    }
+
+    // ------------------------------------------------------------------
+    //  Test 4: extractStateFromStruct - FILE: paths + USER REQUEST.
+    // ------------------------------------------------------------------
+    try {
+        if (generatedPath) {
+            const state = await extractStateFromStruct(generatedPath);
+
+            check('extractStateFromStruct: found files',
+                Array.isArray(state.files) && state.files.length > 0,
+                `got ${state.files ? state.files.length : 0}`);
+
+            check('extractStateFromStruct: includes self path',
+                state.files.includes(SELF_FILE));
+
+            check('extractStateFromStruct: extracted USER REQUEST',
+                state.userDemand === 'SELF TEST REQUEST',
+                `got "${state.userDemand}"`);
+        } else {
+            check('extractStateFromStruct', false, 'skipped - no generated struct file');
+        }
+    } catch (err) {
+        check('extractStateFromStruct', false, err.message);
+    }
+
+    // ------------------------------------------------------------------
+    //  Test 5: extractImportSpecifiers - relative + bare specifiers.
+    // ------------------------------------------------------------------
+    try {
+        const source = [
+            "import { a } from './local.js';",
+            "import b from 'somepackage';",
+            "const c = require('./other');",
+            "const d = require('anotherpkg');",
+        ].join('\n');
+        const specs = extractImportSpecifiers(source);
+
+        check('extractImportSpecifiers: relative import found',
+            specs.includes('./local.js'));
+        check('extractImportSpecifiers: bare package found',
+            specs.includes('somepackage'));
+        check('extractImportSpecifiers: require() relative found',
+            specs.includes('./other'));
+        check('extractImportSpecifiers: require() bare found',
+            specs.includes('anotherpkg'));
+    } catch (err) {
+        check('extractImportSpecifiers', false, err.message);
+    }
+
+    // ------------------------------------------------------------------
+    //  Test 6: parseCustomTokenBudget - valid + invalid inputs.
+    // ------------------------------------------------------------------
+    try {
+        check('parseCustomTokenBudget: "10000" -> 10000',
+            parseCustomTokenBudget('10000') === 10000);
+        check('parseCustomTokenBudget: "10.000" -> 10000',
+            parseCustomTokenBudget('10.000') === 10000);
+        check('parseCustomTokenBudget: "10 000" -> 10000',
+            parseCustomTokenBudget('10 000') === 10000);
+        check('parseCustomTokenBudget: "10,000" -> 10000',
+            parseCustomTokenBudget('10,000') === 10000);
+        check('parseCustomTokenBudget: "abc" -> null',
+            parseCustomTokenBudget('abc') === null);
+        check('parseCustomTokenBudget: "-5" -> null',
+            parseCustomTokenBudget('-5') === null);
+        check('parseCustomTokenBudget: "0" -> null',
+            parseCustomTokenBudget('0') === null);
+    } catch (err) {
+        check('parseCustomTokenBudget', false, err.message);
+    }
+
+    // ------------------------------------------------------------------
+    //  Test 7: temperatureToThreshold - monotonic, ends at 0.
+    // ------------------------------------------------------------------
+    try {
+        const t0 = temperatureToThreshold(0, 10);
+        const t5 = temperatureToThreshold(5, 10);
+        const t10 = temperatureToThreshold(10, 10);
+
+        check('temperatureToThreshold: strictly decreasing with temperature',
+            t0 > t5 && t5 > t10,
+            `t0=${t0} t5=${t5} t10=${t10}`);
+        check('temperatureToThreshold: maximum temperature -> 0',
+            t10 === 0, `got ${t10}`);
+    } catch (err) {
+        check('temperatureToThreshold', false, err.message);
+    }
+
+    // ------------------------------------------------------------------
+    //  Test 8: scoreFileMatch - filename hit beats unrelated file.
+    // ------------------------------------------------------------------
+    try {
+        const scoreNamed = scoreFileMatch('/some/path/myfile.js', 'myfile', 0);
+        const scoreUnrelated = scoreFileMatch('/some/path/other.js', 'myfile', 0);
+
+        check('scoreFileMatch: filename match beats unrelated file',
+            scoreNamed > scoreUnrelated,
+            `named=${scoreNamed} unrelated=${scoreUnrelated}`);
+    } catch (err) {
+        check('scoreFileMatch', false, err.message);
+    }
+
+    // ------------------------------------------------------------------
+    //  Test 9: hasSpecialPathPattern - ._ directory detection.
+    // ------------------------------------------------------------------
+    try {
+        check('hasSpecialPathPattern: detects ._ directory',
+            hasSpecialPathPattern(['/a/._/b.js']) === true);
+        check('hasSpecialPathPattern: ignores normal paths',
+            hasSpecialPathPattern(['/a/b/c.js']) === false);
+    } catch (err) {
+        check('hasSpecialPathPattern', false, err.message);
+    }
+
+    // ------------------------------------------------------------------
+    //  Cleanup - remove the temporary test workspace.
+    // ------------------------------------------------------------------
+    try {
+        await fs.rm(TEST_DIR, { recursive: true, force: true });
+    } catch {
+        // Best-effort cleanup - never fail the test on this.
+    }
+
+    // ------------------------------------------------------------------
+    //  Summary
+    // ------------------------------------------------------------------
+    console.log(`\n${BOLD}${'─'.repeat(50)}${RESET}`);
+    console.log(`${BOLD}Results:${RESET} ${GREEN}${passed} passed${RESET}, ${failed > 0 ? RED : ''}${failed} failed${RESET}`);
+    console.log(`${BOLD}${'─'.repeat(50)}${RESET}\n`);
+
+    if (failed > 0) {
+        console.error(`${RED}${BOLD}SELF-TEST FAILED.${RESET}`);
+        process.exit(1);
+    }
+
+    console.log(`${GREEN}${BOLD}SELF-TEST PASSED.${RESET}\n`);
+}
+
+// ============================================================
 //  DIRECT RUNNER: extract the USER REQUEST from a struct file.
 //
 //  Usage:
@@ -8473,6 +8728,15 @@ async function main() {
     const args = process.argv.slice(2);
 
     if (args.length > 0) {
+        // `node Struct.js --test` (alias: -test) -> run the self-test.
+        // One general end-to-end test of the struct interface, using
+        // THIS file itself as input. Exits with code 1 on any failure.
+        // Additive: does NOT touch any other argument or flow.
+        if (args[0] === '--test' || args[0] === '-test') {
+            await runStructTest();
+            return;
+        }
+
         // `node Struct.js --token <file>` (aliases: -t, --t, -token) ->
         // print the estimated token count for one file.
         if (args[0] === '--token' || args[0] === '-t' || args[0] === '--t' || args[0] === '-token') {
