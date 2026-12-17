@@ -22240,6 +22240,11 @@ function levenshteinDistance(str1, str2) {
         // "+" tile of the 2x2 setup grid. Hosts secondary entry points
         // (Command line, Blacklist, File path).
         toggleMorePanel: `${nsKey}_togglemorepanel`,
+        // NEW: opens the Emb Setup / Config panel from inside the
+        // "+ More options" sub-panel, exposing the widget's own
+        // configuration (dropdown text, run mode, output) even before
+        // a source has been selected.
+        toggleSetupPanel: `${nsKey}_togglesetuppanel`,
         menuCustomize:   `${nsKey}_menucustomize`,
         menuAct:         `${nsKey}_menuact`,
         // NEW: exits the ReadLine fallback and opens the setup view so
@@ -22386,6 +22391,9 @@ function levenshteinDistance(str1, str2) {
           editPanel: false,
           // NEW: setup-view "+ More options" sub-panel visibility.
           morePanel: false,
+          // NEW: setup-view "⚙ Setup / Config of this.Emb()" panel
+          // visibility. Toggled from the "+ More options" sub-panel.
+          setupPanel: false,
           // NEW: automatic ReadLine fallback flag. When TRUE, the widget
           // runs its source through this.ReadLine()'s exact internal
           // mechanism (_rlBuildHostCode → host class in a bg process),
@@ -22518,6 +22526,10 @@ function levenshteinDistance(str1, str2) {
         state.morePanel = false;
         __embStateMutated = true;
       }
+      if (state.setupPanel === undefined) {
+        state.setupPanel = false;
+        __embStateMutated = true;
+      }
       if (state.fallbackReadline === undefined) {
         state.fallbackReadline = false;
         __embStateMutated = true;
@@ -22583,6 +22595,7 @@ function levenshteinDistance(str1, str2) {
       if (curProps[P.menuCustomize]) {
         delete curProps[P.menuCustomize];
         state.customizePanel = !state.customizePanel;
+        if (state.customizePanel) state.setupPanel = false;
         this.Storages.Set(id, storageKey, state);
       }
 
@@ -22619,6 +22632,17 @@ function levenshteinDistance(str1, str2) {
         delete curProps[P.toggleMorePanel];
         state.morePanel = !state.morePanel;
         state.customizePanel = false;
+        state.setupPanel = false;
+        this.Storages.Set(id, storageKey, state);
+      }
+
+      // NEW: toggle the "⚙ Setup / Config of this.Emb()" panel that
+      // lives inside the "+ More options" sub-panel. Mutually
+      // exclusive with the "⚙ Customize" options panel.
+      if (curProps[P.toggleSetupPanel]) {
+        delete curProps[P.toggleSetupPanel];
+        state.setupPanel = !state.setupPanel;
+        if (state.setupPanel) state.customizePanel = false;
         this.Storages.Set(id, storageKey, state);
       }
 
@@ -22755,7 +22779,7 @@ function levenshteinDistance(str1, str2) {
         Object.assign(state, {
           source: 'none', filePath: null, code: null,
           saveMode: null, error: null, pickMode: false,
-          editPanel: false, morePanel: false, fallbackReadline: false,
+          editPanel: false, morePanel: false, setupPanel: false, fallbackReadline: false,
           fallbackOriginal: null, command: null, runMode: 'hybrid', args: [],
           // NEW: explicitly null out the bgProcess record so subsequent
           // renders do not try to reuse the (now dead) process. Without
@@ -24210,6 +24234,105 @@ function levenshteinDistance(str1, str2) {
               return;
             }
 
+            // NEW: Setup / Config panel of this.Emb(). Rendered when
+            // the user clicked "⚙ Setup / Config of this.Emb()" below.
+            // Exposes the widget's own configuration (dropdown text,
+            // run mode, output toggle) even before a source exists.
+            if (state.setupPanel) {
+              this.Button(id, {
+                name: ColorText.brightCyan('⚙ Setup / Config of this.Emb()')
+              });
+
+              // ---- Dropdown text ----
+              this.Button(id, { name: ColorText.dim('Dropdown text:') });
+              this.SideButton(id, {
+                name: ColorText.cyan(`Up: ${_fit(state.dropdown.up_buttontext, 20)}`),
+                props: { [P.editUpText]: 'start' }
+              });
+              this.SideButton(id, {
+                name: ColorText.cyan(`Down: ${_fit(state.dropdown.down_buttontext, 20)}`),
+                props: { [P.editDownText]: 'start' }
+              });
+              this.Buttons(id, [
+                {
+                  name: ColorText.brightYellow(
+                    `⇅ Both: ${_fit(
+                      state.dropdown.up_buttontext === state.dropdown.down_buttontext
+                        ? state.dropdown.up_buttontext
+                        : `${state.dropdown.up_buttontext} / ${state.dropdown.down_buttontext}`,
+                      30
+                    )}`
+                  ),
+                  props: { [P.editBothText]: 'start' }
+                },
+                {
+                  name: ColorText.brightRed('↺ Reset text'),
+                  props: { [P.resetDropdown]: true }
+                }
+              ]);
+
+              // ---- Run mode ----
+              this.Button(id, { name: ' ' });
+              this.Button(id, { name: ColorText.dim('Run mode:') });
+              {
+                const __spIsHy = state.runMode === 'hybrid';
+                const __spFallback = !!(__spIsHy && state.hybrid && state.hybrid.fallback);
+                const __spTag = __spIsHy
+                  ? (__spFallback
+                      ? ColorText.yellow(' (fallback: dedicated process)')
+                      : (state.hybrid && state.hybrid.loaded
+                          ? ColorText.green(' (aux process)')
+                          : ColorText.dim(' (starting)')))
+                  : '';
+                this.Buttons(id, [
+                  {
+                    name: __spIsHy
+                      ? ColorText.bgGreen(ColorText.black(' ✓ Hybrid' + __spTag + ' '))
+                      : ColorText.dim('○ Hybrid (aux process + fallback)'),
+                    props: { [P.toggleRunMode]: 'hybrid' }
+                  }
+                ]);
+              }
+              {
+                const __spIsBg = state.runMode === 'bg';
+                this.Buttons(id, [
+                  {
+                    name: __spIsBg
+                      ? ColorText.bgGreen(ColorText.black(' ✓ BG process '))
+                      : ColorText.dim('○ BG process'),
+                    props: { [P.toggleRunMode]: 'bg' }
+                  },
+                  {
+                    name: (!__spIsBg && state.runMode !== 'hybrid')
+                      ? ColorText.bgGreen(ColorText.black(' ✓ Same process '))
+                      : ColorText.dim('○ Same process'),
+                    props: { [P.toggleRunMode]: 'normal' }
+                  }
+                ]);
+              }
+
+              // ---- Output ----
+              this.Button(id, { name: ' ' });
+              this.Button(id, { name: ColorText.dim('Embedded output (this.EmbOutput):') });
+              this.Button(id, {
+                name: state.outputEnabled !== false
+                  ? ColorText.bgGreen(ColorText.black(' ✓ Output: ON '))
+                  : ColorText.dim('○ Output: OFF'),
+                props: { [P.toggleEmbOutput]: true }
+              });
+
+              if (state.error) {
+                this.Button(id, { name: ' ' });
+                this.Button(id, { name: ColorText.red('⚠ ' + state.error) });
+              }
+
+              this.Button(id, { name: ' ' });
+              this.Buttons(id, [
+                { name: ColorText.green('✓ Done'), props: { [P.toggleSetupPanel]: true } }
+              ]);
+              return;
+            }
+
             this.Button(id, { name: ColorText.dim('More options:') });
             const __hidden = __menu.order.slice(__menu.count).map(k => __menuItems[k]);
             for (let i = 0; i < __hidden.length; i += 3) {
@@ -24218,6 +24341,14 @@ function levenshteinDistance(str1, str2) {
             this.Button(id, {
               name: ColorText.brightCyan('⚙ Customize'),
               props: { [P.menuCustomize]: true }
+            });
+            // NEW: Setup / Config of this.Emb() — a second customization
+            // entry point alongside "⚙ Customize". Opens a panel where
+            // the widget's own settings (dropdown text, run mode,
+            // output toggle) can be edited even before a source exists.
+            this.Button(id, {
+              name: ColorText.brightCyan('⚙ Setup / Config of this.Emb()'),
+              props: { [P.toggleSetupPanel]: true }
             });
 
             if (state.pickMode) {
@@ -25033,7 +25164,16 @@ function levenshteinDistance(str1, str2) {
           return;
         }
 
-        for (const item of state.items) {
+        for (let __embIdx = 0; __embIdx < state.items.length; __embIdx++) {
+          const item = state.items[__embIdx];
+          // NEW: visible separator between consecutive instantiated Embs
+          // shown in the dropdown, so they read as distinct items
+          // instead of one undifferentiated stack.
+          if (__embIdx > 0) {
+            this.Button(id, {
+              name: ColorText.dim('─'.repeat(Math.max(10, (stdout.columns || 80) - 4)))
+            });
+          }
           const isSel = state.selected.includes(item.key);
           this.Buttons(id, [
             {
