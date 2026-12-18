@@ -37277,8 +37277,41 @@ this.HUD = (userConfig.headless === true) ? new HeadlessHUD() : new TerminalHUD(
         }
 
         if (!this.Funcs.has(targetFuncName)) {
-          config.props.notfounded_func = funcname;
-          targetFuncName = 'notfounded';
+          // ----------------------------------------------------------------
+          // NESTED-EMB FIX — resolve embedded-func ALIASES by runtime Name.
+          //
+          // Funcs loaded through this.Emb() are registered in the Funcs map
+          // under an emb-namespaced key (__emb_<widget>__<realName>) while
+          // keeping their original runtime `.Name` (the name given to
+          // super()). Navigation requests that refer to such a func by that
+          // plain Name — the SelfBuilder's "✓ Finish & Return"
+          // (GotoNow(this.Name)) and the auto-injected
+          // "← Return to <func>" button both do — therefore missed the
+          // registry key and fell through to the "not founded" screen from
+          // the SECOND nesting level onwards (level 1 always worked because
+          // the top-level app func is registered under its plain name).
+          //
+          // This turns that dead end into a successful navigation by
+          // scanning the Funcs map for a func whose runtime `.Name`
+          // matches. Purely additive: names that already exist as keys are
+          // untouched, and names matching nothing still land on the
+          // not-founded screen exactly as before.
+          // ----------------------------------------------------------------
+          let __aliasKey = null;
+          if (typeof funcname === 'string' && funcname) {
+            for (const [__regKey, __regFunc] of this.Funcs) {
+              if (__regFunc && __regFunc.Name === funcname) {
+                __aliasKey = __regKey;
+                break;
+              }
+            }
+          }
+          if (__aliasKey) {
+            targetFuncName = __aliasKey;
+          } else {
+            config.props.notfounded_func = funcname;
+            targetFuncName = 'notfounded';
+          }
         }
 
         // ------------------------------------------------------------------
@@ -39832,7 +39865,32 @@ class SelfBuilder extends SyAPP_Func {
         producedInlineCode = this._embExtractInlineClass(producedCode);
       } catch (_) {}
 
-      const ownerFunc = syapp.Funcs.get(caller.returnTo);
+      // NESTED-EMB FIX — resolve the owner func by ALIAS (both by registry
+      // key and by runtime `.Name`).
+      //
+      // `caller.returnTo` is the owning func's plain runtime Name (the
+      // name it passed to super()). Funcs loaded by this.Emb() are
+      // registered in the Funcs map under an emb-namespaced key
+      // (__emb_<widget>__<realName>) while keeping that plain Name. At
+      // the TOP level the owner IS the app's main func whose Name is also
+      // its registry key → Funcs.get() works. At NESTING LEVEL ≥ 2 the
+      // owner is an EMBEDDED func whose Name is NOT a registry key, so
+      // Funcs.get() returned undefined: the produced source was never
+      // written back into the owner's storage and the return navigation
+      // landed on the "not founded" screen ("after the second layer it
+      // doesn't find" in nested this.Emb() chains).
+      //
+      // Resolution: exact key first (unchanged behaviour), then a scan
+      // of the Funcs map for a func whose runtime `.Name` matches.
+      let ownerFunc = syapp.Funcs.get(caller.returnTo);
+      if (!ownerFunc && syapp && syapp.Funcs) {
+        for (const [, __regFunc] of syapp.Funcs) {
+          if (__regFunc && __regFunc.Name === caller.returnTo) {
+            ownerFunc = __regFunc;
+            break;
+          }
+        }
+      }
       if (ownerFunc && ownerFunc.Storages) {
         let cur = ownerFunc.Storages.Get(sessionId, embStorageKey);
         if (!cur || typeof cur !== 'object') {
