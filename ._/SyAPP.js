@@ -25486,6 +25486,67 @@ function levenshteinDistance(str1, str2) {
       // process.
       const embStorageKey = `emb_${cfg.name}`;
 
+      // ------------------------------------------------------------------
+      // NEW: auto-respawn after a --manage HARD DELETE on genuine entry.
+      //
+      // Scenario: the operator ran this FullBG widget (a disk record
+      // exists), then explicitly killed the process via
+      // `node SyAPP.js --manage` → 🌟 hard-delete (which writes two
+      // persistent name locks: `emb-<widget name>` AND the full process
+      // name `syapp-bg-<port>-fullbg-<widget name>`). Re-entering the
+      // func should bring the process BACK — but the guard inside
+      // `_embRunBackground` blocks it and the widget appears empty
+      // forever (or, if the guard is bypassed, `SyPM.exec` throws the
+      // "hard-locked" error).
+      //
+      // We treat a GENUINE re-entrance (not a refresh tick) with a valid
+      // disk record and a dead process AS an explicit operator intent to
+      // respawn:
+      //   • clear BOTH name locks for THIS widget only,
+      //   • let the normal spawn path proceed (change 2 below re-asserts
+      //     runMode='bg' before Emb dispatch).
+      //
+      // PROTECTION against infinite clear→spawn→fail→clear loops:
+      //   • Only runs when NOT a refresh tick (`_isRefresh !== true`).
+      //   • Per-widget cooldown of 5s stored in the disk record
+      //     (`lastRespawnAttemptAt`) — even when the widget is re-entered
+      //     repeatedly, locks are cleared at most once per window.
+      //   • After a successful respawn the disk record is rewritten with
+      //     the new PID (and the cooldown timestamp drops off), so a
+      //     subsequent hard-delete starts a fresh cooldown window.
+      // ------------------------------------------------------------------
+      if (saved && !savedAlive) {
+        let __isRefresh = false;
+        try {
+          const __session = this.Builds.get(id)?.Session;
+          if (__session && __session.ActualProps && __session.ActualProps._isRefresh === true) {
+            __isRefresh = true;
+          }
+        } catch (_) {}
+
+        if (!__isRefresh) {
+          const now = Date.now();
+          const lastAttempt = Number(saved.lastRespawnAttemptAt) || 0;
+          if (now - lastAttempt >= 5000) {
+            const embNameNormalized = String(cfg.name || 'default').replace(/[^a-zA-Z0-9_\-]/g, '_');
+            const embLockName = `emb-${embNameNormalized}`;
+            const hasEmbLock = SyPM._isNameHardLocked(embLockName);
+            const hasProcLock = saved.name && SyPM._isNameHardLocked(saved.name);
+
+            if (hasEmbLock || hasProcLock) {
+              try { if (hasEmbLock) SyPM._removeHardNameLock(embLockName); } catch (_) {}
+              try { if (hasProcLock) SyPM._removeHardNameLock(saved.name); } catch (_) {}
+              try {
+                const rec = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+                rec.lastRespawnAttemptAt = now;
+                fs.writeFileSync(recordFile, JSON.stringify(rec, null, 2), 'utf8');
+                saved.lastRespawnAttemptAt = now;
+              } catch (_) {}
+            }
+          }
+        }
+      }
+
       if (savedAlive && saved) {
         let embState = this.Storages.Get(id, embStorageKey);
         const adoptedBg = {
@@ -25545,6 +25606,26 @@ function levenshteinDistance(str1, str2) {
           this.Storages.Set(id, embStorageKey, embState);
         }
       }
+
+      // NEW: force the widget's persisted runMode back to 'bg' BEFORE
+      // calling Emb. Emb's boot only uses `cfg.runMode` when creating
+      // fresh state — if a prior ✕ Clear reset state.runMode to 'hybrid'
+      // (see Emb's clear handler in _renderSelf/edit panel), the new
+      // `runMode: 'bg'` here would be IGNORED and Emb would dispatch to
+      // _embRunHybrid instead of _embRunBackground. That is exactly the
+      // "cleared then re-up isn't full background" symptom — the widget
+      // comes up in the shared aux process (or hybrid) instead of as a
+      // dedicated --server child.
+      //
+      // Re-asserting runMode === 'bg' here makes FullBG's contract hold
+      // unconditionally, regardless of any prior state mutation.
+      try {
+        let embState = this.Storages.Get(id, embStorageKey);
+        if (embState && typeof embState === 'object' && embState.runMode !== 'bg') {
+          embState.runMode = 'bg';
+          this.Storages.Set(id, embStorageKey, embState);
+        }
+      } catch (_) {}
 
       // Delegate to Emb with run mode LOCKED to 'bg' and an internal
       // persistent marker so the spawned process is protected from the
@@ -27599,10 +27680,26 @@ class ${cls} extends SyAPP.Func() {
         }
       }
 
+      // NEW: class cache keyed by the FINAL source hash. Reuses the same
+      // imported class across repeated renders of the same inline code,
+      // eliminating the per-refresh temp-file + module-instance leak.
+      // Each render tick of an inline Emb previously created a brand-new
+      // `emb_<timestamp>_<rand>.mjs` temp file and imported a fresh
+      // module instance — this is the root cause of the "connection with
+      // the syapp stays strange / laggy after a while" symptom.
+      const cacheKey = createHash('sha1').update(source).digest('hex');
+      if (!this._embCodeClassCache) this._embCodeClassCache = new Map();
+      if (this._embCodeClassCache.has(cacheKey)) {
+        return this._embCodeClassCache.get(cacheKey);
+      }
+
       fs.writeFileSync(tmp, source, 'utf8');
       const fileUrl = url.pathToFileURL(tmp).href + '?t=' + Date.now();
       const mod = await import(fileUrl);
-      return this._embPickClass(mod, tmp);
+      const cls = this._embPickClass(mod, tmp);
+      if (this._embCodeClassCache.size > 50) this._embCodeClassCache.clear();
+      this._embCodeClassCache.set(cacheKey, cls);
+      return cls;
     };
 
     this._embExtractInlineClass = (src) => {
