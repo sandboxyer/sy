@@ -3165,6 +3165,7 @@ main
                     storedPid: proc.pid,
                     monitorPid: proc.monitorPid || 'N/A',
                     type: proc.type || 'node_script',
+                    embType: proc.embType || null,
                     command: proc.config?.command || proc.path,
                     tries: proc.config?.currentTries || 0,
                     autoRestart: proc.isAutoRestart ? 'Yes' : 'No',
@@ -3218,6 +3219,7 @@ main
                 storedPid: proc.pid,
                 monitorPid: proc.monitorPid || 'N/A',
                 type: proc.type || 'node_script',
+                embType: proc.embType || null,
                 command: proc.config?.command || proc.path,
                 tries: proc.config?.currentTries || 0,
                 autoRestart: proc.isAutoRestart ? 'Yes' : 'No',
@@ -3333,7 +3335,11 @@ main
      */
     static _extractEmbNameFromProcName(name) {
         if (!name) return null;
-        const m = String(name).match(/^syapp-bg-\d+-emb-(.+)$/);
+        // NEW: support BOTH `emb` and `fullbg` prefixes so hard-delete
+        // locks written by either spawn path match the same
+        // `emb-<name>` lock key. Backward compatible with Emb-only
+        // names from older versions.
+        const m = String(name).match(/^syapp-bg-\d+-(?:emb|fullbg)-(.+)$/);
         return m ? m[1] : null;
     }
 
@@ -3428,12 +3434,40 @@ main
     static listOrphans() {
         const registry = this._loadRegistry();
         const registered = new Set();
+        const persistentRoots = [];
         for (const proc of registry) {
             if (proc.pid) registered.add(proc.pid);
             if (proc.monitorPid) registered.add(proc.monitorPid);
+            // NEW: FullBG / persistent entries must NEVER be treated as
+            // orphans. They are DESIGNED to survive the parent's exit so
+            // the widget can reconnect later.
+            if (proc.persistent === true) {
+                if (proc.pid) persistentRoots.push(proc.pid);
+                if (proc.monitorPid) persistentRoots.push(proc.monitorPid);
+            }
+        }
+        // NEW: exclude DESCENDANTS of persistent entries too. This is
+        // CRITICAL because SyPM.exec spawns through a PTY wrapper chain
+        // (shell → script → bash → node), so the ACTUAL `--server` node
+        // process is a GRANDCHILD of the registered shell PID — not the
+        // registered PID itself. Without descendant exclusion, the
+        // `--server` node process would look "unregistered" to
+        // _scanProcesses and be SIGKILLed by killOrphans() the moment
+        // the parent exits.
+        const persistentDescendants = new Set();
+        for (const rootPid of persistentRoots) {
+            try {
+                for (const d of this._getAllChildPids(rootPid)) {
+                    persistentDescendants.add(d);
+                }
+            } catch (_) {}
         }
         const all = this._scanProcesses(/SyAPP\.(?:js|mjs|cjs)\b.*--server\s+\d+/);
-        return all.filter(p => !registered.has(p.pid));
+        return all.filter(p => {
+            if (registered.has(p.pid)) return false;
+            if (persistentDescendants.has(p.pid)) return false;
+            return true;
+        });
     }
 
     /**
@@ -25352,6 +25386,226 @@ function levenshteinDistance(str1, str2) {
       return state;
     };
 
+    // --------------------------- FullBG Method ---------------------------
+
+    /**
+     * FullBG — a high-level wrapper over this.Emb() that keeps the
+     * embedded function running 100% in the BACKGROUND with a PERSISTENT
+     * unique ID.
+     *
+     * Differences from this.Emb():
+     *   • Run mode is LOCKED to 'bg' (separate --server process).
+     *   • A unique ID is derived from the owning func's runtime Name plus
+     *     the widget's config name — STABLE across parent restarts.
+     *   • A small disk record is written to `~/.syapp/fullbg/<id>.json`
+     *     holding the live process info (pid / port / name / source key
+     *     / args / source).
+     *   • On parent restart FullBG reads that record, verifies the
+     *     process is STILL ALIVE (SyPM registry first, then /proc
+     *     cmdline probe as fallback), and injects it as the Emb's
+     *     `bgProcess` — so Emb's internal reuse check short-circuits and
+     *     returns the same running process instead of spawning a new one.
+     *     ▶ Enter Func works immediately without re-spawning.
+     *   • The spawned process is marked `persistent: true` (both in the
+     *     SyPM registry AND in the in-memory record) plus `embType:
+     *     'fullbg'`. This makes EVERY parent-exit path skip it:
+     *       – _embKillAllBackgroundChildren(skip persistent flag)
+     *       – _hardKillDescendants(skip persistent registry entries)
+     *       – SyPM.listOrphans(exclude persistent DESCENDANTS — the
+     *         actual --server node process is a GRANDCHILD via the
+     *         PTY wrapper chain, so exclusion must cover the whole
+     *         subtree)
+     *     That is what makes the child survive Ctrl+C + relaunch so it
+     *     can be reconnected to.
+     *
+     * Explicit kill paths (widget ✕ Clear, --manage hard delete,
+     * SyPM.kill / SyPM.hardKill) are NOT affected — those always
+     * terminate the process. That is the "self usage" the operator
+     * asked for.
+     *
+     * @param {string} id - User/build ID
+     * @param {Object} [config] - Same options as this.Emb(), plus:
+     * @param {string} [config.name='default'] - Widget name (part of the unique ID)
+     * @param {string} [config.fullbgId] - Explicit unique ID override
+     * @returns {Promise<Object|null>} The embedded func instance, or null
+     */
+    this.FullBG = async (id, config = {}) => {
+      if (!this.Builds.has(id)) {
+        if (this.Log) console.log(`this.FullBG() Error - userBuild not found | BuildID: ${id}`);
+        return null;
+      }
+
+      const cfg = { name: 'default', ...config };
+      const safeName = String(cfg.name).replace(/[^a-zA-Z0-9_\-]/g, '_');
+
+      // Persistent unique ID — stable across parent restarts. Explicit
+      // override via `fullbgId`, otherwise derived from `this.Name` +
+      // widget name so different funcs / widgets never collide.
+      const uniqueId = (typeof cfg.fullbgId === 'string' && cfg.fullbgId)
+        ? cfg.fullbgId
+        : createHash('sha1').update(`${this.Name}::${safeName}`).digest('hex').slice(0, 16);
+
+      // Disk record — survives restarts.
+      const fullbgDir = path.join(os.homedir(), '.syapp', 'fullbg');
+      try { if (!fs.existsSync(fullbgDir)) fs.mkdirSync(fullbgDir, { recursive: true }); } catch (_) {}
+      const recordFile = path.join(fullbgDir, `${uniqueId}.json`);
+
+      // Read any previously persisted record.
+      let saved = null;
+      try {
+        if (fs.existsSync(recordFile)) {
+          const parsed = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+          if (parsed && typeof parsed === 'object') saved = parsed;
+        }
+      } catch (_) { saved = null; }
+
+      // Was the recorded process still alive? Verify against the SyPM
+      // registry first (so a RECYCLED PID cannot be mistaken for our
+      // process), then fall back to a Linux /proc cmdline probe.
+      const isSavedAlive = () => {
+        if (!saved || !saved.pid) return false;
+        try { process.kill(saved.pid, 0); } catch (_) { return false; }
+        try {
+          const reg = SyPM._loadRegistry();
+          const proc = reg.find(p => (saved.id && p.id === saved.id) || p.pid === saved.pid);
+          if (proc && proc.pid === saved.pid) return true;
+        } catch (_) {}
+        try {
+          if (fs.existsSync(`/proc/${saved.pid}/cmdline`)) {
+            const cmd = fs.readFileSync(`/proc/${saved.pid}/cmdline`, 'utf8');
+            if (/SyAPP\.(?:m?js|cjs)/.test(cmd) && cmd.includes('--server')) return true;
+          }
+        } catch (_) {}
+        return false;
+      };
+      const savedAlive = isSavedAlive();
+
+      // Emb's own state key is `emb_<name>` — FullBG uses the same name
+      // for the underlying Emb call, so this is the storage key we
+      // bootstrap / update so Emb's reuse check picks up the still-running
+      // process.
+      const embStorageKey = `emb_${cfg.name}`;
+
+      if (savedAlive && saved) {
+        let embState = this.Storages.Get(id, embStorageKey);
+        const adoptedBg = {
+          id: saved.id,
+          pid: saved.pid,
+          port: saved.port,
+          name: saved.name,
+          log: saved.log || null,
+          outputFile: saved.outputFile || null,
+          spawnSourceKey: saved.spawnSourceKey || null,
+          startedAt: saved.startedAt || Date.now(),
+          lastActivity: Date.now(),
+          persistent: true,
+          embType: 'fullbg'
+        };
+
+        if (!embState || typeof embState !== 'object') {
+          // Fresh session — bootstrap the Emb's state from the saved
+          // record so Emb renders its CLEAN view (▶ Enter Func / ✎ Edit)
+          // on the very first render after a restart, instead of falling
+          // back to the empty setup screen.
+          embState = {
+            source: (saved.code && String(saved.code).trim()) ? 'code' : (saved.filePath ? 'file' : 'none'),
+            filePath: saved.filePath || null,
+            code: saved.code || null,
+            saveMode: (saved.saveMode === 'path') ? 'path' : 'inline',
+            error: null,
+            pickMode: false,
+            editPanel: false,
+            morePanel: false,
+            setupPanel: false,
+            fallbackReadline: false,
+            fallbackOriginal: null,
+            command: null,
+            args: Array.isArray(saved.args) ? saved.args.slice() : [],
+            dropdown: (cfg.dropdown && typeof cfg.dropdown === 'object') ? { ...cfg.dropdown } : {},
+            pathMode: 'global',
+            runMode: 'bg',
+            outputEnabled: cfg.embOutput !== false,
+            autoApplyArgToDropdown: false,
+            bgProcess: adoptedBg
+          };
+          this.Storages.Set(id, embStorageKey, embState);
+        } else if (!embState.bgProcess || !embState.bgProcess.pid) {
+          // State exists but its bgProcess record was lost — adopt the
+          // saved process so the next Emb call reuses it.
+          embState.bgProcess = adoptedBg;
+          if (!embState.runMode) embState.runMode = 'bg';
+          this.Storages.Set(id, embStorageKey, embState);
+        } else if (embState.bgProcess.pid === saved.pid) {
+          // PIDs match — make sure the persistent flag is set (survives
+          // across toggling FullBG off/on for the same widget).
+          embState.bgProcess.persistent = true;
+          embState.bgProcess.embType = 'fullbg';
+          if (saved.port && embState.bgProcess.port !== saved.port) embState.bgProcess.port = saved.port;
+          if (saved.name && embState.bgProcess.name !== saved.name) embState.bgProcess.name = saved.name;
+          this.Storages.Set(id, embStorageKey, embState);
+        }
+      }
+
+      // Delegate to Emb with run mode LOCKED to 'bg' and an internal
+      // persistent marker so the spawned process is protected from the
+      // parent's exit-cleanup paths.
+      const embConfig = {
+        ...config,
+        runMode: 'bg',
+        _fullbgPersistent: true
+      };
+      delete embConfig.fullbgId;
+
+      const result = await this.Emb(id, embConfig);
+
+      // Re-save the current bgProcess to disk when it changed (fresh
+      // spawn, adoption, args edit, etc.). When nothing changed, no I/O
+      // is performed — safe to run on every refresh tick.
+      try {
+        const embState = this.Storages.Get(id, embStorageKey);
+        const bg = embState && embState.bgProcess;
+        if (bg && bg.pid) {
+          const changed = !saved
+            || saved.pid !== bg.pid
+            || saved.name !== bg.name
+            || saved.port !== bg.port
+            || saved.spawnSourceKey !== (bg.spawnSourceKey || null);
+
+          if (changed) {
+            const payload = {
+              uniqueId,
+              pid: bg.pid,
+              port: bg.port,
+              name: bg.name,
+              id: bg.id,
+              log: bg.log || null,
+              outputFile: bg.outputFile || null,
+              spawnSourceKey: bg.spawnSourceKey || null,
+              filePath: embState.filePath || null,
+              code: embState.code || null,
+              saveMode: embState.saveMode || 'inline',
+              args: Array.isArray(embState.args) ? embState.args : [],
+              startedAt: bg.startedAt || Date.now(),
+              savedAt: Date.now(),
+              persistent: true,
+              embType: 'fullbg'
+            };
+            try { fs.writeFileSync(recordFile, JSON.stringify(payload, null, 2), 'utf8'); } catch (_) {}
+          }
+
+          // Ensure the in-memory bgProcess carries the persistent flag
+          // so the next cleanup pass skips it.
+          if (bg.persistent !== true || bg.embType !== 'fullbg') {
+            bg.persistent = true;
+            bg.embType = 'fullbg';
+            this.Storages.Set(id, embStorageKey, embState);
+          }
+        }
+      } catch (_) { /* persistence is best-effort */ }
+
+      return result;
+    };
+
     // --------------------------- ReadLine Method ---------------------------
 
     /**
@@ -28290,6 +28544,34 @@ class ${cls} extends SyAPP.Func() {
           // arg editor) triggers a fresh restart automatically.
           const currentKey = __bgKey();
           if (existing.spawnSourceKey === currentKey) {
+            // NEW: FullBG mode — mark the REUSED process as persistent
+            // AND tag its registry entry with `embType: 'fullbg'`. Both
+            // flags are read by the exit-cleanup paths and by the
+            // --manage type filter. This makes the process survive the
+            // parent's termination even when it is being reused across
+            // renders (not freshly spawned).
+            if (parentCfg && parentCfg._fullbgPersistent) {
+              if (existing.id) {
+                try {
+                  const reg = SyPM._loadRegistry();
+                  const idx = reg.findIndex(p => p.id === existing.id);
+                  if (idx >= 0) {
+                    let changed = false;
+                    if (reg[idx].persistent !== true) {
+                      reg[idx].persistent = true;
+                      changed = true;
+                    }
+                    if (reg[idx].embType !== 'fullbg') {
+                      reg[idx].embType = 'fullbg';
+                      changed = true;
+                    }
+                    if (changed) SyPM._saveRegistry(reg);
+                  }
+                } catch (_) {}
+              }
+              if (existing.persistent !== true) existing.persistent = true;
+              if (existing.embType !== 'fullbg') existing.embType = 'fullbg';
+            }
             return existing; // reuse
           }
           // Source/args change → HARD-RESTART the EXISTING process.
@@ -28569,7 +28851,14 @@ class ${cls} extends SyAPP.Func() {
         return null;
       }
 
-      const processName = `syapp-bg-${port}-emb-${(cfg.name || 'default').replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
+      // NEW: distinct prefix between Emb and FullBG. This is what makes
+      // the two spawn types visually distinguishable in --manage, ps,
+      // and logs, and gives the --manage type filter a reliable
+      // name-based fallback for legacy entries (before embType was
+      // stored on the registry).
+      const __isFullbgPersistentForName = !!(parentCfg && parentCfg._fullbgPersistent);
+      const embTypePrefix = __isFullbgPersistentForName ? 'fullbg' : 'emb';
+      const processName = `syapp-bg-${port}-${embTypePrefix}-${(cfg.name || 'default').replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
       // Pass the Emb's args through to the spawned child so the child
       // process receives them via processArgs (populated from
       // `_plainArgs.slice(1)` in the child's CLI). Without this,
@@ -28607,6 +28896,34 @@ class ${cls} extends SyAPP.Func() {
         }
         SyPortLock.reassign(port, entry.pid, processName);
 
+        // NEW: mark the spawned process as persistent AND tag its
+        // registry entry with `embType`. Persistent flags survive the
+        // parent's exit-cleanup (see _embKillAllBackgroundChildren,
+        // _hardKillDescendants, and — critically — the FIXED
+        // SyPM.listOrphans which now excludes DESCENDANTS of
+        // persistent entries). `embType` is read by the --manage type
+        // filter and by any future inspection code.
+        const __isFullbgPersistent = !!(parentCfg && parentCfg._fullbgPersistent);
+        const __embType = __isFullbgPersistent ? 'fullbg' : 'emb';
+        try {
+          const reg = SyPM._loadRegistry();
+          const idx = reg.findIndex(p => p.id === entry.id);
+          if (idx >= 0) {
+            let changed = false;
+            if (__isFullbgPersistent && reg[idx].persistent !== true) {
+              reg[idx].persistent = true;
+              changed = true;
+            }
+            if (reg[idx].embType !== __embType) {
+              reg[idx].embType = __embType;
+              changed = true;
+            }
+            if (changed) SyPM._saveRegistry(reg);
+            if (__isFullbgPersistent) entry.persistent = true;
+            entry.embType = __embType;
+          }
+        } catch (_) { /* best-effort persistence */ }
+
         const spawnSourceKey = __bgKey();
 
         state.bgProcess = {
@@ -28623,7 +28940,9 @@ class ${cls} extends SyAPP.Func() {
           log: entry.log || null,
           spawnSourceKey,
           startedAt: Date.now(),
-          lastActivity: Date.now()
+          lastActivity: Date.now(),
+          embType: __embType,
+          ...(__isFullbgPersistent ? { persistent: true } : {})
         };
         this.Storages.Set(parentId, `emb_${cfg.name}`, state);
 
@@ -33021,18 +33340,48 @@ class SyPMManagerFunc extends SyAPP_Func {
     const searchKey = 'field_sypm_mgr_search';
     const selectedKey = 'sypm_mgr_selected';
     const confirmKey = 'sypm_mgr_confirm';
+    const typeKey = 'sypm_mgr_type_filter';
 
     if (curProps.__sypm_clear_search) {
       delete curProps.__sypm_clear_search;
       this.Storages.Delete(id, searchKey);
     }
 
+    // NEW: type filter — 'all' | 'emb' | 'fullbg'. Lets the operator
+    // narrow the --manage list to Emb-only or FullBG-only instances.
+    // The filter is applied BEFORE the search so search narrows WITHIN
+    // the chosen type.
+    if (curProps.__sypm_set_type_filter) {
+      const tf = String(curProps.__sypm_set_type_filter);
+      delete curProps.__sypm_set_type_filter;
+      if (tf === 'emb' || tf === 'fullbg' || tf === 'all') {
+        this.Storages.Set(id, typeKey, tf);
+      }
+    }
+    if (curProps.__sypm_clear_type_filter) {
+      delete curProps.__sypm_clear_type_filter;
+      this.Storages.Delete(id, typeKey);
+    }
+    const typeFilter = String(this.Storages.Get(id, typeKey) || 'all');
+
     const searchQuery = String(this.Storages.Get(id, searchKey) || '').trim();
     const totalCount = fullList.length;
 
     let list = fullList;
+    if (typeFilter !== 'all') {
+      list = list.filter(p => {
+        if (typeFilter === 'fullbg') {
+          return p.embType === 'fullbg' || (typeof p.name === 'string' && /-fullbg-/.test(p.name));
+        }
+        // 'emb' — new spawns carry embType:'emb'; legacy entries have no
+        // embType and use the `-emb-` name prefix (both spawn paths
+        // historically used it before the split).
+        return p.embType === 'emb' || (!p.embType && typeof p.name === 'string' && /-emb-/.test(p.name));
+      });
+    }
+
     if (searchQuery) {
-      list = fullList
+      list = list
         .map(p => ({ proc: p, score: _sypmNameMatchScore(p.name, searchQuery) }))
         .filter(x => x.score > 0)
         .sort((a, b) => b.score - a.score)
@@ -33086,7 +33435,12 @@ class SyPMManagerFunc extends SyAPP_Func {
     const isCard = viewStyle === 'card';
 
     // ---------- Header (single line) ----------
-    const headerCount = searchQuery
+    // NEW: reflect BOTH the type filter and the search in the "X of Y"
+    // denominator. Y is always the full registry pool (totalCount) so
+    // the operator sees how much of the registered set is currently
+    // visible, regardless of which filters are active.
+    const hasFilter = !!searchQuery || typeFilter !== 'all';
+    const headerCount = hasFilter
       ? `${list.length} of ${totalCount}`
       : String(list.length);
 
@@ -33116,6 +33470,23 @@ class SyPMManagerFunc extends SyAPP_Func {
         name: ColorText.dim('✕'),
         props: { __sypm_clear_search: true }
       });
+    }
+
+    // NEW: type filter row — All / Emb / FullBG. Filters the list to
+    // show only processes spawned by this.Emb() (`embType: 'emb'`) or
+    // this.FullBG() (`embType: 'fullbg'`). "All" shows both.
+    {
+      const tfBtn = (val, label) => ({
+        name: typeFilter === val
+          ? ColorText.bgGreen(ColorText.black(` ✓ ${label} `))
+          : ColorText.dim(`○ ${label}`),
+        props: { __sypm_set_type_filter: val }
+      });
+      this.Buttons(id, [
+        tfBtn('all', 'All'),
+        tfBtn('emb', 'Emb'),
+        tfBtn('fullbg', 'FullBG')
+      ]);
     }
 
     // ---------- Bulk toolbar / bulk confirmation ----------
@@ -38185,11 +38556,13 @@ function _genFuncJS(state, syappRelPath) {
           }
           cfg.saveMode = mode
           if (it.pathMode === 'relative') cfg.pathMode = 'relative'
-          if (it.runMode === 'normal') cfg.runMode = 'normal'
+          // FullBG is locked to background — no runMode override needed.
+          if (!it.fullBackground && it.runMode === 'normal') cfg.runMode = 'normal'
           if (it.embOutput === false) cfg.embOutput = false
           if (Array.isArray(it.args) && it.args.length > 0) cfg.args = it.args
           if (it.dropdown && Object.keys(it.dropdown).length) cfg.dropdown = it.dropdown
-          L.push(`${indent}await this.Emb(id, ${JSON.stringify(cfg)})`)
+          const _embMethod = it.fullBackground ? 'FullBG' : 'Emb'
+          L.push(`${indent}await this.${_embMethod}(id, ${JSON.stringify(cfg)})`)
           break
         }
         case 'chart': {
@@ -38329,6 +38702,7 @@ const _SB_METHOD_TO_ITEMTYPE = {
   Cells: 'cells',
   Grid: 'grid',
   Emb: 'emb',
+  FullBG: 'emb',
   Embs: 'embs',
   Get: 'route',
   Post: 'route',
@@ -38490,15 +38864,21 @@ function _sbMakeItemForMethod(methodName, id) {
       // with the runtime and forced every freshly created Emb to fall
       // back to path mode on its first export, breaking the recursive
       // inline behaviour for any nested Emb chain.
+      // FullBG shares the emb item type but is locked to background
+      // mode with persistent reconnection. The `fullBackground` marker
+      // routes rendering / exporting through this.FullBG() instead of
+      // this.Emb() — every other field behaves identically.
+      const isFullBG = methodName === 'FullBG'
       return {
         ...base,
-        name: 'emb_' + id,
+        name: (isFullBG ? 'fullbg_' : 'emb_') + id,
         filePath: '',
         code: '',
         saveMode: 'inline',
         pathMode: 'global',
         runMode: 'bg',
-        dropdown: {}
+        dropdown: {},
+        ...(isFullBG ? { fullBackground: true } : {})
       }
     }
     case 'chart':
@@ -41332,11 +41712,16 @@ class SelfBuilder extends SyAPP_Func {
           if (it.filePath) cfg.filePath = it.filePath
           if (it.code) cfg.code = it.code
           if (it.pathMode === 'relative') cfg.pathMode = 'relative'
-          if (it.runMode === 'normal') cfg.runMode = 'normal'
+          // FullBG is locked to background — no runMode override needed.
+          if (!it.fullBackground && it.runMode === 'normal') cfg.runMode = 'normal'
           if (it.embOutput === false) cfg.embOutput = false
           if (Array.isArray(it.args) && it.args.length > 0) cfg.args = it.args.slice()
           if (it.dropdown && Object.keys(it.dropdown).length) cfg.dropdown = it.dropdown
-          await this.Emb(id, cfg)
+          if (it.fullBackground) {
+            await this.FullBG(id, cfg)
+          } else {
+            await this.Emb(id, cfg)
+          }
 
           try {
             const embStorageKey = `emb_${it.name}`
@@ -41848,6 +42233,10 @@ class SelfBuilder extends SyAPP_Func {
         mkProp('saveMode', 'Save Mode (path|inline)', 'string')
         mkProp('args', 'Args (JSON array)', 'json')
         mkProp('dropdown', 'Dropdown Config', 'json')
+        // Toggle between this.Emb() and this.FullBG() — the FullBG
+        // variant runs 100% in background with a persistent unique ID
+        // that survives parent restarts.
+        mkToggle('fullBackground', 'FullBG (persistent bg)')
         break
       case 'readline':
         mkProp('name', 'Name', 'string')
@@ -42592,6 +42981,43 @@ function _sbCallToItem(call, sessionVar) {
         name: typeof cfg.name === 'string' ? cfg.name : `chart_${_sbNid()}`,
         data: parsedData,
         config: (cfg && typeof cfg === 'object') ? cfg : {}
+      };
+    }
+    case 'FullBG': {
+      // Persistent-background Emb wrapper — same config shape as Emb.
+      // Round-trips so `await this.FullBG(id, {...})` re-opens in the
+      // SelfBuilder as a proper item with `fullBackground: true`
+      // (instead of a raw code block).
+      const cfg = rest[0] !== undefined ? _sbObjArg(rest[0]) : {};
+      if (cfg === null) return null;
+
+      let inferredMode = 'inline';
+      if (cfg.saveMode === 'inline' || cfg.saveMode === 'path') {
+        inferredMode = cfg.saveMode;
+      } else if (cfg.filePath && !cfg.code) {
+        inferredMode = 'path';
+      } else if (cfg.code && !cfg.filePath) {
+        inferredMode = 'inline';
+      }
+
+      return {
+        type: 'emb',
+        fullBackground: true,
+        name: typeof cfg.name === 'string' ? cfg.name : `fullbg_${_sbNid()}`,
+        filePath: typeof cfg.filePath === 'string' ? cfg.filePath : '',
+        code: typeof cfg.code === 'string' ? cfg.code : '',
+        saveMode: inferredMode,
+        pathMode: (cfg.pathMode === 'global' || cfg.pathMode === 'relative')
+          ? cfg.pathMode
+          : (typeof cfg.filePath === 'string' && cfg.filePath && !path.isAbsolute(cfg.filePath)
+              ? 'relative'
+              : 'global'),
+        runMode: 'bg',
+        embOutput: cfg.embOutput === false ? false : true,
+        dropdown: (cfg.dropdown && typeof cfg.dropdown === 'object' && !Array.isArray(cfg.dropdown))
+          ? cfg.dropdown
+          : {},
+        args: Array.isArray(cfg.args) ? cfg.args : []
       };
     }
     case 'Emb': {
@@ -44170,6 +44596,13 @@ function _embKillAllBackgroundChildren(syapp) {
   try { _hybridShutdownAux(syapp); } catch (_) {}
   const records = _embCollectAllBackgroundRecords(syapp);
   for (const { bg } of records) {
+    // NEW: FullBG (persistent) children SURVIVE the parent's exit —
+    // the whole point of this.FullBG(): the process keeps running so it
+    // can be reconnected to on a subsequent launch. Explicit kill paths
+    // (widget ✕ Clear, --manage hard delete) still work — they go
+    // through SyPM.hardKill / SyPM.kill directly and never look at this
+    // flag.
+    if (bg.persistent === true) continue;
     // Drop the EmbOutput channel of this process.
     if (bg.outputFile) {
       try { fs.unwatchFile(bg.outputFile); } catch (_) {}
@@ -44207,8 +44640,11 @@ function _embKillAllBackgroundChildren(syapp) {
     }
   }
   // Clear the records AFTER signalling so subsequent renders do not
-  // try to reuse a dead pid.
-  for (const { func, sessionId, key, state } of records) {
+  // try to reuse a dead pid. Persistent (FullBG) records are NOT
+  // cleared — we keep them so the widget can still reach its process
+  // after a parent restart.
+  for (const { func, sessionId, key, state, bg } of records) {
+    if (bg && bg.persistent === true) continue;
     try {
       state.bgProcess = null;
       func.Storages.Set(sessionId, key, state);
@@ -44300,6 +44736,9 @@ function _hardKillDescendants(syapp) {
       // Processes started externally via SyPM (e.g. Proxy.js) must
       // survive the exit of this SyAPP.
       if (typeof proc.name !== 'string' || !/^syapp-bg-\d+/.test(proc.name)) continue;
+      // NEW: persistent (FullBG) entries survive the parent exit so the
+      // widget can reconnect to them after a relaunch. Skip them here.
+      if (proc.persistent === true) continue;
       const matchesDescendant =
         (proc.pid && descSet.has(proc.pid)) ||
         (proc.monitorPid && descSet.has(proc.monitorPid));
