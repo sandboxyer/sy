@@ -22319,7 +22319,12 @@ function levenshteinDistance(str1, str2) {
         restartBg:       `${nsKey}_restartbg`,
         // NEW: shows/hides the embedded func's this.EmbOutput() value in
         // the dropdown button text (ON by default)
-        toggleEmbOutput: `${nsKey}_toggleembout`
+        toggleEmbOutput: `${nsKey}_toggleembout`,
+        // NEW: full-background toggle — when ON, this.Emb() delegates to
+        // this.FullBG() (persistent background process with reconnectable
+        // unique id). Exposed from both the setup panel and the edit
+        // sub-panel so the user can flip the mode at any time.
+        toggleFullBackground: `${nsKey}_togglefullbg`
       };
 
       // ------------------------------------------------------------------
@@ -22494,6 +22499,20 @@ function levenshteinDistance(str1, str2) {
           // it ON forces runMode='bg'. Switching runMode to hybrid/normal
           // is LOCKED while server mode is ON (turn off server mode first).
           serverMode: cfg.serverMode === true,
+          // NEW: fullBackground — when true, this.Emb() call delegates to
+          // this.FullBG() instead of rendering its own Emb dropdown. The
+          // toggle is exposed in the Emb Setup / Config panel and locks
+          // the widget into persistent background mode:
+          //   • runMode is forced to 'bg',
+          //   • the child process is marked persistent (survives parent
+          //     exit — reconnectable on relaunch),
+          //   • a FullBG disk record is written under ~/.syapp/fullbg/
+          //     so re-entering the func adopts the still-running process
+          //     instead of spawning a fresh one.
+          // Toggling ON does not destroy the current configuration: the
+          // filePath / code / args / dropdown are preserved and simply
+          // forwarded to this.FullBG().
+          fullBackground: cfg.fullBackground === true,
           // NEW: run mode (bg vs normal), sourced EXCLUSIVELY from the
           // call-site config so the widget is 100% driven by the file.
           // Server mode forces 'bg' at boot.
@@ -22620,8 +22639,20 @@ function levenshteinDistance(str1, str2) {
         state.serverMode = false;
         __embStateMutated = true;
       }
+      // NEW: fullBackground migration — older persisted state entries do
+      // not carry the field; default is OFF so untouched widgets keep
+      // rendering as a regular Emb.
+      if (state.fullBackground === undefined) {
+        state.fullBackground = false;
+        __embStateMutated = true;
+      }
       // Server mode forces BG process mode at boot (defensive).
       if (state.serverMode === true && state.runMode !== 'bg') {
+        state.runMode = 'bg';
+        __embStateMutated = true;
+      }
+      // FullBG mode also forces BG process mode (defensive).
+      if (state.fullBackground === true && state.runMode !== 'bg') {
         state.runMode = 'bg';
         __embStateMutated = true;
       }
@@ -24358,6 +24389,54 @@ function levenshteinDistance(str1, str2) {
       }
 
       // ------------------------------------------------------------------
+      // NEW: FULLBG DELEGATION
+      //
+      // When the user toggled FullBG ON in the Setup / Config panel (or
+      // the Edit sub-panel), the widget now delegates EVERYTHING to
+      // this.FullBG() — which is itself a thin wrapper over this.Emb()
+      // that locks runMode='bg' and marks the spawned child as
+      // persistent (unique id stable across restarts, reconnectable via
+      // the FullBG disk record under ~/.syapp/fullbg/<uid>.json).
+      //
+      // To avoid infinite recursion (this.FullBG() calls this.Emb() in
+      // turn), we call this.FullBG(id, cfg) with a guard prop that stops
+      // the recursive this.Emb() from re-entering this branch. The guard
+      // is a per-call flag (`_fullbgInvoked`) which the FullBG wrapper
+      // itself sets before calling back into this.Emb() — so the check
+      // here is simply "am I called FROM FullBG?" — implemented via the
+      // `_fullbgPersistent` marker already on the cfg object.
+      //
+      // Only the widget WITH state.fullBackground === true is delegated;
+      // all other Emb widgets keep the exact behaviour captured below.
+      // ------------------------------------------------------------------
+      if (state.fullBackground === true && !cfg._fullbgPersistent) {
+        const __fullbgCfg = {
+          name: cfg.name,
+          args: Array.isArray(state.args) ? state.args.slice() : [],
+          dropdown: state.dropdown && typeof state.dropdown === 'object'
+            ? { ...state.dropdown } : undefined,
+          embOutput: state.outputEnabled !== false,
+          // Carry over the source shape so FullBG's rehydration path
+          // has the same input the widget itself has.
+          filePath: state.filePath || undefined,
+          code: state.code || undefined,
+          saveMode: state.saveMode || undefined,
+          pathMode: state.pathMode || undefined
+        };
+        // Propagate the current page prop (same convention used by the
+        // rest of this method) so navigation stays contextual.
+        try {
+          return await this.FullBG(id, __fullbgCfg);
+        } catch (e) {
+          // Fall through to the regular render path on failure — the
+          // underlying plain Emb dropdown will still show, so the user
+          // is never left with an empty widget.
+          state.error = `FullBG delegation failed: ${e.message || e}`;
+          this.Storages.Set(id, storageKey, state);
+        }
+      }
+
+      // ------------------------------------------------------------------
       // Render the management DropDown
       //
       // Two visual modes, driven by whether a source has been chosen:
@@ -24391,6 +24470,54 @@ function levenshteinDistance(str1, str2) {
         this.Alert(id,
           `📡 Embedded output: ${state.outputEnabled ? 'ON' : 'OFF'}`,
           { duration: 1800 });
+      }
+
+      // ---------------- FullBG toggle ----------------
+      // Flips this.Emb() into persistent background mode: the widget then
+      // delegates to this.FullBG() and the spawned child is marked
+      // persistent (survives parent exit — reconnectable on relaunch).
+      //
+      // Turning FullBG ON forces runMode='bg' (background process is
+      // required by FullBG). Turning OFF does NOT kill the running
+      // process — the user can still explicitly Clear the widget; we
+      // only clear the in-memory bgProcess record so a fresh Emb render
+      // spawns a new child on the next pass. The FullBG disk record is
+      // left in place so re-toggling ON resumes the previous process.
+      if (curProps[P.toggleFullBackground]) {
+        delete curProps[P.toggleFullBackground];
+        state.fullBackground = !state.fullBackground;
+
+        if (state.fullBackground) {
+          // FullBG requires background process mode.
+          if (state.runMode === 'hybrid') {
+            try { this._embHybridRelease(id, state, cfg); } catch (_) {}
+          }
+          if (state.bgProcess && state.bgProcess.pid) {
+            // If a non-persistent bg child is live, tear it down so the
+            // next render spawns through the FullBG path (persistent).
+            if (state.bgProcess.persistent !== true) {
+              try { _embKillBackgroundProcess(state.bgProcess); } catch (_) {}
+              state.bgProcess = null;
+            }
+          }
+          state.runMode = 'bg';
+        } else {
+          // Reverting to normal Emb: drop any in-flight persistent record
+          // owned by FullBG so subsequent renders go through Emb's own
+          // spawn path. The FullBG disk record is NOT touched.
+          if (state.bgProcess && state.bgProcess.persistent === true) {
+            state.bgProcess = null;
+          }
+        }
+
+        this.Storages.Set(id, storageKey, state);
+        if (outerFilePath) { try { _embDiskSave(outerFilePath, diskKey, state); } catch (_) {} }
+        __embPersistArgsToHost();
+        this.Alert(id,
+          state.fullBackground
+            ? '🧷 FullBG: ON — widget delegates to this.FullBG() (persistent background)'
+            : '○ FullBG: OFF — widget uses normal this.Emb() behaviour',
+          { duration: 2600 });
       }
 
       // ---------------- EmbOutput value ----------------
@@ -24548,6 +24675,23 @@ function levenshteinDistance(str1, str2) {
                   : ColorText.dim('○ Output: OFF'),
                 props: { [P.toggleEmbOutput]: true }
               });
+
+              // ---- FullBG mode (persistent background — delegates to this.FullBG) ----
+              // When ON, the widget delegates to this.FullBG(): the child
+              // is spawned as a persistent background process whose unique
+              // id survives parent restarts. Re-entering the func adopts
+              // the same live process instead of spawning a fresh one.
+              this.Button(id, { name: ' ' });
+              this.Button(id, { name: ColorText.dim('FullBG mode (persistent background):') });
+              this.Button(id, {
+                name: state.fullBackground === true
+                  ? ColorText.bgGreen(ColorText.black(' ✓ FullBG: ON ')) + ColorText.dim(' (delegates to this.FullBG)')
+                  : ColorText.dim('○ FullBG: OFF') + ColorText.dim(' (normal this.Emb)'),
+                props: { [P.toggleFullBackground]: true }
+              });
+              if (state.fullBackground === true) {
+                this.Button(id, { name: ColorText.dim('🔒 Run mode locked to BG while FullBG is ON') });
+              }
 
               // ---- Server mode (external accessibility) ----
               // Toggles whether this Emb's child process can be reached
@@ -24995,6 +25139,20 @@ function levenshteinDistance(str1, str2) {
             name: ColorText.brightYellow('↻ Restart BG'),
             props: { [P.restartBg]: true }
           });
+        }
+
+        // NEW: FullBG toggle — delegates the widget to this.FullBG()
+        // (persistent background process, reconnectable on relaunch).
+        this.Button(id, { name: ' ' });
+        this.Button(id, { name: ColorText.dim('FullBG mode (persistent background):') });
+        this.Button(id, {
+          name: state.fullBackground === true
+            ? ColorText.bgGreen(ColorText.black(' ✓ FullBG: ON ')) + ColorText.dim(' (delegates to this.FullBG)')
+            : ColorText.dim('○ FullBG: OFF') + ColorText.dim(' (normal this.Emb)'),
+          props: { [P.toggleFullBackground]: true }
+        });
+        if (state.fullBackground === true) {
+          this.Button(id, { name: ColorText.dim('🔒 Run mode locked to BG while FullBG is ON') });
         }
 
         // NEW: Server mode toggle — unlocks the Emb child for external
@@ -30364,6 +30522,11 @@ class ${cls} extends SyAPP.Func() {
       if (state.serverMode === true) {
         lines.push(`  serverMode: true,`);
       }
+      // Persist fullBackground (only when ON — OFF is the default) so a
+      // re-parse preserves the widget's chosen mode.
+      if (state.fullBackground === true) {
+        lines.push(`  fullBackground: true,`);
+      }
       // Persist the EmbOutput toggle only when it was turned OFF
       // (ON is the default).
       if (state.outputEnabled === false) {
@@ -30506,6 +30669,11 @@ class ${cls} extends SyAPP.Func() {
       }
       if (state.serverMode === true) {
         lines.push(`  serverMode: true,`);
+      }
+      // Persist fullBackground (only when ON) so re-parsing the snippet
+      // preserves the widget's FullBG mode.
+      if (state.fullBackground === true) {
+        lines.push(`  fullBackground: true,`);
       }
       const ddOut = {};
       if (state.dropdown && typeof state.dropdown === 'object') {
@@ -39034,6 +39202,9 @@ function _embDiskSave(outerFilePath, embName, storageEntry) {
       // NEW: persist serverMode (external accessibility toggle) so a
       // hard restart re-opens the widget with the same lock state.
       serverMode: (storageEntry && storageEntry.serverMode === true),
+      // NEW: persist fullBackground (FullBG delegation toggle) so a
+      // hard restart re-opens the widget in the same mode.
+      fullBackground: (storageEntry && storageEntry.fullBackground === true),
       updatedAt: Date.now()
     };
     fs.writeFileSync(f, JSON.stringify(payload, null, 2), 'utf8');
