@@ -3166,6 +3166,13 @@ main
                     monitorPid: proc.monitorPid || 'N/A',
                     type: proc.type || 'node_script',
                     embType: proc.embType || null,
+                    // NEW: serverMode flag surfaced so --manage's Server
+                    // filter can identify process that are reachable via
+                    // --connect / this.Connection(). External --server
+                    // CLI hosts, --bg processes and Emb widgets unlocked
+                    // via their server-mode toggle carry serverMode:true;
+                    // Emb children without server mode carry false.
+                    serverMode: proc.serverMode === true,
                     command: proc.config?.command || proc.path,
                     tries: proc.config?.currentTries || 0,
                     autoRestart: proc.isAutoRestart ? 'Yes' : 'No',
@@ -3220,6 +3227,8 @@ main
                 monitorPid: proc.monitorPid || 'N/A',
                 type: proc.type || 'node_script',
                 embType: proc.embType || null,
+                // NEW: serverMode flag surfaced for --manage's Server filter.
+                serverMode: proc.serverMode === true,
                 command: proc.config?.command || proc.path,
                 tries: proc.config?.currentTries || 0,
                 autoRestart: proc.isAutoRestart ? 'Yes' : 'No',
@@ -22472,9 +22481,23 @@ function levenshteinDistance(str1, str2) {
           // this setting controls only what the generated snippet and
           // the host-file write-back show.
           pathMode: (cfg.pathMode === 'global' || cfg.pathMode === 'relative') ? cfg.pathMode : 'global',
+          // NEW: serverMode — when true, the Emb child is spawned as a
+          // real '--server' host (accessed via --connect / this.Connection
+          // with the same functionality as an external server). When
+          // false (default), the child has SYAPP_EMB_MODE=1 and is
+          // locked from --connect / this.Connection() — only the Emb's
+          // own Enter Func can reach it (via _runRemoteSession directly).
+          //
+          // Server mode is inherently a background process mode. Toggling
+          // it ON forces runMode='bg'. Switching runMode to hybrid/normal
+          // is LOCKED while server mode is ON (turn off server mode first).
+          serverMode: cfg.serverMode === true,
           // NEW: run mode (bg vs normal), sourced EXCLUSIVELY from the
           // call-site config so the widget is 100% driven by the file.
-          runMode: (cfg.runMode === 'normal' || cfg.runMode === 'bg' || cfg.runMode === 'hybrid') ? cfg.runMode : 'hybrid',
+          // Server mode forces 'bg' at boot.
+          runMode: cfg.serverMode === true
+            ? 'bg'
+            : ((cfg.runMode === 'normal' || cfg.runMode === 'bg' || cfg.runMode === 'hybrid') ? cfg.runMode : 'hybrid'),
           // NEW: show the embedded func's this.EmbOutput() value in the
           // dropdown text. ON by default; `embOutput: false` disables it.
           outputEnabled: cfg.embOutput !== false,
@@ -22588,6 +22611,16 @@ function levenshteinDistance(str1, str2) {
       }
       if (state.command === undefined) {
         state.command = null;
+        __embStateMutated = true;
+      }
+      // NEW: serverMode migration for older persisted state entries.
+      if (state.serverMode === undefined) {
+        state.serverMode = false;
+        __embStateMutated = true;
+      }
+      // Server mode forces BG process mode at boot (defensive).
+      if (state.serverMode === true && state.runMode !== 'bg') {
+        state.runMode = 'bg';
         __embStateMutated = true;
       }
       if (__embStateMutated) {
@@ -23301,6 +23334,13 @@ function levenshteinDistance(str1, str2) {
       if (curProps[P.toggleRunMode]) {
         const __reqMode = String(curProps[P.toggleRunMode]);
         delete curProps[P.toggleRunMode];
+
+        // NEW: Server mode locks the run mode. Turn off Server Mode first.
+        if (state.serverMode === true) {
+          this.Alert(id, '🔒 Server mode is ON. Turn off Server Mode first to change run mode.', { duration: 4000 });
+          return null;
+        }
+
         const nextMode = (__reqMode === 'hybrid' || __reqMode === 'bg' || __reqMode === 'normal')
           ? __reqMode
           : ((state.runMode === 'bg') ? 'normal' : 'bg');
@@ -23357,6 +23397,58 @@ function levenshteinDistance(str1, str2) {
         this.Storages.Set(id, storageKey, state);
         if (outerFilePath) { try { _embDiskSave(outerFilePath, diskKey, state); } catch (_) {} }
         this.Alert(id, '↻ Background process restart scheduled', { duration: 2000 });
+      }
+
+      // ---------------- Server-mode toggle ----------------
+      // Locks/unlocks the Emb's child process for external access:
+      //
+      //   ON  → child spawns WITHOUT SYAPP_EMB_MODE → /info reports
+      //         serverMode:'external' → reachable via --connect and
+      //         this.Connection() just like a real '--server' host.
+      //   OFF → child spawns WITH SYAPP_EMB_MODE=1 → /info reports
+      //         serverMode:'emb' → LOCKED from --connect / Connection;
+      //         only the Emb's own Enter Func can reach it (via
+      //         _runRemoteSession directly).
+      //
+      // Enabling server-mode while in hybrid or same-process mode FORCES
+      // runMode='bg' — the toggle handler kills any existing hybrid
+      // auxiliary registration or same-process state, so the next render
+      // spawns a proper --server child.
+      //
+      // A warning is shown at the moment of the switch so the operator
+      // clearly sees that the widget changed its runtime mode.
+      if (curProps[P.toggleServerMode]) {
+        delete curProps[P.toggleServerMode];
+        const prevServerMode = state.serverMode === true;
+        const prevRunMode = state.runMode;
+        const nextServerMode = !prevServerMode;
+
+        if (nextServerMode) {
+          // Turning ON: force bg process mode.
+          if (prevRunMode === 'hybrid') {
+            try { this._embHybridRelease(id, state, cfg); } catch (_) {}
+          }
+          if (state.bgProcess && state.bgProcess.pid) {
+            _embKillBackgroundProcess(state.bgProcess);
+            state.bgProcess = null;
+          }
+          state.runMode = 'bg';
+        }
+
+        state.serverMode = nextServerMode;
+        this.Storages.Set(id, storageKey, state);
+        if (outerFilePath) { try { _embDiskSave(outerFilePath, diskKey, state); } catch (_) {} }
+        __embPersistArgsToHost();
+
+        if (nextServerMode) {
+          if (prevRunMode === 'bg') {
+            this.Alert(id, `✓ Server mode ON — Emb process is now reachable via --connect (bg mode preserved)`, { duration: 4000 });
+          } else {
+            this.Alert(id, `⚠ Server mode ON — Emb switched from "${prevRunMode}" to BG process mode. Now reachable via --connect.`, { duration: 6000 });
+          }
+        } else {
+          this.Alert(id, `○ Server mode OFF — Emb is locked from --connect (still BG-mode for its own Enter Func)`, { duration: 4000 });
+        }
       }
 
       // ------------------------------------------------------------------
@@ -24394,6 +24486,24 @@ function levenshteinDistance(str1, str2) {
                 props: { [P.toggleEmbOutput]: true }
               });
 
+              // ---- Server mode (external accessibility) ----
+              // Toggles whether this Emb's child process can be reached
+              // via a simple `syapp --connect <port>` and this.Connection().
+              // Default OFF (locked). Enabling forces BG process mode.
+              this.Button(id, { name: ' ' });
+              this.Button(id, { name: ColorText.dim('Server mode (--connect access):') });
+              this.Button(id, {
+                name: state.serverMode === true
+                  ? ColorText.bgGreen(ColorText.black(' ✓ Server Mode: ON ')) + ColorText.dim(' (--connect OK)')
+                  : ColorText.dim('○ Server Mode: OFF') + ColorText.dim(' (locked)'),
+                props: { [P.toggleServerMode]: true }
+              });
+              if (state.serverMode === true) {
+                this.Button(id, { name: ColorText.dim('🔒 Run mode locked while Server Mode is ON') });
+              } else if (state.runMode === 'hybrid' || state.runMode === 'normal') {
+                this.Button(id, { name: ColorText.brightYellow('⚠ Enabling Server Mode will switch to BG process mode') });
+              }
+
               if (state.error) {
                 this.Button(id, { name: ' ' });
                 this.Button(id, { name: ColorText.red('⚠ ' + state.error) });
@@ -24797,6 +24907,25 @@ function levenshteinDistance(str1, str2) {
             name: ColorText.brightYellow('↻ Restart BG'),
             props: { [P.restartBg]: true }
           });
+        }
+
+        // NEW: Server mode toggle — unlocks the Emb child for external
+        // access via --connect / this.Connection(). Default OFF (locked).
+        // Enabling server mode while in hybrid/same-process switches the
+        // widget to BG process mode (with a warning), and locks the run
+        // mode toggle until server mode is turned off again.
+        this.Button(id, { name: ' ' });
+        this.Button(id, { name: ColorText.dim('Server mode (--connect access):') });
+        this.Button(id, {
+          name: state.serverMode === true
+            ? ColorText.bgGreen(ColorText.black(' ✓ Server Mode: ON ')) + ColorText.dim(' (--connect OK)')
+            : ColorText.dim('○ Server Mode: OFF') + ColorText.dim(' (locked)'),
+          props: { [P.toggleServerMode]: true }
+        });
+        if (state.serverMode === true) {
+          this.Button(id, { name: ColorText.dim('🔒 Run mode locked while Server Mode is ON') });
+        } else if (state.runMode === 'hybrid' || state.runMode === 'normal') {
+          this.Button(id, { name: ColorText.brightYellow('⚠ Enabling Server Mode will switch to BG process mode') });
         }
 
         // EmbOutput on/off — ON by default for every new this.Emb().
@@ -27373,12 +27502,34 @@ class ${cls} extends SyAPP.Func() {
         let restoreError = null;
 
         try {
+          // NEW: strict server-mode gate for this.Connection().
+          //
+          // `_verifyRemote` returns the /info payload. An 'emb' serverMode
+          // means the target is an Emb child locked from external access
+          // (its widget's server-mode toggle is off). Refuse — so only
+          // real '--server <port>' hosts, --bg servers, and Emb widgets
+          // with server mode ON can be connected via this.Connection().
+          //
+          // NOTE: this.Emb()'s own ▶ Enter Func does NOT go through this
+          // path — it calls _runRemoteSession() directly, so the Emb's
+          // own Enter Func is unaffected by the server-mode lock and
+          // keeps its exact same functionality. That's what makes
+          // "Connection works 100% in one Emb button click Enter Func
+          // even when not in --server mode" hold.
+          let _info = null;
           try {
-            await syapp._verifyRemote(state.port, state.url);
+            _info = await syapp._verifyRemote(state.port, state.url);
           } catch (e) {
             state.error = `Cannot connect to ${state.url}:${state.port} — ${e.message}`;
             this.Storages.Set(id, storageKey, state);
             restoreError = `❌ ${state.error}`;
+            return;
+          }
+
+          if (_info && _info.serverMode === 'emb') {
+            state.error = `Target at ${state.url}:${state.port} is running in EMB mode (locked). Only '--server <port>' hosts are allowed. Enable Server Mode on the Emb widget or start the app with '--server <port>'.`;
+            this.Storages.Set(id, storageKey, state);
+            restoreError = `🔒 ${state.error}`;
             return;
           }
 
@@ -28749,12 +28900,16 @@ class ${cls} extends SyAPP.Func() {
       // the key is a hash of the code: editing the code restarts the child.
       const __bgKey = () => {
         const argsKey = JSON.stringify(Array.isArray(state.args) ? state.args : []);
+        // NEW: server-mode participates in the key so toggling it forces
+        // a fresh spawn (the new ambient env changes /info's serverMode
+        // field, so a reused process would keep the old lock state).
+        const smKey = state.serverMode === true ? 'sv1' : 'sv0';
         if (state.saveMode === 'inline' && state.code && String(state.code).trim()) {
-          return `inline:${createHash('sha1').update(String(state.code)).digest('hex')}|args:${argsKey}`;
+          return `inline:${createHash('sha1').update(String(state.code)).digest('hex')}|args:${argsKey}|${smKey}`;
         }
         return state.filePath
-          ? `file:${state.filePath}|args:${argsKey}`
-          : `code:${(state.code || '').slice(0, 512)}|args:${argsKey}`;
+          ? `file:${state.filePath}|args:${argsKey}|${smKey}`
+          : `code:${(state.code || '').slice(0, 512)}|args:${argsKey}|${smKey}`;
       };
 
       // ---------------- Reuse / restart existing process ----------------
@@ -29179,7 +29334,19 @@ class ${cls} extends SyAPP.Func() {
       const argsForCmd = Array.isArray(state.args)
         ? state.args.map(a => JSON.stringify(String(a)))
         : [];
-      const cmd = `${process.execPath} "${syappJsPath}" --server ${port} "${targetFile}"${argsForCmd.length > 0 ? ' ' + argsForCmd.join(' ') : ''}`;
+      // NEW: server-mode gating via environment variables.
+      //   • SYAPP_EMB_MODE=1    → child's /info reports serverMode:'emb'
+      //                           (locked from --connect and Connection).
+      //   • SYAPP_REGISTERED=1  → parent already registered this PID in
+      //                           SyPM; child skips self-registration.
+      // When state.serverMode is true, the child reports
+      // serverMode:'external' (accessible via --connect) — matching the
+      // user's request to unlock strictly through the Emb's server-mode
+      // toggle in its self-usage config.
+      const __embEnvPrefix = state.serverMode === true
+        ? 'SYAPP_REGISTERED=1'
+        : 'SYAPP_EMB_MODE=1 SYAPP_REGISTERED=1';
+      const cmd = `${__embEnvPrefix} ${process.execPath} "${syappJsPath}" --server ${port} "${targetFile}"${argsForCmd.length > 0 ? ' ' + argsForCmd.join(' ') : ''}`;
 
       try {
         try { SyPM.cleanup(); } catch (_) {}
@@ -29230,9 +29397,19 @@ class ${cls} extends SyAPP.Func() {
               reg[idx].embType = __embType;
               changed = true;
             }
+            // NEW: serverMode flag on the registry entry — distinguishes
+            // Emb children locked from --connect (false, default) from
+            // Emb children unlocked via the widget's server-mode toggle
+            // (true — reachable via --connect / Connection).
+            const __smFlag = state.serverMode === true;
+            if (reg[idx].serverMode !== __smFlag) {
+              reg[idx].serverMode = __smFlag;
+              changed = true;
+            }
             if (changed) SyPM._saveRegistry(reg);
             if (__isFullbgPersistent) entry.persistent = true;
             entry.embType = __embType;
+            entry.serverMode = __smFlag;
           }
         } catch (_) { /* best-effort persistence */ }
 
@@ -29254,6 +29431,9 @@ class ${cls} extends SyAPP.Func() {
           startedAt: Date.now(),
           lastActivity: Date.now(),
           embType: __embType,
+          // NEW: carry serverMode on the bgProcess record so callers
+          // can inspect whether this child is externally reachable.
+          serverMode: state.serverMode === true,
           ...(__isFullbgPersistent ? { persistent: true } : {})
         };
         this.Storages.Set(parentId, `emb_${cfg.name}`, state);
@@ -29777,6 +29957,10 @@ class ${cls} extends SyAPP.Func() {
       if (state.runMode === 'normal') {
         lines.push(`  runMode: 'normal',`);
       }
+      // Persist server-mode (only when ON — OFF is the default).
+      if (state.serverMode === true) {
+        lines.push(`  serverMode: true,`);
+      }
       // Persist the EmbOutput toggle only when it was turned OFF
       // (ON is the default).
       if (state.outputEnabled === false) {
@@ -29855,6 +30039,9 @@ class ${cls} extends SyAPP.Func() {
         if (state.runMode === 'normal') {
           lines.push(`  runMode: 'normal',`);
         }
+        if (state.serverMode === true) {
+          lines.push(`  serverMode: true,`);
+        }
         const ddOut = {};
         if (state.dropdown && typeof state.dropdown === 'object') {
           for (const k of ['up_buttontext', 'down_buttontext', 'up_emoji', 'down_emoji']) {
@@ -29913,6 +30100,9 @@ class ${cls} extends SyAPP.Func() {
       }
       if (state.runMode === 'bg') {
         lines.push(`  runMode: 'bg',`);
+      }
+      if (state.serverMode === true) {
+        lines.push(`  serverMode: true,`);
       }
       const ddOut = {};
       if (state.dropdown && typeof state.dropdown === 'object') {
@@ -33642,7 +33832,13 @@ class SyPMManagerFunc extends SyAPP_Func {
   _renderListView(id) {
     let fullList = [];
     try {
-      fullList = SyPM.list().filter(p => p.name && String(p.name).startsWith('syapp-bg-'));
+      // NEW: include --server processes so they appear in --manage under
+      // the new "Server" filter (after "FullBG"). The Server filter is
+      // the set of processes reachable via --connect / this.Connection().
+      fullList = SyPM.list().filter(p => p.name && (
+        String(p.name).startsWith('syapp-bg-') ||
+        String(p.name).startsWith('syapp-server-')
+      ));
     } catch (e) {
       this.Text(id, ColorText.red(`Error reading registry: ${e.message}`));
       return;
@@ -33659,14 +33855,15 @@ class SyPMManagerFunc extends SyAPP_Func {
       this.Storages.Delete(id, searchKey);
     }
 
-    // NEW: type filter — 'all' | 'emb' | 'fullbg'. Lets the operator
-    // narrow the --manage list to Emb-only or FullBG-only instances.
-    // The filter is applied BEFORE the search so search narrows WITHIN
-    // the chosen type.
+    // NEW: type filter — 'all' | 'emb' | 'fullbg' | 'server'. Lets the
+    // operator narrow the --manage list. The "Server" filter is the set
+    // of processes reachable via --connect / this.Connection() (real
+    // --server CLI hosts, --bg servers, and Emb widgets unlocked via
+    // their server-mode toggle).
     if (curProps.__sypm_set_type_filter) {
       const tf = String(curProps.__sypm_set_type_filter);
       delete curProps.__sypm_set_type_filter;
-      if (tf === 'emb' || tf === 'fullbg' || tf === 'all') {
+      if (tf === 'emb' || tf === 'fullbg' || tf === 'all' || tf === 'server') {
         this.Storages.Set(id, typeKey, tf);
       }
     }
@@ -33684,6 +33881,15 @@ class SyPMManagerFunc extends SyAPP_Func {
       list = list.filter(p => {
         if (typeFilter === 'fullbg') {
           return p.embType === 'fullbg' || (typeof p.name === 'string' && /-fullbg-/.test(p.name));
+        }
+        // NEW: 'server' — real --server CLI hosts (`embType:'server'`),
+        // --bg processes (`embType:'bg'`, serverMode:true), and Emb
+        // widgets that were unlocked via their server-mode toggle.
+        // All of these are reachable via --connect / Connection.
+        if (typeFilter === 'server') {
+          return p.embType === 'server'
+              || p.serverMode === true
+              || (typeof p.name === 'string' && /^syapp-server-/.test(p.name));
         }
         // 'emb' — new spawns carry embType:'emb'; legacy entries have no
         // embType and use the `-emb-` name prefix (both spawn paths
@@ -33797,7 +34003,11 @@ class SyPMManagerFunc extends SyAPP_Func {
       this.Buttons(id, [
         tfBtn('all', 'All'),
         tfBtn('emb', 'Emb'),
-        tfBtn('fullbg', 'FullBG')
+        tfBtn('fullbg', 'FullBG'),
+        // NEW: "Server" filter (after FullBG). Shows processes reachable
+        // via --connect / this.Connection() — real --server hosts,
+        // --bg servers, and Emb widgets with server mode ON.
+        tfBtn('server', 'Server')
       ]);
     }
 
@@ -33907,7 +34117,8 @@ class SyPMManagerFunc extends SyAPP_Func {
     // ---------- Process instances ----------
     for (let idx = 0; idx < list.length; idx++) {
       const p = list[idx];
-      const m = String(p.name).match(/syapp-bg-(\d+)/);
+      // NEW: match both `syapp-bg-<port>` and `syapp-server-<port>` names.
+      const m = String(p.name).match(/(?:syapp-bg|syapp-server)-(\d+)/);
       const port = m ? parseInt(m[1], 10) : null;
       const isRunning = p.status === 'Running' || p.status === 'Restarting';
       const statusStr = p.status === 'Running' ? ColorText.green('● Running')
@@ -38384,6 +38595,9 @@ function _embDiskSave(outerFilePath, embName, storageEntry) {
       pathMode: (storageEntry && (storageEntry.pathMode === 'global' || storageEntry.pathMode === 'relative'))
         ? storageEntry.pathMode
         : 'global',
+      // NEW: persist serverMode (external accessibility toggle) so a
+      // hard restart re-opens the widget with the same lock state.
+      serverMode: (storageEntry && storageEntry.serverMode === true),
       updatedAt: Date.now()
     };
     fs.writeFileSync(f, JSON.stringify(payload, null, 2), 'utf8');
@@ -40063,7 +40277,11 @@ class SelfBuilder extends SyAPP_Func {
         }
 
         const processName = `syapp-bg-${port}-sbtest`
-        const cmd = `${process.execPath} "${runtimeJs}" --server ${port} "${producedPath}"`
+        // NEW: SelfBuilder test children are locked from --connect and
+        // this.Connection() (SYAPP_EMB_MODE=1 → serverMode:'emb'). The
+        // parent already registered this PID (SYAPP_REGISTERED=1 skips
+        // child-side self-registration).
+        const cmd = `SYAPP_EMB_MODE=1 SYAPP_REGISTERED=1 ${process.execPath} "${runtimeJs}" --server ${port} "${producedPath}"`
 
         // Spawn.
         try {
@@ -45418,6 +45636,12 @@ function _startStreamingServer(syapp, port, host) {
         clients: clients.size,
         port,
         host,
+        // NEW: serverMode distinguishes a real '--server <port>' host
+        // (external — connectable via --connect / this.Connection())
+        // from an Emb-locked child process. Emb children spawn with
+        // SYAPP_EMB_MODE=1 (unless the widget has server-mode ON) and
+        // SelfBuilder test children also set SYAPP_EMB_MODE=1.
+        serverMode: process.env.SYAPP_EMB_MODE === '1' ? 'emb' : 'external',
         mainFunc: syapp && syapp.MainFunc ? syapp.MainFunc.Name : null
       }))
       return
@@ -45471,6 +45695,46 @@ function _startStreamingServer(syapp, port, host) {
  */
 async function _connectStreamingHost(port, host) {
   const baseUrl = `http://${host}:${port}`
+
+  // NEW: strict server-mode gate for --connect.
+  //
+  // Targets that identify themselves as Emb-locked (serverMode:'emb') —
+  // Emb children without server-mode toggle, SelfBuilder test children —
+  // are refused here. Only real '--server <port>' hosts, --bg servers,
+  // and Emb widgets with server-mode ON are reachable via --connect.
+  try {
+    const _infoRes = await new Promise((resolve, reject) => {
+      const _reqInfo = http.get(`${baseUrl}/info`, { timeout: 3000 }, (res) => {
+        let body = ''
+        res.setEncoding('utf8')
+        res.on('data', c => body += c)
+        res.on('end', () => {
+          try { resolve(JSON.parse(body)) } catch (e) { reject(e) }
+        })
+        res.on('error', reject)
+      })
+      _reqInfo.on('error', reject)
+      _reqInfo.on('timeout', () => { try { _reqInfo.destroy() } catch (_) {} reject(new Error('timeout')) })
+    })
+    if (_infoRes && _infoRes.serverMode === 'emb') {
+      process.stderr.write(ColorText.brightRed(
+        `❌ Cannot connect: target on port ${port} is an Emb process (locked by Emb server-mode).\n`
+      ))
+      process.stderr.write(ColorText.dim(
+        `   Only apps started with '--server <port>' (or --bg, or Emb with server mode ON) are reachable.\n`
+      ))
+      process.stderr.write(ColorText.dim(
+        `   Enable Server Mode from the Emb widget's ⚙ Setup / Config panel, then retry.\n`
+      ))
+      throw new Error('target is Emb-locked (serverMode=emb)')
+    }
+  } catch (e) {
+    if (e && e.message && e.message.includes('Emb-locked')) {
+      throw e
+    }
+    // Other errors (timeout, ECONNREFUSED, parse) — let the existing
+    // connect flow surface them via its own error handling.
+  }
 
   process.stderr.write(`Connecting to ${baseUrl}...\n`)
 
@@ -48896,6 +49160,57 @@ ${_vc.brightYellow('NOTES')}
       _installCtrlC(app)
       if (_streamMode === 'server') {
         _startStreamingServer(app, _streamPort, _streamHost)
+        // NEW: Register this --server process in SyPM as a "Server" type
+        // so it appears under the "Server" filter of `--manage`. Skip
+        // when a parent already registered us (Emb children, --bg
+        // children, SelfBuilder test children — they set
+        // SYAPP_REGISTERED=1 to signal "skip self-registration").
+        //
+        // Only a standalone '--server <port>' CLI invocation self-registers.
+        if (process.env.SYAPP_REGISTERED !== '1') {
+          try {
+            const _srvName = `syapp-server-${_streamPort}`;
+            const _srvReg = SyPM._loadRegistry();
+            const _srvId = `srv_${process.pid}_${Date.now().toString(36)}`;
+            const _srvFiltered = _srvReg.filter(
+              p => !(p.embType === 'server' && p.name === _srvName && p.pid !== process.pid)
+            );
+            _srvFiltered.push({
+              id: _srvId,
+              pid: process.pid,
+              name: _srvName,
+              path: process.argv[1] || '',
+              log: path.join(LOG_DIR, `${_srvName}.log`),
+              createdAt: new Date().toISOString(),
+              status: 'running',
+              type: 'server',
+              embType: 'server',
+              serverMode: true,
+              persistent: true,
+              config: {
+                autoRestart: false,
+                restartTries: 0,
+                currentTries: 0,
+                workingDir: process.cwd(),
+                daemon: false,
+                uniqueNameLock: false
+              },
+              lastUpdate: new Date().toISOString()
+            });
+            SyPM._saveRegistry(_srvFiltered);
+
+            // Remove our registration when this process cleanly exits.
+            // (Stale entries from SIGKILL are cleaned by the next
+            // SyPM.cleanup() / _pruneDeadEntries().)
+            process.on('exit', () => {
+              try {
+                const _reg2 = SyPM._loadRegistry();
+                const _kept = _reg2.filter(p => p.id !== _srvId);
+                if (_kept.length !== _reg2.length) SyPM._saveRegistry(_kept);
+              } catch (_) {}
+            });
+          } catch (_) { /* registration is best-effort */ }
+        }
       }
       return app
     }
@@ -48986,7 +49301,12 @@ ${_vc.brightYellow('NOTES')}
           .slice(0, 200);
         if (sanitized) name = `syapp-bg-${port}-${sanitized}`;
       }
-      const cmdParts = [process.execPath, `"${syappJsPath}"`, '--server', String(port), ...targetParts];
+      // NEW: SYAPP_REGISTERED=1 tells the child that a parent has already
+      // registered this PID in SyPM (via SyPM.exec below), so it skips
+      // self-registration. --bg is user-initiated background so no
+      // SYAPP_EMB_MODE is set — the child reports serverMode:'external'
+      // and IS reachable via --connect.
+      const cmdParts = ['SYAPP_REGISTERED=1', process.execPath, `"${syappJsPath}"`, '--server', String(port), ...targetParts];
       const cmd = cmdParts.join(' ');
 
       try {
@@ -49003,6 +49323,20 @@ ${_vc.brightYellow('NOTES')}
         // Hand the lock to the actual background child PID so stale
         // detection tracks the real process owner.
         SyPortLock.reassign(port, entry.pid, name);
+
+        // NEW: mark --bg process as server-accessible so it appears in
+        // --manage under the "Server" filter and is reachable via
+        // --connect / this.Connection() (no SYAPP_EMB_MODE is set for
+        // --bg children — they're user-facing servers, not locked Embs).
+        try {
+          const reg = SyPM._loadRegistry();
+          const idx = reg.findIndex(p => p.id === entry.id);
+          if (idx >= 0) {
+            reg[idx].serverMode = true;
+            reg[idx].embType = 'bg';
+            SyPM._saveRegistry(reg);
+          }
+        } catch (_) {}
 
         console.log('');
         console.log(ColorText.brightGreen('✅ SyAPP background process started'));
