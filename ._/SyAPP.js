@@ -9422,6 +9422,20 @@ if (configuration.remember) {
    */
   setupMenuState(keyPressHandler) {
     this.isInMenu = true;
+
+    // Detach the previous menu's stdout 'resize' listener BEFORE this
+    // menu takes over. Refresh-driven rebuilds go through here many
+    // times per minute and never call cleanupMenuState(), so without
+    // this each rebuild leaked one `resize` listener (plus the whole
+    // previous menu it captured) on stdout forever — after a few
+    // minutes of auto-refresh hundreds of stale listeners piled up and
+    // every resize fired hundreds of full-screen redraws, grinding the
+    // app to a halt. Removing the old one here keeps the listener count
+    // at exactly one for the entire uptime of the process.
+    if (this.currentMenuState && this.currentMenuState.resizeHandler) {
+      try { stdout.removeListener('resize', this.currentMenuState.resizeHandler); } catch (_) {}
+      this.currentMenuState.resizeHandler = null;
+    }
     
     // Remove any existing listeners
     stdin.removeAllListeners('keypress');
@@ -27879,7 +27893,16 @@ class ${cls} extends SyAPP.Func() {
         // Missing native-module imports detected: fall through to the
         // mirror below, which writes the fixed source.
       } else if (srcPath.endsWith('.mjs') || srcPath.endsWith('.cjs')) {
-        const fileUrl = url.pathToFileURL(srcPath).href + '?t=' + Date.now();
+        // Content-hash query instead of Date.now(): Node's ESM module
+        // cache is keyed by URL and never evicted, so a timestamp suffix
+        // made EVERY render of a path-mode this.Emb()/this.ReadLine()/
+        // this.FullBG() create and cache a brand-new module instance —
+        // unbounded growth over the lifetime of the process (the
+        // "extremely slow after some minutes" symptom). The hash keeps
+        // the URL stable for unchanged source (module-cache hit) and
+        // only changes when the file content does.
+        const __embSrcHash = createHash('sha1').update(String(source)).digest('hex').slice(0, 16);
+        const fileUrl = url.pathToFileURL(srcPath).href + '?h=' + __embSrcHash;
         return await import(fileUrl);
       }
 
@@ -27898,7 +27921,10 @@ class ${cls} extends SyAPP.Func() {
       const cached = this._embEsmMirrorCache.get(srcPath);
 
       if (cached && cached.hash === srcHash && fs.existsSync(cached.file)) {
-        const fileUrl = url.pathToFileURL(cached.file).href + '?t=' + Date.now();
+        // Content-hash query so Node reuses the SAME cached module on
+        // every render instead of leaking a new one each time (see the
+        // note in the .mjs branch above).
+        const fileUrl = url.pathToFileURL(cached.file).href + '?h=' + srcHash;
         return await import(fileUrl);
       }
 
@@ -27945,7 +27971,7 @@ class ${cls} extends SyAPP.Func() {
       }
       this._embEsmMirrorCache.set(srcPath, { file: mirrorFile, hash: srcHash });
 
-      const fileUrl = url.pathToFileURL(mirrorFile).href + '?t=' + Date.now();
+      const fileUrl = url.pathToFileURL(mirrorFile).href + '?h=' + srcHash;
       return await import(fileUrl);
     };
 
