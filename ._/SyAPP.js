@@ -44149,6 +44149,58 @@ function _sbMakeJSONViewerFunc(jsonPath, preloadedData, preloadedIndex) {
   };
 }
 
+/**
+ * Build a SyAPP_Func subclass that boots the ReadLine widget with a
+ * pre-configured source. Mirrors _sbMakeJSONViewerFunc for the CLI's
+ * "global command line" input path.
+ *
+ * This is what lets `node SyAPP.js "my-cmd"` (or any target that does
+ * NOT resolve to a SyAPP_Func file) run the target as an embedded
+ * terminal process — the same experience as the interactive
+ * this.ReadLine() widget, but driven by the CLI.
+ *
+ * @param {Object} spec - { filePath?: string, command?: string, args?: string[] }
+ * @returns {typeof SyAPP_Func}
+ * @private
+ */
+function _sbMakeReadLineCliFunc(spec) {
+  return class ReadLineCliFunc extends SyAPP_Func {
+    constructor() {
+      super(
+        '__readlinecli__',
+        async (props) => {
+          const id = props.session.UniqueID;
+
+          // Auto-open both the ReadLine widget dropdown and its inner
+          // Emb dropdown ONCE, so the "▶ Enter Func" button is visible
+          // immediately (the terminal is one click away instead of
+          // three: open outer dropdown → open nested dropdown → Enter
+          // Func).
+          const key = '__rlcli_opened';
+          if (!this.Storages.Get(id, key)) {
+            this.Storages.Set(id, key, true);
+            this.Storages.Set(id, 'dropdown-readline_cli_dd', { dropped: true });
+            this.Storages.Set(id, 'dropdown-emb_rl_cli_mgmt', { dropped: true });
+          }
+
+          const cfg = { name: 'cli' };
+          if (spec && spec.filePath) {
+            cfg.filePath = spec.filePath;
+          } else if (spec && spec.command) {
+            cfg.command = spec.command;
+          }
+          if (spec && Array.isArray(spec.args) && spec.args.length > 0) {
+            cfg.args = spec.args;
+          }
+
+          await this.ReadLine(id, cfg);
+        },
+        { refreshMode: true }
+      );
+    }
+  };
+}
+
 function _installCtrlC(syapp) {
   // ------------------------------------------------------------------
   // Terminal state cleanup on exit.
@@ -49607,20 +49659,90 @@ ${_vc.brightYellow('NOTES')}
       arg1.startsWith('./') || arg1.startsWith('../') || arg1.startsWith('/') ||
       fs.existsSync(path.resolve(process.cwd(), arg1));
 
-    if (!_looksLikeFile) {
-      const st = _loadSaveState(arg1);
-      if (!st) {
-        console.error(ColorText.brightRed(`❌ Save "${arg1}" not found. Try: node SyAPP.js list`));
-        process.exit(1);
+    // ------------------------------------------------------------------
+    // Global command-line resolution + ReadLine fallback.
+    //
+    // The CLI now accepts arbitrary global command lines as the target:
+    //
+    //   node SyAPP.js "my-cmd --flag"
+    //   node SyAPP.js --server 9000 "python3 app.py"
+    //   node SyAPP.js "npm run dev"
+    //   node SyAPP.js my-plain-script.js
+    //
+    // Resolution order (first match wins):
+    //   1. arg1 is a SyAPP_Func file → run it directly (existing).
+    //   2. arg1 is a file that is NOT a func file → ReadLine fallback.
+    //   3. arg1 doesn't look like a file but _plainArgs.join(' ')
+    //      resolves to a SyAPP_Func file (via _rlResolveFunc) → run
+    //      that file (e.g. `node SyAPP.js "node MyApp.js"` where
+    //      MyApp.js is a func file).
+    //   4. arg1 is a save name → load save (existing).
+    //   5. Otherwise → ReadLine fallback with the joined command line
+    //      (so `node SyAPP.js "my-cmd"` runs "my-cmd" as an embedded
+    //      terminal widget).
+    // ------------------------------------------------------------------
+    const __rlProbeFunc = new SyAPP_Func('__rl_cli_probe__');
+    let __resolvedFuncFile = null;
+    let __resolvedFuncArgs = _plainArgs.slice(1);
+
+    if (_looksLikeFile) {
+      const __absTarget = path.isAbsolute(arg1) ? arg1 : path.resolve(process.cwd(), arg1);
+      if (fs.existsSync(__absTarget)) {
+        const __r = __rlProbeFunc._rlResolveFunc(
+          { filePath: __absTarget, command: null },
+          process.cwd(),
+          { args: _plainArgs.slice(1) }
+        );
+        if (__r && __r.file) {
+          __resolvedFuncFile = __r.file;
+          __resolvedFuncArgs = __r.args || [];
+        }
       }
-      __BUILDER_INITIAL_STATE = st;
-      __BUILDER_EXPORT_TARGET = null;
-      _bootApp(SelfBuilder);
-      return;
+    } else {
+      const __joinedCmd = _plainArgs.join(' ').trim();
+      if (__joinedCmd) {
+        const __r = __rlProbeFunc._rlResolveFunc(
+          { filePath: null, command: __joinedCmd },
+          process.cwd(),
+          { args: [] }
+        );
+        if (__r && __r.file) {
+          __resolvedFuncFile = __r.file;
+          __resolvedFuncArgs = __r.args || [];
+        }
+      }
+    }
+
+    if (!_looksLikeFile && !__resolvedFuncFile) {
+      const st = _loadSaveState(arg1);
+      if (st) {
+        __BUILDER_INITIAL_STATE = st;
+        __BUILDER_EXPORT_TARGET = null;
+        _bootApp(SelfBuilder);
+        return;
+      }
+
+      // Not a save either → ReadLine fallback with the joined command line.
+      const __joined = _plainArgs.join(' ').trim();
+      if (__joined) {
+        const __rlCliFunc = _sbMakeReadLineCliFunc({
+          filePath: null,
+          command: __joined,
+          args: []
+        });
+        _bootApp(__rlCliFunc, { processArgs: [], _mainSourceFile: null });
+        return;
+      }
+      process.exit(0);
     }
 
     // --- Otherwise: existing file-loading behavior is preserved below ---
-    const targetFile = arg1;
+    // NEW: use the resolved file (from a global command) when present;
+    // otherwise use arg1 directly. `targetArgs` is the set of args that
+    // follow the target (either from `_plainArgs.slice(1)` for a file
+    // argument, or from the resolved command line's own argument list).
+    const targetFile = __resolvedFuncFile || arg1;
+    const targetArgs = __resolvedFuncFile ? __resolvedFuncArgs : _plainArgs.slice(1);
 
     // ------------------------------------------------------------------
     // SyAPP_Func acceptance check — reference-independent.
@@ -49869,22 +49991,26 @@ ${_vc.brightYellow('NOTES')}
         }
       }
 
-      // ---- Final failure ----
+      // ---- NEW: fallback to ReadLine for non-func files ----
+      // The file does not export a SyAPP_Func class. Treat it as a
+      // plain terminal process via the ReadLine widget (mirrors what
+      // happens for global command-line targets). This lets the CLI
+      // accept any .js file — whether it's a func, a plain node
+      // script, or a full terminal app — through the same entry point.
       if (!picked) {
-        if (lastImportError) {
-          console.error(ColorText.brightRed(`❌ SyAPP runner: failed to import "${targetFile}":`));
-          console.error(lastImportError);
-        } else {
-          console.error(ColorText.brightRed(
-            `❌ SyAPP runner: "${targetFile}" does not export a class extending SyAPP_Func.\n` +
-            `   Expected one of:\n` +
-            `     export default class MyFunc extends SyAPP_Func { ... }\n` +
-            `     export default class MyFunc extends SyAPP.Func() { ... }\n` +
-            `     export class MainFunc extends SyAPP_Func { ... }\n` +
-            `     export class Func extends SyAPP_Func { ... }`
-          ));
-        }
-        process.exit(1);
+        console.error(ColorText.dim(
+          `ℹ️  "${path.basename(targetFile)}" does not export a SyAPP_Func class — running via ReadLine (terminal widget)`
+        ));
+        const __rlFallbackFunc = _sbMakeReadLineCliFunc({
+          filePath: absolutePath,
+          command: null,
+          args: targetArgs
+        });
+        _bootApp(__rlFallbackFunc, {
+          processArgs: [],
+          _mainSourceFile: absolutePath
+        });
+        return;
       }
 
       const ExportedFunc = picked.func;
@@ -49920,7 +50046,7 @@ ${_vc.brightYellow('NOTES')}
       // `'--server'` in those children, and without this hint the
       // 3rd layer's save would silently fail.
       _bootApp(ExportedFunc, {
-        processArgs: _plainArgs.slice(1),
+        processArgs: targetArgs,
         _mainSourceFile: absolutePath
       });
 
