@@ -22810,6 +22810,31 @@ function levenshteinDistance(str1, str2) {
 
         try { this._embHybridRelease(id, state, cfg); } catch (_) {}
 
+        // ---- DELETE the FullBG disk record ----
+        // The FullBG record at ~/.syapp/fullbg/<uid>.json is separate
+        // from the state.key Clear resets and separate from the emb
+        // disk mirror. Without deleting it, a subsequent process
+        // restart would rehydrate the cleared widget from the stale
+        // record — bringing back exactly what the user just cleared.
+        //
+        // The record file name is derived identically to FullBG's own
+        // `uniqueId` (name + default hash) when no fullbgId override
+        // was supplied. Same-name FullBG and Emb share this record, so
+        // Clear via either path finds and removes it.
+        try {
+          const __safeClearName = String(cfg.name || 'default').replace(/[^a-zA-Z0-9_\-]/g, '_');
+          const __clearUid = createHash('sha1')
+            .update(`${this.Name}::${__safeClearName}`)
+            .digest('hex')
+            .slice(0, 16);
+          const __clearRecFile = path.join(os.homedir(), '.syapp', 'fullbg', `${__clearUid}.json`);
+          if (fs.existsSync(__clearRecFile)) fs.unlinkSync(__clearRecFile);
+          // Also drop the respawn gate file so a fresh widget starts
+          // with the full cooldown available.
+          const __clearGateFile = path.join(os.homedir(), '.syapp', 'fullbg', `${__clearUid}.respawn.lock`);
+          if (fs.existsSync(__clearGateFile)) fs.unlinkSync(__clearGateFile);
+        } catch (_) {}
+
         Object.assign(state, {
           source: 'none', filePath: null, code: null,
           saveMode: null, error: null, pickMode: false,
@@ -25516,6 +25541,33 @@ function levenshteinDistance(str1, str2) {
       //     subsequent hard-delete starts a fresh cooldown window.
       // ------------------------------------------------------------------
       if (saved && !savedAlive) {
+        // ------------------------------------------------------------------
+        // RESPAWN PATH — the recorded process is DEAD or INEXISTENT.
+        //
+        // Two user scenarios land here:
+        //   • FullBG has no daemon/autoRestart config → the child died
+        //     on crash and stayed dead.
+        //   • The operator hard-deleted the process via `syapp --manage`
+        //     → the child was SIGKILLed and hard-delete name locks were
+        //     written for `emb-<name>` and the full process name.
+        //
+        // The fix has THREE parts:
+        //   1. REHYDRATE the widget state from the saved record so
+        //      `this.Emb()` renders its CLEAN view (source present) and
+        //      resolves the class. Without this, the widget shows the
+        //      empty SETUP view and never spawns — the "FullBG is
+        //      empty" symptom.
+        //   2. CLEAR the hard-delete name locks for THIS widget only —
+        //      but ONLY on a genuine re-entry (`!__isRefresh`). A
+        //      refresh tick must never clear the locks, otherwise the
+        //      parent's auto-refresh loop would defeat the operator's
+        //      hard-delete.
+        //   3. The actual spawn is RATE-LIMITED by the spawn gate inside
+        //      `_embRunBackground` (see that function). The gate lives
+        //      OUTSIDE FullBG so it protects against spawn storms on
+        //      EVERY spawn source — re-entry, refresh, restart — and
+        //      is what makes a spawn explosion impossible.
+        // ------------------------------------------------------------------
         let __isRefresh = false;
         try {
           const __session = this.Builds.get(id)?.Session;
@@ -25524,25 +25576,77 @@ function levenshteinDistance(str1, str2) {
           }
         } catch (_) {}
 
-        if (!__isRefresh) {
-          const now = Date.now();
-          const lastAttempt = Number(saved.lastRespawnAttemptAt) || 0;
-          if (now - lastAttempt >= 5000) {
-            const embNameNormalized = String(cfg.name || 'default').replace(/[^a-zA-Z0-9_\-]/g, '_');
-            const embLockName = `emb-${embNameNormalized}`;
-            const hasEmbLock = SyPM._isNameHardLocked(embLockName);
-            const hasProcLock = saved.name && SyPM._isNameHardLocked(saved.name);
+        // ---- (1) REHYDRATE the widget state ----
+        // Idempotent — no-op when state already has a source. Runs on
+        // ALL renders (refresh and non-refresh) so the widget always
+        // has its source available.
+        //
+        // Guard against the "explicitly cleared" state: the ✕ Clear
+        // button sets source:'none' AND saveMode:null AND deletes the
+        // FullBG record. If we see that shape, do NOT rehydrate — clear
+        // is deliberate operator intent to wipe the widget.
+        try {
+          const __existingState = this.Storages.Get(id, embStorageKey);
+          const __explicitlyCleared = __existingState &&
+            typeof __existingState === 'object' &&
+            __existingState.source === 'none' &&
+            __existingState.saveMode === null;
 
-            if (hasEmbLock || hasProcLock) {
-              try { if (hasEmbLock) SyPM._removeHardNameLock(embLockName); } catch (_) {}
-              try { if (hasProcLock) SyPM._removeHardNameLock(saved.name); } catch (_) {}
-              try {
-                const rec = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
-                rec.lastRespawnAttemptAt = now;
-                fs.writeFileSync(recordFile, JSON.stringify(rec, null, 2), 'utf8');
-                saved.lastRespawnAttemptAt = now;
-              } catch (_) {}
+          if (!__explicitlyCleared) {
+            const __stateNeedsSource = !__existingState ||
+              typeof __existingState !== 'object' ||
+              __existingState.source === 'none' ||
+              (!__existingState.filePath && !__existingState.code);
+
+            if (__stateNeedsSource) {
+              const __rehydrated = {
+                source: (saved.code && String(saved.code).trim())
+                  ? 'code' : (saved.filePath ? 'file' : 'none'),
+                filePath: saved.filePath || null,
+                code: saved.code || null,
+                saveMode: (saved.saveMode === 'path') ? 'path' : 'inline',
+                error: null,
+                pickMode: false,
+                editPanel: false,
+                morePanel: false,
+                setupPanel: false,
+                fallbackReadline: false,
+                fallbackOriginal: null,
+                command: null,
+                args: Array.isArray(saved.args) ? saved.args.slice() : [],
+                dropdown: (cfg.dropdown && typeof cfg.dropdown === 'object')
+                  ? { ...cfg.dropdown } : {},
+                pathMode: 'global',
+                runMode: 'bg',
+                outputEnabled: cfg.embOutput !== false,
+                autoApplyArgToDropdown: false,
+                bgProcess: null
+              };
+              this.Storages.Set(id, embStorageKey, __rehydrated);
+            } else if (__existingState.bgProcess) {
+              // Same-process re-entry after a crash: state has a
+              // stale bgProcess — clear it so `_embRunBackground`
+              // goes to the spawn gate.
+              __existingState.bgProcess = null;
+              this.Storages.Set(id, embStorageKey, __existingState);
             }
+          }
+        } catch (_) { /* rehydration is best-effort */ }
+
+        // ---- (2) CLEAR hard-delete locks on genuine re-entry ----
+        // Only non-refresh. Operator re-entry is explicit intent to
+        // respawn, so the `emb-<name>` and full-process-name locks
+        // written by hard-delete are lifted. Refresh ticks skip this
+        // so the auto-refresh loop cannot defeat the hard-delete.
+        if (!__isRefresh) {
+          const embNameNormalized = String(cfg.name || 'default').replace(/[^a-zA-Z0-9_\-]/g, '_');
+          const embLockName = `emb-${embNameNormalized}`;
+          const hasEmbLock = SyPM._isNameHardLocked(embLockName);
+          const hasProcLock = saved.name && SyPM._isNameHardLocked(saved.name);
+
+          if (hasEmbLock || hasProcLock) {
+            try { if (hasEmbLock) SyPM._removeHardNameLock(embLockName); } catch (_) {}
+            try { if (hasProcLock) SyPM._removeHardNameLock(saved.name); } catch (_) {}
           }
         }
       }
@@ -28692,6 +28796,91 @@ class ${cls} extends SyAPP.Func() {
           } catch (_) {}
         }
         state.bgProcess = null;
+      }
+
+      // ---- FullBG spawn gate (loop protection) ----
+      // EXTREMELY ROBUST — this is the FINAL barrier against spawn
+      // storms for FullBG (persistent) children. It applies to EVERY
+      // spawn attempt for a FullBG widget, no matter the source:
+      //   • FullBG re-entry after crash / hard-delete,
+      //   • refresh ticks that observed a dead process,
+      //   • restart after a spawn failure,
+      //   • concurrent spawns across multiple processes.
+      //
+      // THE GATE IS A FILE: ~/.syapp/fullbg/<uid>.respawn.lock
+      //   • Content = { at: <timestamp>, pid: <claimer pid> }.
+      //   • Cooldown: 5000 ms. A fresh gate (< 5s old) blocks spawns.
+      //   • Atomic claim via O_EXCL — the file is created with 'wx',
+      //     so two processes racing for the same widget can never both
+      //     win. The loser sees EEXIST and skips the spawn.
+      //   • Stale recovery: a gate is reclaimed when its holder pid is
+      //     dead OR its age exceeds 15s. So a process that crashed mid-
+      //     claim doesn't permanently block future spawns.
+      //
+      // LIFECYCLE:
+      //   • Never reached for a live process — the reuse/restart branch
+      //     above returns first. The gate only fires on the "no live
+      //     process → spawn a new one" path.
+      //   • Non-FullBG Embs (parentCfg._fullbgPersistent !== true) skip
+      //     the gate entirely — their behaviour is byte-for-byte the
+      //     same as before this change.
+      if (parentCfg && parentCfg._fullbgPersistent === true) {
+        const __GATE_MIN_MS = 5000;
+        const __GATE_STALE_MS = 15000;
+        const __safeGateName = String(cfg.name || 'default').replace(/[^a-zA-Z0-9_\-]/g, '_');
+        // Same hash as FullBG's `uniqueId` (when no fullbgId override
+        // is supplied) so the gate is scoped per-widget, per-owning-func.
+        const __gateUid = createHash('sha1')
+          .update(`${this.Name}::${__safeGateName}`)
+          .digest('hex')
+          .slice(0, 16);
+        const __gateDir = path.join(os.homedir(), '.syapp', 'fullbg');
+        try { if (!fs.existsSync(__gateDir)) fs.mkdirSync(__gateDir, { recursive: true }); } catch (_) {}
+        const __gateFile = path.join(__gateDir, `${__gateUid}.respawn.lock`);
+
+        // (a) READ the existing gate — decide whether to block or reclaim.
+        let __gateBlocked = false;
+        let __gateStale = false;
+        try {
+          if (fs.existsSync(__gateFile)) {
+            let __gj = null;
+            try { __gj = JSON.parse(fs.readFileSync(__gateFile, 'utf8')); } catch (_) { __gj = null; }
+            const __age = Date.now() - (Number(__gj && __gj.at) || 0);
+            const __holderDead = !(__gj && __gj.pid) || !SyPM._isPidAlive(__gj.pid);
+            if (__holderDead || __age >= __GATE_STALE_MS) {
+              __gateStale = true;
+            } else if (__age < __GATE_MIN_MS) {
+              __gateBlocked = true;
+            }
+            // Otherwise (age >= MIN_MS but < STALE_MS and holder alive):
+            // fall through to the O_EXCL claim, which will fail (EEXIST)
+            // because the file exists — blocking the spawn for now.
+          }
+        } catch (_) { /* unreadable gate → treat as absent */ }
+
+        // (b) CLAIM the gate atomically via O_EXCL.
+        if (!__gateBlocked) {
+          if (__gateStale) {
+            try { fs.unlinkSync(__gateFile); } catch (_) {}
+          }
+          let __gfd = null;
+          try {
+            __gfd = fs.openSync(__gateFile, 'wx');
+            fs.writeSync(__gfd, JSON.stringify({ at: Date.now(), pid: process.pid }));
+            try { fs.closeSync(__gfd); __gfd = null; } catch (_) {}
+          } catch (e) {
+            try { if (__gfd !== null) fs.closeSync(__gfd); } catch (_) {}
+            if (e && e.code === 'EEXIST') __gateBlocked = true;
+          }
+        }
+
+        // (c) BLOCKED → skip this spawn. Return null so the widget
+        //     renders its CLEAN view (source present) with no live
+        //     process. The next attempt after the cooldown spawns
+        //     normally.
+        if (__gateBlocked) {
+          return null;
+        }
       }
 
       // ---------------- Resolve target file ----------------
