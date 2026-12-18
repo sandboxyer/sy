@@ -22282,6 +22282,8 @@ function levenshteinDistance(str1, str2) {
         // that fails, the widget switches into the standard ReadLine
         // fallback — same behaviour as picking a non-func file.
         editCommand:     `${nsKey}_editcommand`,
+        // NEW: command-line-flow prop (start/commit).
+        editCommandFlow: `${nsKey}_editcommandflow`,
         argsAdd:         `${nsKey}_argsadd`,
         argsClear:       `${nsKey}_argsclear`,
         argsDelPrefix:   `${nsKey}_argsdel_`,
@@ -22653,6 +22655,14 @@ function levenshteinDistance(str1, str2) {
         selfBuild: { name: ColorText.brightMagenta('🧩 Self Build'), props: { [P.selfBuild]: true } },
         pickFile:  { name: ColorText.brightBlue('📁 Pick File'), props: { [P.pickFile]: true } },
         command:   { name: ColorText.brightGreen('⌨ Command line'), props: { [P.editCommand]: 'start' } },
+        // NEW: command-line flow — a sequence of commands run in order
+        // by this.ReadLine()'s host. Each command is resolved with
+        // _rlResolveFunc; a SyAPP_Func file becomes "node SyAPP.js <file>"
+        // (the canonical way to boot the app) and any other command
+        // becomes a shell/readline step. Both run through the host's
+        // PTY terminal, so any step may open a readline interface OR a
+        // full SyAPP app.
+        commandFlow: { name: ColorText.brightGreen('⌨ Command line flow'), props: { [P.editCommandFlow]: 'start' } },
         paste:     { name: '✎ Paste code', props: { [P.editCode]: 'start' } },
         blacklist: { name: ColorText.brightYellow('🛡 Blacklist'), path: '__hybridblacklist__', props: { __hbl_return_to: this.Name } },
         filePath:  { name: '✎ File path', props: { [P.editFilePath]: 'start' } }
@@ -22737,6 +22747,10 @@ function levenshteinDistance(str1, str2) {
         state.fallbackReadline = false;
         state.fallbackOriginal = null;
         state.command = null;
+        state.commandFlow = null;
+        state.flowLog = null;
+        state.flowLogFile = null;
+        state._fallbackClass = null;
         state.code = null;
         state.saveMode = null;
         state.source = 'none';
@@ -22886,7 +22900,9 @@ function levenshteinDistance(str1, str2) {
           source: 'none', filePath: null, code: null,
           saveMode: null, error: null, pickMode: false,
           editPanel: false, morePanel: false, setupPanel: false, fallbackReadline: false,
-          fallbackOriginal: null, command: null, runMode: 'hybrid', args: [],
+          fallbackOriginal: null, command: null, commandFlow: null,
+          flowLog: null, flowLogFile: null,
+          runMode: 'hybrid', args: [],
           // NEW: explicitly null out the bgProcess record so subsequent
           // renders do not try to reuse the (now dead) process. Without
           // this, the next render's `process.kill(existing.pid, 0)` would
@@ -23873,6 +23889,10 @@ function levenshteinDistance(str1, str2) {
           state.fallbackReadline = false;
           state.fallbackOriginal = null;
           state._fallbackClass = null;
+          // A single command replaces any previous command flow.
+          state.commandFlow = null;
+          state.flowLog = null;
+          state.flowLogFile = null;
           // Drop the previous source's args; keep only the command's own.
           state.args = (resolved && Array.isArray(resolved.args)) ? resolved.args.slice() : [];
 
@@ -23894,6 +23914,46 @@ function levenshteinDistance(str1, str2) {
             state.saveMode = 'inline';
             state.error = null;
           }
+          state.editPanel = false;
+          state.morePanel = false;
+          this.Storages.Set(id, storageKey, state);
+        }
+      }
+
+      // NEW: command-line flow — a sequence of commands run one after
+      // another by this.ReadLine()'s host. Each command is resolved via
+      // _rlResolveFunc: a SyAPP_Func file becomes "node SyAPP.js <file>"
+      // and any other command becomes a shell step. Both run through
+      // the host's PTY terminal, so any step may open a readline
+      // interface OR a full SyAPP app.
+      if (curProps[P.editCommandFlow] === 'start') {
+        delete curProps[P.editCommandFlow];
+        this.WaitInput(id, {
+          question: 'Commands (one per line, or ";" separated): ',
+          path: this.Name,
+          props: { ...passProps, [P.editCommandFlow]: 'commit' }
+        });
+        return null;
+      }
+      if (curProps[P.editCommandFlow] === 'commit') {
+        delete curProps[P.editCommandFlow];
+        const rawFlow = String(curProps.inputValue || '');
+        delete curProps.inputValue;
+        const cmds = rawFlow.split(/\n|;/).map(s => s.trim()).filter(Boolean);
+        if (cmds.length > 0) {
+          state.fallbackReadline = false;
+          state.fallbackOriginal = null;
+          state._fallbackClass = null;
+          state.command = null;
+          state.filePath = null;
+          state.code = null;
+          state.commandFlow = cmds;
+          state.args = [];
+          state.flowLog = null;
+          state.flowLogFile = null;
+          state.source = 'command';
+          state.saveMode = 'inline';
+          state.error = null;
           state.editPanel = false;
           state.morePanel = false;
           this.Storages.Set(id, storageKey, state);
@@ -24114,6 +24174,9 @@ function levenshteinDistance(str1, str2) {
           state.fallbackReadline = false;
           state.fallbackOriginal = null;
           state.command = null;
+          state.commandFlow = null;
+          state.flowLog = null;
+          state.flowLogFile = null;
           // A newly picked source starts without the old source's args.
           state.args = [];
 
@@ -24618,9 +24681,34 @@ function levenshteinDistance(str1, str2) {
             ? `⌨ ${_fit(String(state.fallbackOriginal.command || ''), 40)}`
             : (state.fallbackOriginal && state.fallbackOriginal.kind === 'file')
               ? `📄 ${_fit(path.basename(state.fallbackOriginal.filePath || ''), 40)}`
-              : '⌨ inline code';
+              : (state.fallbackOriginal && state.fallbackOriginal.kind === 'commandflow')
+                ? `⌨ flow: ${(state.fallbackOriginal.commands || []).length} cmd(s)`
+                : '⌨ inline code';
 
           this.Button(id, { name: `${ColorText.dim('Source:')} ${__origLabel}` });
+          // NEW: per-step runnage status for a command-line flow. Each
+          // step shows its current state (dim pending, yellow running,
+          // green ok-0, red error/non-zero) plus exit code when set.
+          if (state.fallbackOriginal && state.fallbackOriginal.kind === 'commandflow' &&
+              Array.isArray(state.fallbackOriginal.commands) && state.fallbackOriginal.commands.length > 0) {
+            const __fl = state.flowLog;
+            const __steps = (__fl && Array.isArray(__fl.steps)) ? __fl.steps : [];
+            for (let __i = 0; __i < state.fallbackOriginal.commands.length; __i++) {
+              const __st = __steps[__i] || null;
+              const __mk = !__st
+                ? ColorText.dim('·')
+                : __st.status === 'running'
+                  ? ColorText.yellow('▶')
+                  : __st.status === 'error'
+                    ? ColorText.red('✗')
+                    : (__st.exitCode === 0 ? ColorText.green('✓') : ColorText.red('✗'));
+              const __ex = (__st && __st.exitCode !== null && __st.exitCode !== undefined)
+                ? ColorText.dim(` [exit ${__st.exitCode}]`) : '';
+              this.Button(id, {
+                name: `${__mk} ${__i + 1}. ${_fit(String(state.fallbackOriginal.commands[__i] || ''), 44)}${__ex}`
+              });
+            }
+          }
           this.Button(id, { name: ColorText.yellow('⚠ This source is not a SyAPP_Func — running as a ReadLine terminal.') });
           this.Button(id, {
             name: ColorText.brightYellow('✎ Edit source'),
@@ -24974,6 +25062,18 @@ function levenshteinDistance(str1, str2) {
         up_emoji: state.dropdown.up_emoji,
         down_emoji: state.dropdown.down_emoji
       });
+
+      // NEW: mirror the host-written flow runnage log into state and
+      // attach it to the return value so a caller inspecting the Emb()
+      // return sees the per-step status.
+      try {
+        if (state.flowLogFile && fs.existsSync(state.flowLogFile)) {
+          state.flowLog = JSON.parse(fs.readFileSync(state.flowLogFile, 'utf8'));
+        }
+      } catch (_) {}
+      if (embedded && typeof embedded === 'object' && state.flowLog) {
+        try { if (!embedded.flowLog) embedded.flowLog = state.flowLog; } catch (_) {}
+      }
 
       return embedded;
     };
@@ -25969,7 +26069,15 @@ function levenshteinDistance(str1, str2) {
         args: Array.isArray(o.args) ? o.args.map(String) : [],
         cwd: o.cwd || null,
         maxLines: Number(o.maxLines) > 0 ? Math.floor(Number(o.maxLines)) : 500,
-        auto: o.autoTerminal !== false
+        auto: o.autoTerminal !== false,
+        flow: Array.isArray(o.flow) && o.flow.length > 0
+          ? o.flow.map((s) => ({
+              file: (s && s.file) || null,
+              command: (s && s.command) || null,
+              args: (s && Array.isArray(s.args)) ? s.args.map(String) : []
+            }))
+          : null,
+        flowLogFile: (typeof o.flowLogFile === 'string' && o.flowLogFile) ? o.flowLogFile : null
       });
       return String.raw`import { spawn, spawnSync } from 'child_process'
 import { StringDecoder } from 'string_decoder'
@@ -25989,6 +26097,9 @@ class ${cls} extends SyAPP.Func() {
         col: 0, esc: '', pty: false, dec: null, below: [], org: 0, rows: 21, mouse: false
       })
       H.id = id
+      if (typeof H.flowIdx !== 'number') H.flowIdx = 0
+      if (!Array.isArray(H.flowSteps)) H.flowSteps = []
+      if (typeof H.flowDone !== 'boolean') H.flowDone = false
       if (typeof H.col !== 'number') H.col = 0
       if (typeof H.esc !== 'string') H.esc = ''
       if (typeof H.pty !== 'boolean') H.pty = false
@@ -26271,6 +26382,27 @@ class ${cls} extends SyAPP.Func() {
         G.__pty = info
         return info
       }
+      // FLOW LOG — writes a JSON snapshot of the current runnage state
+      // (active step index + per-step result) to CFG.flowLogFile so the
+      // parent process can mirror it into its own state and expose the
+      // full sequence runnage log via the method return even while a
+      // terminal takeover hides the widget page.
+      const writeFlowLog = () => {
+        if (!CFG.flowLogFile) return
+        try {
+          const payload = {
+            running: !!H.proc,
+            currentIdx: (typeof H.flowIdx === 'number') ? H.flowIdx : 0,
+            total: (Array.isArray(CFG.flow) ? CFG.flow.length : 0),
+            done: (H.flowDone === true),
+            steps: Array.isArray(H.flowSteps) ? H.flowSteps : [],
+            updatedAt: Date.now()
+          }
+          const t = CFG.flowLogFile + '.tmp.' + process.pid
+          fs.writeFileSync(t, JSON.stringify(payload, null, 2), 'utf8')
+          fs.renameSync(t, CFG.flowLogFile)
+        } catch (_) {}
+      }
       const start = () => {
         H.starts++
         H.below = []
@@ -26285,6 +26417,28 @@ class ${cls} extends SyAPP.Func() {
         H.col = 0
         H.esc = ''
         H.pty = false
+        // FLOW: when CFG.flow is present, spawn only the CURRENT step.
+        // Each step is either a SyAPP_Func file (file + args) or a
+        // shell command. Both run through the same PTY terminal.
+        const __flowOn = Array.isArray(CFG.flow) && CFG.flow.length > 0
+        const __step = __flowOn ? (CFG.flow[H.flowIdx] || {}) : null
+        const __useFile = __flowOn ? (__step.file || null) : CFG.file
+        const __useCmd = __flowOn ? (__step.command || null) : CFG.command
+        const __useArgs = __flowOn ? (__step.args || []) : (CFG.args || [])
+        if (__flowOn) {
+          const __st = H.flowSteps[H.flowIdx] || {}
+          __st.index = H.flowIdx
+          __st.command = __step.command || (__step.file ? ((__step.file || '') + ' ' + (__step.args || []).join(' ')).trim() : '')
+          __st.args = __step.args || []
+          __st.status = 'running'
+          __st.startedAt = Date.now()
+          __st.exitCode = null
+          __st.signal = null
+          __st.error = null
+          H.flowSteps[H.flowIdx] = __st
+          H.lines.push('[flow ' + (H.flowIdx + 1) + '/' + CFG.flow.length + '] ' + (__st.command || '(step)'))
+          writeFlowLog()
+        }
         try {
           const env = Object.assign({}, process.env, { FORCE_COLOR: '0', TERM: 'dumb' })
           const cwd = CFG.cwd || process.cwd()
@@ -26293,9 +26447,9 @@ class ${cls} extends SyAPP.Func() {
           if (pi) {
             const R = Math.max(5, (process.stdout.rows || 24) - 3)
             const C = Math.max(20, (process.stdout.columns || 80) - 1)
-            const inner = CFG.file
-              ? 'exec ' + [process.execPath, CFG.file].concat(CFG.args || []).map(shq).join(' ')
-              : CFG.command
+            const inner = __useFile
+              ? 'exec ' + [process.execPath, __useFile].concat(__useArgs || []).map(shq).join(' ')
+              : __useCmd
             const penv = Object.assign({}, env, { TERM: 'xterm-256color', COLUMNS: String(C), LINES: String(R) })
             if (fs.existsSync('/bin/sh')) penv.SHELL = '/bin/sh'
             const pargs = ['-q'].concat(pi.ret ? ['-e'] : [], ['-c', 'stty rows ' + R + ' cols ' + C + ' 2>/dev/null; ' + inner, '/dev/null'])
@@ -26303,8 +26457,8 @@ class ${cls} extends SyAPP.Func() {
             H.pty = true
           } else {
             const opts = { cwd: cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: true, env: env }
-            if (CFG.file) pr = spawn(process.execPath, [CFG.file].concat(CFG.args || []), opts)
-            else pr = spawn(CFG.command, [], Object.assign({ shell: true }, opts))
+            if (__useFile) pr = spawn(process.execPath, [__useFile].concat(__useArgs || []), opts)
+            else pr = spawn(__useCmd, [], Object.assign({ shell: true }, opts))
           }
           H.proc = pr
           pr.stdout.setEncoding('utf8')
@@ -26316,6 +26470,15 @@ class ${cls} extends SyAPP.Func() {
             if (H.proc === pr) H.proc = null
             H.exited = true
             H.lines.push('[error] ' + e.message)
+            if (__flowOn) {
+              const __st = H.flowSteps[H.flowIdx] || {}
+              __st.status = 'error'
+              __st.error = e.message
+              __st.endedAt = Date.now()
+              H.flowSteps[H.flowIdx] = __st
+              H.flowDone = true
+              writeFlowLog()
+            }
             publish()
             if (H.draw) H.draw()
           })
@@ -26325,6 +26488,28 @@ class ${cls} extends SyAPP.Func() {
             if (H.partial || H.below.length) { H.lines.push(H.partial); H.ls.push(H.ps); H.partial = ''; H.ps = ''; H.col = 0 }
             if (H.below.length) { H.lines = H.lines.concat(H.below); H.ls = H.ls.concat(H.bs); H.below = []; H.bs = [] }
             H.mouse = false
+            if (__flowOn) {
+              const __st = H.flowSteps[H.flowIdx] || {}
+              __st.status = 'done'
+              __st.exitCode = (typeof code === 'number') ? code : null
+              __st.signal = sig || null
+              __st.endedAt = Date.now()
+              H.flowSteps[H.flowIdx] = __st
+              H.lines.push('[flow step ' + (H.flowIdx + 1) + '/' + CFG.flow.length + ' exited: ' + (code !== null && code !== undefined ? 'code ' + code : sig) + ']')
+              if (H.flowIdx + 1 < CFG.flow.length) {
+                H.flowIdx++
+                start()
+                return
+              }
+              H.flowDone = true
+              H.exited = true
+              H.code = code
+              H.lines.push('[flow complete]')
+              writeFlowLog()
+              publish()
+              if (H.draw) H.draw()
+              return
+            }
             H.exited = true
             H.code = code
             H.lines.push('[process exited: ' + (code !== null && code !== undefined ? 'code ' + code : sig) + ']')
@@ -26337,6 +26522,15 @@ class ${cls} extends SyAPP.Func() {
           H.proc = null
           H.exited = true
           H.lines.push('[error] ' + e.message)
+          if (__flowOn) {
+            const __st = H.flowSteps[H.flowIdx] || {}
+            __st.status = 'error'
+            __st.error = e.message
+            __st.endedAt = Date.now()
+            H.flowSteps[H.flowIdx] = __st
+            H.flowDone = true
+            writeFlowLog()
+          }
         }
         publish()
       }
@@ -26618,7 +26812,7 @@ class ${cls} extends SyAPP.Func() {
       }
 
       const p = (this.Builds.get(id).Session.ActualProps) || {}
-      if (p.__rl_restart) { delete p.__rl_restart; stop(); H.lines = []; H.ls = []; H.partial = ''; H.ps = ''; H.inputBuf = ''; start() }
+      if (p.__rl_restart) { delete p.__rl_restart; stop(); H.lines = []; H.ls = []; H.partial = ''; H.ps = ''; H.inputBuf = ''; if (Array.isArray(CFG.flow) && CFG.flow.length > 0) { H.flowIdx = 0; H.flowSteps = []; H.flowDone = false; writeFlowLog() } start() }
       if (p.__rl_stop) { delete p.__rl_stop; if (H.proc) { stop(); H.exited = true; H.lines.push('[stopped]'); publish() } }
       if (p.__rl_int) { delete p.__rl_int; interrupt() }
       if (p.__rl_clear) { delete p.__rl_clear; clearAll() }
@@ -26952,6 +27146,7 @@ class ${cls} extends SyAPP.Func() {
       const P = {
         pickFile: `${ns}_pick`,
         command: `${ns}_cmd`,
+        commandFlow: `${ns}_cmdf`,
         clear: `${ns}_clear`
       };
 
@@ -26975,13 +27170,19 @@ class ${cls} extends SyAPP.Func() {
       } catch (_) {}
       const baseDir = hostFile ? path.dirname(hostFile) : process.cwd();
 
-      const srcKeyOf = (s) => JSON.stringify([s.filePath || '', s.command || '']);
+      const srcKeyOf = (s) => JSON.stringify([s.filePath || '', s.command || '', Array.isArray(s.commandFlow) ? s.commandFlow : null]);
       const cfgFile = (typeof cfg.filePath === 'string' && cfg.filePath.trim())
         ? (path.isAbsolute(cfg.filePath.trim()) ? cfg.filePath.trim() : path.resolve(baseDir, cfg.filePath.trim()))
         : null;
       const cfgCmd = (!cfgFile && typeof cfg.command === 'string' && cfg.command.trim())
         ? cfg.command.trim()
         : null;
+      let cfgFlow = null;
+      if (cfg.commandFlow !== undefined && cfg.commandFlow !== null) {
+        const __arr = Array.isArray(cfg.commandFlow) ? cfg.commandFlow : String(cfg.commandFlow).split(/\n|;/);
+        const __clean = __arr.map(s => String(s == null ? '' : s).trim()).filter(Boolean);
+        if (__clean.length > 0) cfgFlow = __clean;
+      }
 
       // ---- state ----
       let state = this.Storages.Get(id, storageKey);
@@ -26989,17 +27190,19 @@ class ${cls} extends SyAPP.Func() {
         state = {
           filePath: cfgFile,
           command: cfgCmd,
+          commandFlow: cfgFlow,
           pickMode: false,
           appliedKey: null,
-          cfgKey: srcKeyOf({ filePath: cfgFile, command: cfgCmd })
+          cfgKey: srcKeyOf({ filePath: cfgFile, command: cfgCmd, commandFlow: cfgFlow })
         };
         this.Storages.Set(id, storageKey, state);
       } else if (this.Name === '__selfbuilder__') {
         // Inside Self Build the item is the source of truth.
-        const k = srcKeyOf({ filePath: cfgFile, command: cfgCmd });
+        const k = srcKeyOf({ filePath: cfgFile, command: cfgCmd, commandFlow: cfgFlow });
         if (k !== state.cfgKey) {
           state.filePath = cfgFile;
           state.command = cfgCmd;
+          state.commandFlow = cfgFlow;
           state.cfgKey = k;
           this.Storages.Set(id, storageKey, state);
         }
@@ -27015,6 +27218,7 @@ class ${cls} extends SyAPP.Func() {
           const lines = ['await this.ReadLine(id, {', `  name: ${JSON.stringify(cfg.name)},`];
           if (state.filePath) lines.push(`  filePath: ${JSON.stringify(state.filePath)},`);
           else if (state.command) lines.push(`  command: ${JSON.stringify(state.command)},`);
+          else if (Array.isArray(state.commandFlow) && state.commandFlow.length > 0) lines.push(`  commandFlow: ${JSON.stringify(state.commandFlow)},`);
           if (Array.isArray(cfg.args) && cfg.args.length > 0) lines.push(`  args: ${JSON.stringify(cfg.args)},`);
           if (cfg.cwd) lines.push(`  cwd: ${JSON.stringify(cfg.cwd)},`);
           if (Number(cfg.maxLines) > 0 && Number(cfg.maxLines) !== 500) lines.push(`  maxLines: ${Number(cfg.maxLines)},`);
@@ -27059,6 +27263,32 @@ class ${cls} extends SyAPP.Func() {
         if (v) {
           state.command = v;
           state.filePath = null;
+          state.commandFlow = null;
+          state.pickMode = false;
+          changed = true;
+        }
+      }
+
+      // NEW: command-line flow handlers. Sequence of commands, one per
+      // line (or ";" separated). Cleared by any single-source selection.
+      if (curProps[P.commandFlow] === 'start') {
+        delete curProps[P.commandFlow];
+        this.WaitInput(id, {
+          question: 'Commands (one per line, or ";" separated): ',
+          path: this.Name,
+          props: { ...passProps, [P.commandFlow]: 'commit' }
+        });
+        return state;
+      }
+      if (curProps[P.commandFlow] === 'commit') {
+        delete curProps[P.commandFlow];
+        const v = String(curProps.inputValue || '');
+        delete curProps.inputValue;
+        const cmds = v.split(/\n|;/).map(s => s.trim()).filter(Boolean);
+        if (cmds.length > 0) {
+          state.commandFlow = cmds;
+          state.command = null;
+          state.filePath = null;
           state.pickMode = false;
           changed = true;
         }
@@ -27070,6 +27300,7 @@ class ${cls} extends SyAPP.Func() {
           this.FileManager.ClearSelection(id, pickerName);
           state.filePath = picked[0];
           state.command = null;
+          state.commandFlow = null;
           state.pickMode = false;
           changed = true;
         }
@@ -27087,6 +27318,9 @@ class ${cls} extends SyAPP.Func() {
         try { SyPM._pruneDeadEntries(); } catch (_) {}
         state.filePath = null;
         state.command = null;
+        state.commandFlow = null;
+        state.flowLog = null;
+        state.flowLogFile = null;
         state.pickMode = false;
         state.appliedKey = null;
         changed = true;
@@ -27099,10 +27333,13 @@ class ${cls} extends SyAPP.Func() {
       }
 
       // ---- derive source + host code ----
-      const hasSource = !!(state.filePath || state.command);
+      const hasFlow = Array.isArray(state.commandFlow) && state.commandFlow.length > 0;
+      const hasSource = !!(state.filePath || state.command || hasFlow);
       const srcLabel = state.filePath
         ? `📄 ${_fit(path.basename(state.filePath), 36)}`
-        : (state.command ? `⌨ ${_fit(state.command, 36)}` : null);
+        : (state.command
+          ? `⌨ ${_fit(state.command, 36)}`
+          : (hasFlow ? `⌨ flow: ${state.commandFlow.length} cmd(s)` : null));
 
       // A source that is really a SyAPP func (or a SyAPP app that owns a func class)
       // is NOT a readline process: it is embedded exactly the way this.Emb() does it.
@@ -27122,15 +27359,48 @@ class ${cls} extends SyAPP.Func() {
       }
 
       let code = null;
+      let flowSteps = null;
+      let flowLogFile = null;
+      if (hasFlow) {
+        // Build the flow steps. Each command resolves with _rlResolveFunc:
+        // a SyAPP_Func file becomes "node SyAPP.js <file> [args]" (the
+        // canonical way to boot the app; running the func file directly
+        // with "node <file>" only imports its class and exits 0), and any
+        // other command becomes a shell step.
+        const __syappJsPath = __filename;
+        flowSteps = [];
+        for (const cmd of state.commandFlow) {
+          let r = null;
+          try { r = this._rlResolveFunc({ command: cmd, filePath: null }, baseDir, { args: [] }); } catch (_) { r = null; }
+          if (r && r.file) {
+            flowSteps.push({
+              file: __syappJsPath,
+              args: [r.file].concat(Array.isArray(r.args) ? r.args : []),
+              command: null
+            });
+          } else {
+            flowSteps.push({ file: null, args: [], command: cmd });
+          }
+        }
+        try {
+          const __dir = path.join(os.tmpdir(), 'syapp_rl_flow');
+          if (!fs.existsSync(__dir)) fs.mkdirSync(__dir, { recursive: true });
+          const __h = createHash('sha1').update(JSON.stringify(flowSteps)).digest('hex').slice(0, 12);
+          flowLogFile = path.join(__dir, `rlflow_${this._rlSafe(cfg.name)}_${__h}.json`);
+          state.flowLogFile = flowLogFile;
+        } catch (_) { flowLogFile = null; }
+      }
       if (hasSource) {
         code = funcInfo ? null : this._rlBuildHostCode({
           name: cfg.name,
-          file: state.filePath || null,
-          command: state.filePath ? null : state.command,
-          args: cfg.args,
+          file: flowSteps ? null : (state.filePath || null),
+          command: flowSteps ? null : (state.filePath ? null : state.command),
+          args: flowSteps ? [] : cfg.args,
           cwd: cfg.cwd ? path.resolve(baseDir, cfg.cwd) : process.cwd(),
           maxLines: cfg.maxLines,
-          autoTerminal: cfg.autoTerminal !== false
+          autoTerminal: cfg.autoTerminal !== false,
+          flow: flowSteps,
+          flowLogFile: flowLogFile
         });
 
         // When the source changed after the Emb was created, push the new
@@ -27179,7 +27449,8 @@ class ${cls} extends SyAPP.Func() {
       await this.DropDown(id, `${storageKey}_dd`, async () => {
         const row = [
           { name: ColorText.brightBlue('📁 File'), props: { [P.pickFile]: 1 } },
-          { name: ColorText.brightMagenta('⌨ Command'), props: { [P.command]: 'start' } }
+          { name: ColorText.brightMagenta('⌨ Command'), props: { [P.command]: 'start' } },
+          { name: ColorText.brightGreen('⌨ Command flow'), props: { [P.commandFlow]: 'start' } }
         ];
         if (hasSource) row.push({ name: ColorText.red('✕ Clear'), props: { [P.clear]: 1 } });
         this.Buttons(id, row);
@@ -27200,6 +27471,26 @@ class ${cls} extends SyAPP.Func() {
         }
 
         this.Button(id, { name: `${ColorText.dim('Source:')} ${srcLabel}` });
+        // NEW: per-step runnage status for a command-line flow.
+        if (hasFlow) {
+          const __fl = state.flowLog;
+          const __steps = (__fl && Array.isArray(__fl.steps)) ? __fl.steps : [];
+          for (let __i = 0; __i < state.commandFlow.length; __i++) {
+            const __st = __steps[__i] || null;
+            const __mk = !__st
+              ? ColorText.dim('·')
+              : __st.status === 'running'
+                ? ColorText.yellow('▶')
+                : __st.status === 'error'
+                  ? ColorText.red('✗')
+                  : (__st.exitCode === 0 ? ColorText.green('✓') : ColorText.red('✗'));
+            const __ex = (__st && __st.exitCode !== null && __st.exitCode !== undefined)
+              ? ColorText.dim(` [exit ${__st.exitCode}]`) : '';
+            this.Button(id, {
+              name: `${__mk} ${__i + 1}. ${_fit(String(state.commandFlow[__i] || ''), 44)}${__ex}`
+            });
+          }
+        }
         if (state.filePath && !fs.existsSync(state.filePath)) {
           this.Button(id, { name: ColorText.red('⚠ file not found: ' + state.filePath) });
         }
@@ -27238,6 +27529,20 @@ class ${cls} extends SyAPP.Func() {
         up_emoji: cfg.dropdown.up_emoji,
         down_emoji: cfg.dropdown.down_emoji
       });
+
+      // NEW: mirror the host-written flow runnage log into the returned
+      // state so callers can inspect per-step status even after a
+      // terminal takeover hid the widget page.
+      try {
+        if (flowLogFile && fs.existsSync(flowLogFile)) {
+          state.flowLog = JSON.parse(fs.readFileSync(flowLogFile, 'utf8'));
+        } else {
+          const __embSt = this.Storages.Get(id, `emb_${embName}`);
+          if (__embSt && __embSt.flowLogFile && fs.existsSync(__embSt.flowLogFile)) {
+            state.flowLog = JSON.parse(fs.readFileSync(__embSt.flowLogFile, 'utf8'));
+          }
+        }
+      } catch (_) {}
 
       return state;
     };
@@ -27650,20 +27955,118 @@ class ${cls} extends SyAPP.Func() {
       //                  "No SyAPP_Func subclass exported" message (the
       //                  auto-fallback from a pick of a non-func source).
       const isActive = !!(state.fallbackReadline && state.fallbackOriginal);
-      const isCommand = state.source === 'command' && !!state.command;
+      const __isFlow = Array.isArray(state.commandFlow) && state.commandFlow.length > 0;
+      const isCommand = state.source === 'command' && (!!state.command || __isFlow);
       const isNotAFunc = !!(state.error && /No SyAPP_Func subclass exported/i.test(state.error));
       if (!isActive && !isCommand && !isNotAFunc) return null;
 
       // Resolve the ORIGINAL source descriptor (once).
       let orig = state.fallbackOriginal;
       if (!orig) {
-        if (isCommand) {
+        if (__isFlow) {
+          orig = { kind: 'commandflow', commands: state.commandFlow.slice() };
+        } else if (isCommand) {
           orig = { kind: 'command', command: state.command };
         } else if (state.filePath && fs.existsSync(state.filePath)) {
           orig = { kind: 'file', filePath: state.filePath };
         } else if (state.code && String(state.code).trim()) {
           orig = { kind: 'code', code: state.code };
         } else {
+          return null;
+        }
+      }
+
+      // ------------------------------------------------------------------
+      // COMMAND-LINE FLOW
+      // ------------------------------------------------------------------
+      // A command-line flow is a SEQUENCE of command lines run one after
+      // another by this.ReadLine()'s host. Each command is resolved with
+      // _rlResolveFunc:
+      //   • A command that maps to a SyAPP_Func file becomes
+      //     "node SyAPP.js <file> [args]" — the CANONICAL way to boot
+      //     the app. Running the func file directly with "node <file>"
+      //     only imports its class and exits 0 (no HUD boots); going
+      //     through SyAPP.js starts the real app: SyAPP imports the
+      //     file, picks the exported func class, boots the HUD and
+      //     stays open.
+      //   • Any other command becomes a shell/readline step.
+      // Both kinds run through the host's PTY terminal, so any step may
+      // open a readline interface OR a full SyAPP app.
+      //
+      // The host writes a per-step runnage log to state.flowLogFile; we
+      // mirror it into state.flowLog on every render so the entire
+      // sequence log is available even while a terminal takeover hides
+      // the widget page.
+      if (orig.kind === 'commandflow' && Array.isArray(orig.commands) && orig.commands.length > 0) {
+        const __baseDir = process.cwd();
+        // Resolve THIS SyAPP.js path so SyAPP_Func steps run THROUGH
+        // the runtime (never as a bare "node <func.js>").
+        const __syappJsPath = __filename;
+        const __flowSteps = orig.commands.map((cmd) => {
+          let __r = null;
+          try { __r = this._rlResolveFunc({ command: cmd, filePath: null }, __baseDir, { args: [] }); } catch (_) { __r = null; }
+          if (__r && __r.file) {
+            return {
+              file: __syappJsPath,
+              args: [__r.file].concat(Array.isArray(__r.args) ? __r.args : []),
+              command: null
+            };
+          }
+          return { file: null, args: [], command: cmd };
+        });
+
+        let __logFile = null;
+        try {
+          const __dir = path.join(os.tmpdir(), 'syapp_rl_flow');
+          if (!fs.existsSync(__dir)) fs.mkdirSync(__dir, { recursive: true });
+          const __h = createHash('sha1').update(JSON.stringify(__flowSteps)).digest('hex').slice(0, 12);
+          __logFile = path.join(__dir, `embflow_${this._rlSafe(cfg.name)}_${__h}.json`);
+        } catch (_) { __logFile = null; }
+
+        const hostCode = this._rlBuildHostCode({
+          name: cfg.name,
+          file: null,
+          command: null,
+          args: [],
+          cwd: process.cwd(),
+          maxLines: 500,
+          autoTerminal: true,
+          flow: __flowSteps,
+          flowLogFile: __logFile
+        });
+
+        state.fallbackReadline = true;
+        state.fallbackOriginal = orig;
+        state.code = hostCode;
+        state.saveMode = 'inline';
+        state.source = 'code';
+        state.filePath = null;
+        state.command = null;
+        state.commandFlow = null;
+        state.error = null;
+        state.runMode = 'bg';
+        state.flowLogFile = __logFile;
+
+        // Mirror the current flow log (if the host already wrote one).
+        try {
+          if (__logFile && fs.existsSync(__logFile)) {
+            state.flowLog = JSON.parse(fs.readFileSync(__logFile, 'utf8'));
+          }
+        } catch (_) {}
+
+        const hostKey = createHash('sha1').update(hostCode).digest('hex');
+        if (state._hostCodeKey === hostKey && state._fallbackClass) {
+          return state._fallbackClass;
+        }
+        state._hostCodeKey = hostKey;
+        state._fallbackClass = null;
+
+        try {
+          const cls = await this._embImportCode(hostCode, null);
+          state._fallbackClass = cls;
+          return cls;
+        } catch (e) {
+          state.error = 'Fallback error: ' + (e.message || String(e));
           return null;
         }
       }
