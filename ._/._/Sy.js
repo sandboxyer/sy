@@ -4,6 +4,8 @@ import SyDB from "../SyDB.js";
 import SyPM from '../SyPM.js'
 import fs from 'fs'
 import os from 'os'
+import path from 'path'
+import { createHash } from 'crypto'
 
 class SyInstances {
   static Model = SyDB.Model('SyInstances', {
@@ -18,6 +20,110 @@ class SyInstances {
     ProcessSource: { required: false, type: 'string', default: null },
     ProcessWorkdir: { required: false, type: 'string', default: null }
   });
+}
+
+// ================================================================
+// SyRun — high-level process layer (SyDB-backed)
+// ================================================================
+// FullBG keeps the process alive; SyRun decides WHETHER it may run and
+// WHO may drive it. One SyRuns row per instance holds:
+//   Enabled      desired state (false = FullBG is never called)
+//   Locked       locked UI (only the Enter button is shown)
+//   Daemon /
+//   AutoRestart  process options forwarded to FullBG
+//   Owner +
+//   LeaseUntil   a renewable lease, so two sessions sharing the same
+//                database never spawn / drive the same process
+// ================================================================
+class SyRuns {
+  static Model = SyDB.Model('SyRuns', {
+    InstanceId: { required: true, type: 'string', indexed: true },
+    Enabled: { required: true, type: 'boolean', default: false },
+    Locked: { required: true, type: 'boolean', default: false },
+    Daemon: { required: true, type: 'boolean', default: false },
+    AutoRestart: { required: true, type: 'boolean', default: false },
+    Owner: { required: false, type: 'string', default: '' },
+    LeaseUntil: { required: false, type: 'string', default: '0' }
+  });
+}
+
+class SyRun {
+  static LEASE_MS = 10000;
+  static owner = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  static _held = new Map();
+
+  /** Run record of an instance (created on first use, duplicates healed). */
+  static async get(instanceId) {
+    const key = String(instanceId);
+    let found = await SyRuns.Model.find({ InstanceId: key });
+    if (!found || found.length === 0) {
+      await SyRuns.Model.create({ InstanceId: key });
+      found = await SyRuns.Model.find({ InstanceId: key });
+    }
+    for (const extra of (found || []).slice(1)) {
+      try { await SyRuns.Model.delete(extra._id); } catch (_) { /* ignore */ }
+    }
+    return (found && found[0]) || {
+      InstanceId: key, Enabled: false, Locked: false, Daemon: false, AutoRestart: false
+    };
+  }
+
+  static async patch(instanceId, data) {
+    const run = await SyRun.get(instanceId);
+    if (!run._id) return run;
+    try { await SyRuns.Model.update(run._id, data); } catch (_) { return run; }
+    return { ...run, ...data };
+  }
+
+  /**
+   * Take (or renew) the lease. Write → read back → verify, so two
+   * racing sessions can never both believe they own it.
+   */
+  static async acquire(instanceId, force = false) {
+    const key = String(instanceId);
+    const now = Date.now();
+    const held = SyRun._held.get(key);
+    if (!force && held && held - now > SyRun.LEASE_MS / 2) return true;
+
+    const run = await SyRun.get(key);
+    if (!run._id) return true;
+    const until = Number(run.LeaseUntil) || 0;
+    if (!force && run.Owner && run.Owner !== SyRun.owner && until > now) return false;
+
+    const next = now + SyRun.LEASE_MS;
+    try {
+      await SyRuns.Model.update(run._id, { Owner: SyRun.owner, LeaseUntil: String(next) });
+      const check = await SyRuns.Model.findById(run._id);
+      if (!check || check.Owner !== SyRun.owner) { SyRun._held.delete(key); return false; }
+    } catch (_) { return false; }
+    SyRun._held.set(key, next);
+    return true;
+  }
+
+  /** FullBG disk record key (same derivation FullBG uses for its unique id). */
+  static recordKey(funcName, widgetName) {
+    const safe = String(widgetName).replace(/[^a-zA-Z0-9_\-]/g, '_');
+    return createHash('sha1').update(`${funcName}::${safe}`).digest('hex').slice(0, 16);
+  }
+
+  /** Remove the FullBG record + respawn gate so the next start is clean. */
+  static purgeFiles(funcName, instance) {
+    const dir = path.join(os.homedir(), '.syapp', 'fullbg');
+    const key = SyRun.recordKey(funcName, SyLink.nameFor(instance));
+    for (const f of [`${key}.json`, `${key}.respawn.lock`]) {
+      try { fs.unlinkSync(path.join(dir, f)); } catch (_) { /* ignore */ }
+    }
+  }
+
+  /** Forget an instance completely (used on delete). */
+  static async purge(funcName, instanceId) {
+    SyRun.purgeFiles(funcName, { _id: instanceId });
+    SyRun._held.delete(String(instanceId));
+    try {
+      const docs = await SyRuns.Model.find({ InstanceId: String(instanceId) });
+      for (const d of docs || []) await SyRuns.Model.delete(d._id);
+    } catch (_) { /* ignore */ }
+  }
 }
 
 // ================================================================
@@ -53,8 +159,11 @@ class SyLink {
 
   /** Instance id encoded in a sy-<id> process name, or null. */
   static ownerOf(procName) {
-    if (typeof procName !== 'string' || !procName.startsWith(SyLink.PREFIX)) return null;
-    return procName.slice(SyLink.PREFIX.length);
+    if (typeof procName !== 'string') return null;
+    // FullBG names its process "syapp-bg-<port>-fullbg-<widget>" and the
+    // widget is "sy-<id>"; plain "sy-<id>" names are still recognised.
+    const m = /(?:^|-fullbg-)sy-(.+)$/.exec(procName);
+    return m ? m[1] : null;
   }
 
   /** Safe registry read — never throws. */
@@ -93,7 +202,7 @@ class SyLink {
     const expected = SyLink.nameFor(instance);
     if (expected) {
       for (const p of SyLink._registry()) {
-        if (p.name !== expected) continue;
+        if (SyLink.ownerOf(p.name) !== String(instance._id)) continue;
         if (SyLink.alive(p.id) && SyLink.kill(p.id)) killed.add(p.id);
       }
     }
@@ -266,40 +375,192 @@ class Sy extends SyAPP.Func() {
         const getProcessAlive = (processId) => SyLink.alive(processId);
 
         const getProcessStatusLabel = (instance) => {
-          if (!instance || !instance.ProcessId) return '';
-          return getProcessAlive(instance.ProcessId) ? '  ONLINE' : '  OFFLINE';
+          if (!instance || !instance.ProcessType) return '';
+          return isRunLive(instance) ? '● ' : '○ ';
         };
 
-        // Spawn a linked process. `options.daemon` selects whether the
-        // very first spawn goes through the init system (systemd /
-        // OpenRC) so the process is boot-persistent and managed by the
-        // service manager from the start — no detach-then-convert.
-        const startProcessFromInstance = (instance, options = {}) => {
-          if (!instance || !instance.ProcessSource) return null;
-          const type = instance.ProcessType || 'file';
-          const source = instance.ProcessSource;
-          const name = SyLink.nameFor(instance);
-          const opts = {
-            name,
-            autoRestart: true,
-            restartTries: 5,
-            daemon: !!options.daemon,
-            workingDir: (options.workingDir || instance.ProcessWorkdir) || undefined
-          };
-          try {
-            if (type === 'file')    return SyPM.run(source, opts);
-            if (type === 'code')    return SyPM.run(source, opts);
-            if (type === 'command') return SyPM.exec(source, opts);
-            if (type === 'flow') {
-              const flowFile = path.join(os.tmpdir(), `sy_flow_${instance._id}_${Date.now()}.sh`);
-              fs.writeFileSync(flowFile, '#!/bin/bash\nset -e\n' + source, 'utf-8');
-              fs.chmodSync(flowFile, 0o755);
-              return SyPM.exec(`bash "${flowFile}"`, opts);
-            }
-          } catch (e) {
-            return null;
+        // ---------- RUN LAYER (SyRun → FullBG) ----------
+        // The process is never spawned directly: FullBG brings it up and
+        // keeps it alive, SyRun (SyDB) decides if/who may drive it.
+        const embKeyOf = (inst) => `emb_${SyLink.nameFor(inst)}`;
+
+        const isRunLive = (inst) => {
+          const owner = String(inst._id);
+          return SyLink._registry().some(p => SyLink.ownerOf(p.name) === owner && SyLink.alive(p.id));
+        };
+
+        const wrapCd = (dir, cmd) => (dir ? `cd ${JSON.stringify(dir)} && ${cmd}` : cmd);
+        const flowSteps = (text) => String(text || '').split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('#'));
+        const effectiveSource = (inst) => {
+          if (inst.ProcessType === 'command') return wrapCd(inst.ProcessWorkdir, String(inst.ProcessSource || '').trim());
+          if (inst.ProcessType === 'flow') return flowSteps(inst.ProcessSource).map(s => wrapCd(inst.ProcessWorkdir, s)).join('\n');
+          return inst.ProcessSource || '';
+        };
+
+        // Kill the process and clear its FullBG traces (widget state is kept).
+        const haltRun = (inst) => {
+          SyLink.killForInstance(inst);
+          SyRun.purgeFiles(this.Name, inst);
+          const st = this.Storages.Get(uid, embKeyOf(inst));
+          if (st && typeof st === 'object') {
+            st.bgProcess = null;
+            this.Storages.Set(uid, embKeyOf(inst), st);
           }
-          return null;
+        };
+
+        // Kill + forget everything, including the widget state.
+        const resetRun = async (inst) => {
+          haltRun(inst);
+          this.Storages.Delete(uid, embKeyOf(inst));
+        };
+
+        const linkSource = async (inst, type, source, workdir) => {
+          const ms = getManageState();
+          await resetRun(inst);
+          await SyInstances.Model.update(inst._id, {
+            ProcessId: null, ProcessType: type, ProcessSource: source,
+            ProcessWorkdir: workdir || null, Running: true, Status: 'Online'
+          });
+          await SyRun.patch(inst._id, { Enabled: true, Daemon: !!ms.pendingDaemon, AutoRestart: !!ms.pendingAuto });
+          setManageState({ processView: 'menu', pendingDaemon: false, pendingAuto: false, pendingWorkdir: false });
+        };
+
+        // Daemon / auto-restart change: the process is rebuilt with the new flag.
+        const setRunFlag = async (inst, field, stateKey, value) => {
+          await SyRun.patch(inst._id, { [field]: value, Enabled: true });
+          haltRun(inst);
+          const st = this.Storages.Get(uid, embKeyOf(inst));
+          if (st && typeof st === 'object') {
+            st[stateKey] = value;
+            this.Storages.Set(uid, embKeyOf(inst), st);
+          }
+        };
+
+        // Instance source → FullBG config. File/code travel in the config;
+        // command / flow are seeded into the widget state.
+        const widgetConfig = (inst, run) => {
+          const name = SyLink.nameFor(inst);
+          const cfg = {
+            name,
+            daemon: run.Daemon === true,
+            autoRestart: run.AutoRestart === true,
+            dropdown: { up_buttontext: '◈ Process', down_buttontext: 'Hide process', up_emoji: '▶', down_emoji: '▼' }
+          };
+          if (inst.ProcessType === 'file') cfg.filePath = inst.ProcessSource;
+          else if (inst.ProcessType === 'code') cfg.code = inst.ProcessSource;
+          else if (!this.Storages.Has(uid, `emb_${name}`)) {
+            const isFlow = inst.ProcessType === 'flow';
+            const eff = effectiveSource(inst);
+            this.Storages.Set(uid, `emb_${name}`, {
+              source: 'command', filePath: null, code: null, saveMode: 'inline', error: null,
+              pickMode: false, editPanel: false, morePanel: false, setupPanel: false,
+              fallbackReadline: false, fallbackOriginal: null,
+              command: isFlow ? null : eff, commandFlow: isFlow ? eff.split('\n') : null,
+              args: [], dropdown: { ...cfg.dropdown }, pathMode: 'global', runMode: 'bg',
+              outputEnabled: true, autoApplyArgToDropdown: false, bgProcess: null,
+              serverMode: false, fullBackground: false,
+              daemon: cfg.daemon, autoRestart: cfg.autoRestart
+            });
+          }
+          return cfg;
+        };
+
+        // Changes made inside the FullBG widget are written back to the DB.
+        const syncFromWidget = async (inst) => {
+          const key = embKeyOf(inst);
+          const st = this.Storages.Get(uid, key);
+          if (!st || typeof st !== 'object') return null;
+
+          if (st.source === 'none' && st.saveMode === null) {
+            // Cleared inside the widget → unlink the instance.
+            await SyInstances.Model.update(inst._id, {
+              ProcessId: null, ProcessType: null, ProcessSource: null, ProcessWorkdir: null,
+              Running: false, Status: 'Offline'
+            });
+            await SyRun.patch(inst._id, { Enabled: false, Locked: false });
+            SyRun.purgeFiles(this.Name, inst);
+            this.Storages.Delete(uid, key);
+            return 'cleared';
+          }
+
+          let type = null;
+          let source = null;
+          const o = st.fallbackReadline ? st.fallbackOriginal : null;
+          if (o) {
+            if (o.kind === 'file') { type = 'file'; source = o.filePath; }
+            else if (o.kind === 'command') { type = 'command'; source = o.command; }
+            else if (o.kind === 'commandflow') { type = 'flow'; source = (o.commands || []).join('\n'); }
+            else if (o.kind === 'code') { type = 'code'; source = o.code; }
+          } else if (st.source === 'command') {
+            if (Array.isArray(st.commandFlow) && st.commandFlow.length > 0) { type = 'flow'; source = st.commandFlow.join('\n'); }
+            else if (st.command) { type = 'command'; source = st.command; }
+          } else if (st.source === 'file' && st.filePath) { type = 'file'; source = st.filePath; }
+          else if (st.source === 'code' && st.code) { type = 'code'; source = st.code; }
+
+          if (!type || !source) return null;
+          if (type === inst.ProcessType && source === effectiveSource(inst)) return null;
+
+          await SyInstances.Model.update(inst._id, { ProcessType: type, ProcessSource: source, ProcessWorkdir: null });
+          inst.ProcessType = type;
+          inst.ProcessSource = source;
+          inst.ProcessWorkdir = null;
+          return 'changed';
+        };
+
+        // Locked-mode "Enter": streams the live background process (works for
+        // SyAPP funcs and for the readline fallback alike).
+        const enterRun = async (inst) => {
+          const syapp = this._syappInstance;
+          const st = this.Storages.Get(uid, embKeyOf(inst));
+          const bg = st && st.bgProcess;
+          if (!syapp || !bg || !bg.port) {
+            this.Storages.Set(uid, 'run_notice', 'Process is still starting — try again in a moment.');
+            setImmediate(() => { try { syapp.LoadScreen(this.Name, { props: { page: 'manage' } }).catch(() => {}); } catch (_) {} });
+            return;
+          }
+          const session = syapp.Sessions.get(syapp.MainSessionID);
+          if (session) session.InAction = true;
+          let problem = null;
+          try {
+            await syapp._verifyRemote(bg.port, 'localhost');
+            const streamError = await syapp._runRemoteSession(bg.port, 'localhost');
+            if (streamError) problem = streamError.message || String(streamError);
+          } catch (e) {
+            problem = (e && e.message) || String(e);
+          } finally {
+            setImmediate(() => {
+              try { process.stdout.write('\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[0m'); } catch (_) {}
+              try { if (process.stdin.isRaw) process.stdin.setRawMode(false); } catch (_) {}
+              try { process.stdin.pause(); } catch (_) {}
+              try {
+                if (syapp.HUD) {
+                  syapp.HUD.isInMenu = false;
+                  syapp.HUD.currentMenuState = null;
+                  syapp.HUD.isMouseEnabled = false;
+                  syapp.HUD.wheelAccumulator = 0;
+                }
+              } catch (_) {}
+              try { if (session) session.InAction = false; } catch (_) {}
+              if (problem) this.Storages.Set(uid, 'run_notice', problem);
+              try { syapp.LoadScreen(this.Name, { props: { page: 'manage' } }).catch(() => {}); } catch (_) {}
+            });
+          }
+        };
+
+        // Gate + drive FullBG for one instance. Returns
+        // 'off' | 'foreign' | 'up' | 'changed' | 'cleared'.
+        const renderRunWidget = async (inst, run) => {
+          if (run.Enabled !== true) return 'off';
+          if (!(await SyRun.acquire(inst._id))) return 'foreign';
+
+          const build = this.Builds.get(uid);
+          const mark = build.Buttons.length;
+          await this.FullBG(uid, widgetConfig(inst, run));
+          // Locked UI: FullBG keeps the process alive, but its own controls
+          // are hidden — only the Enter button of the lock row remains.
+          if (run.Locked === true) build.Buttons.splice(mark);
+
+          return (await syncFromWidget(inst)) || 'up';
         };
 
         const stopLinkedProcess = (instance) => SyLink.killForInstance(instance) > 0;
@@ -350,6 +611,11 @@ class Sy extends SyAPP.Func() {
 
           if (killedTotal > 0) {
             await new Promise(r => setTimeout(r, 250));
+          }
+
+          for (const pid of idsToDelete) {
+            await SyRun.purge(this.Name, pid);
+            this.Storages.Delete(uid, `emb_${SyLink.nameFor({ _id: pid })}`);
           }
 
           for (const descId of descendants) {
@@ -661,8 +927,8 @@ class Sy extends SyAPP.Func() {
               await renderInstance(child, depth + 1, false);
             }
           }, {
-            up_buttontext: `${prefix}📁 ${instance.Name}${count}${statusSuffix}`,
-            down_buttontext: `${prefix}📂 ${instance.Name}${count}${statusSuffix}`,
+            up_buttontext: `${prefix}▸ ${statusSuffix}${instance.Name}${count}`,
+            down_buttontext: `${prefix}▾ ${statusSuffix}${instance.Name}${count}`,
             jumpTo: 0
           });
 
@@ -677,19 +943,24 @@ class Sy extends SyAPP.Func() {
         // ---------- RENDER MAIN PAGE ----------
         await this.Page(uid, '', async () => {
           const mains = instances.filter(i => i.Main === true);
+          const liveCount = instances.filter(i => i.ProcessType && isRunLive(i)).length;
+          await this.PinnedTop(uid, async () => {
+            this.Text(uid, `${this.TextColor.brightCyan('◈ Instances')}${this.TextColor.dim(`   ${instances.length} total · ${liveCount} running`)}`);
+          }, { separator: 'discrete' });
+          if (mains.length === 0) {
+            this.Text(uid, this.TextColor.dim('Nothing here yet — create the first instance below.'));
+          }
           for (const main of mains) {
             await renderInstance(main, 0, true);
           }
 
         
           await this.PinnedBottom(uid, async () => {
-            this.Button(uid, {
-              name: this.TextColor.orange('＋ New'),
-              props: { new_instance: true, page }
-            });
+            this.Buttons(uid, [
+              { name: this.TextColor.orange('＋ New'), props: { new_instance: true, page } },
+              { name: this.TextColor.dim('⚙ Config'), path: 'config' }
+            ]);
 
-            this.Button(uid, ' ');
-            this.SideButton(uid, { name: '⚙️ Config', path: 'config' });
           },{separator : 'none'});
         });
 
@@ -740,202 +1011,86 @@ class Sy extends SyAPP.Func() {
             }
           };
 
-          // ---------- PROCESS ACTION HANDLERS ----------
+          // ---------- PROCESS ACTION HANDLERS (SyRun layer → FullBG) ----------
           if (props.process_action && targetInstance) {
             const _pa = props.process_action;
-            const _proc = getProcessInfo(targetInstance.ProcessId);
-            const _procAlive = _proc ? getProcessAlive(_proc.id) : false;
+            const _id = targetInstance._id;
+            const _refresh = async () => {
+              instances = await SyInstances.Model.find();
+              targetInstance = instances.find(i => i._id === targetInstanceId);
+            };
+            const _offline = (extra = {}) =>
+              SyInstances.Model.update(_id, { ProcessId: null, Running: false, Status: 'Offline', ...extra });
 
-            if (_pa === 'back') {
-              setManageState({ processView: null, pendingDaemon: false });
-            } else if (_pa === 'link_file') {
-              setManageState({ processView: 'link_file' });
-            } else if (_pa === 'link_code') {
-              setManageState({ processView: 'link_code' });
-            } else if (_pa === 'link_command') {
-              setManageState({ processView: 'link_command' });
-            } else if (_pa === 'link_flow') {
-              setManageState({ processView: 'link_flow' });
-            } else if (_pa === 'view_logs') {
-              setManageState({ processView: 'logs' });
-            } else if (_pa === 'edit_source') {
-              const _t = targetInstance.ProcessType || 'file';
-              if (_t === 'file') setManageState({ processView: 'link_file' });
-              else if (_t === 'code') setManageState({ processView: 'link_code' });
-              else if (_t === 'command') setManageState({ processView: 'link_command' });
-              else if (_t === 'flow') setManageState({ processView: 'link_flow' });
-            } else if (_pa === 'unlink') {
-              stopLinkedProcess(targetInstance);
-              await SyInstances.Model.update(targetInstance._id, { ProcessId: null, ProcessType: null, ProcessSource: null, ProcessWorkdir: null });
-              instances = await SyInstances.Model.find();
-              targetInstance = instances.find(i => i._id === targetInstanceId);
-              setManageState({ processView: 'menu', pendingDaemon: false });
-            } else if (_pa === 'stop') {
-              stopLinkedProcess(targetInstance);
-              await SyInstances.Model.update(targetInstance._id, { Running: false, Status: 'Offline' });
-              instances = await SyInstances.Model.find();
-              targetInstance = instances.find(i => i._id === targetInstanceId);
-            } else if (_pa === 'start') {
-              // Honor the pre-selected daemon flag from the setup view.
-              const _wantDaemon = !!getManageState().pendingDaemon;
-              const _new = startProcessFromInstance(targetInstance, { daemon: _wantDaemon });
-              if (_new) {
-                await SyInstances.Model.update(targetInstance._id, { ProcessId: _new.id, Running: true, Status: 'Online' });
-                instances = await SyInstances.Model.find();
-                targetInstance = instances.find(i => i._id === targetInstanceId);
-                setManageState({ pendingDaemon: false });
-              } else {
-                this.Alert(uid, 'Failed to start process.', { duration: 3000 });
-              }
-            } else if (_pa === 'restart') {
-              // Preserve the daemon flag across restarts.
-              const _wantDaemon = !!(_proc && _proc.config && _proc.config.daemon);
-              if (_procAlive) {
-                stopLinkedProcess(targetInstance);
-                await new Promise(r => setTimeout(r, 300));
-                const _new = startProcessFromInstance(targetInstance, { daemon: _wantDaemon });
-                if (_new) {
-                  await SyInstances.Model.update(targetInstance._id, {
-                    ProcessId: _new.id, Running: true, Status: 'Online'
-                  });
-                } else {
-                  await SyInstances.Model.update(targetInstance._id, {
-                    ProcessId: null, Running: false, Status: 'Offline'
-                  });
+            try {
+              if (_pa === 'back') {
+                // One level up: sub-view → process menu → instance actions.
+                setManageState({
+                  processView: getManageState().processView === 'menu' ? null : 'menu',
+                  pendingDaemon: false, pendingAuto: false, pendingWorkdir: false
+                });
+              } else if (['link_file', 'link_code', 'link_command', 'link_flow'].includes(_pa)) {
+                setManageState({ processView: _pa });
+              } else if (_pa === 'toggle_pending_auto') {
+                setManageState({ pendingAuto: !getManageState().pendingAuto });
+              } else if (_pa === 'edit_source') {
+                setManageState({ processView: `link_${targetInstance.ProcessType || 'file'}` });
+              } else if (_pa === 'unlink') {
+                await resetRun(targetInstance);
+                await _offline({ ProcessType: null, ProcessSource: null, ProcessWorkdir: null });
+                await SyRun.patch(_id, { Enabled: false, Locked: false });
+                await _refresh();
+                setManageState({ processView: 'menu', pendingDaemon: false, pendingAuto: false });
+              } else if (_pa === 'stop') {
+                haltRun(targetInstance);
+                await SyRun.patch(_id, { Enabled: false });
+                await _offline();
+                await _refresh();
+              } else if (_pa === 'start' || _pa === 'restart') {
+                // FullBG spawns on the next render once Enabled is true.
+                haltRun(targetInstance);
+                await SyRun.patch(_id, { Enabled: true });
+                await SyInstances.Model.update(_id, { Running: true, Status: 'Online' });
+                await _refresh();
+              } else if (_pa === 'takeover') {
+                await SyRun.acquire(_id, true);
+              } else if (_pa === 'toggle_lock') {
+                const _r = await SyRun.get(_id);
+                await SyRun.patch(_id, { Locked: !_r.Locked });
+              } else if (_pa === 'toggle_daemon') {
+                const _r = await SyRun.get(_id);
+                await setRunFlag(targetInstance, 'Daemon', 'daemon', !_r.Daemon);
+              } else if (_pa === 'toggle_auto') {
+                const _r = await SyRun.get(_id);
+                await setRunFlag(targetInstance, 'AutoRestart', 'autoRestart', !_r.AutoRestart);
+              } else if (_pa === 'commit_file') {
+                const _sel = this.FileManager.GetSelected(uid, `proc_file_${_id}`);
+                if (_sel.length > 0) {
+                  await linkSource(targetInstance, 'file', _sel[0], null);
+                  this.FileManager.ClearSelection(uid, `proc_file_${_id}`);
+                  await _refresh();
                 }
-              } else {
-                const _new = startProcessFromInstance(targetInstance, { daemon: _wantDaemon });
-                if (_new) {
-                  await SyInstances.Model.update(targetInstance._id, { ProcessId: _new.id, Running: true, Status: 'Online' });
+              } else if (_pa === 'commit_code') {
+                const _code = this.Storages.Get(uid, `texteditor_proc_code_${_id}`) || '';
+                if (_code.trim()) {
+                  await linkSource(targetInstance, 'code', _code, null);
+                  await _refresh();
                 }
-              }
-              instances = await SyInstances.Model.find();
-              targetInstance = instances.find(i => i._id === targetInstanceId);
-            } else if (_pa === 'toggle_daemon') {
-              // Daemon conversion is NOT a flag flip. The running
-              // detached process must be fully killed and re-spawned
-              // through the init system, otherwise the old unmanaged
-              // tree keeps running and systemd/OpenRC has nothing to
-              // attach to. Full kill → grace → re-spawn with the new
-              // daemon flag. The same approach works in both directions
-              // (ON → OFF tears down the service and re-spawns detached).
-              const _wasDaemon = !!(_proc && _proc.config && _proc.config.daemon);
-              const _wantDaemon = !_wasDaemon;
-              try {
-                stopLinkedProcess(targetInstance);
-                await new Promise(r => setTimeout(r, 300));
-
-                const _new = startProcessFromInstance(targetInstance, { daemon: _wantDaemon });
-                if (_new) {
-                  await SyInstances.Model.update(targetInstance._id, {
-                    ProcessId: _new.id, Running: true, Status: 'Online'
-                  });
-                  this.Alert(uid,
-                    `Daemon ${_wantDaemon ? 'enabled' : 'disabled'} — process restarted.`,
-                    { duration: 3000 });
-                } else {
-                  await SyInstances.Model.update(targetInstance._id, {
-                    ProcessId: null, Running: false, Status: 'Offline'
-                  });
-                  this.Alert(uid, 'Daemon toggle: failed to restart process.', { duration: 3000 });
+              } else if (_pa === 'commit_command') {
+                const _cmd = String(this.Storages.Get(uid, `field_proc_cmd_${_id}`) || '').trim();
+                if (_cmd) {
+                  await linkSource(targetInstance, 'command', _cmd, getPendingWorkdir());
+                  await _refresh();
                 }
-              } catch (e) {
-                this.Alert(uid, `Daemon toggle failed: ${e.message}`, { duration: 3000 });
-              }
-              instances = await SyInstances.Model.find();
-              targetInstance = instances.find(i => i._id === targetInstanceId);
-            } else if (_pa === 'commit_file') {
-              const _sel = this.FileManager.GetSelected(uid, `proc_file_${targetInstance._id}`);
-              if (_sel.length > 0) {
-                const _wantDaemon = !!getManageState().pendingDaemon;
-                try {
-                  stopLinkedProcess(targetInstance);
-                  await new Promise(r => setTimeout(r, 200));
-                  const _new = SyPM.run(_sel[0], {
-                    workingDir: getPendingWorkdir(),
-                    name: SyLink.nameFor(targetInstance),
-                    autoRestart: true, restartTries: 5, daemon: _wantDaemon
-                  });
-                  await SyInstances.Model.update(targetInstance._id, {
-                    ProcessId: _new.id, ProcessType: 'file', ProcessSource: _sel[0], Running: true, Status: 'Online'
-                  });
-                  this.FileManager.ClearSelection(uid, `proc_file_${targetInstance._id}`);
-                  setManageState({ processView: 'menu', pendingDaemon: false });
-                  instances = await SyInstances.Model.find();
-                  targetInstance = instances.find(i => i._id === targetInstanceId);
-                } catch (e) {
-                  this.Alert(uid, `Failed to start: ${e.message}`, { duration: 3000 });
+              } else if (_pa === 'commit_flow') {
+                const _flow = this.Storages.Get(uid, `texteditor_proc_flow_${_id}`) || '';
+                if (flowSteps(_flow).length > 0) {
+                  await linkSource(targetInstance, 'flow', _flow, getPendingWorkdir());
+                  await _refresh();
                 }
               }
-            } else if (_pa === 'commit_code') {
-              const _code = this.Storages.Get(uid, `texteditor_proc_code_${targetInstance._id}`) || '';
-              if (_code.trim()) {
-                const _wantDaemon = !!getManageState().pendingDaemon;
-                try {
-                  stopLinkedProcess(targetInstance);
-                  await new Promise(r => setTimeout(r, 200));
-                  const _new = SyPM.run(_code, {
-                    workingDir: getPendingWorkdir(),
-                    name: SyLink.nameFor(targetInstance),
-                    autoRestart: true, restartTries: 5, daemon: _wantDaemon
-                  });
-                  await SyInstances.Model.update(targetInstance._id, {
-                    ProcessId: _new.id, ProcessType: 'code', ProcessSource: _code, Running: true, Status: 'Online'
-                  });
-                  setManageState({ processView: 'menu', pendingDaemon: false });
-                  instances = await SyInstances.Model.find();
-                  targetInstance = instances.find(i => i._id === targetInstanceId);
-                } catch (e) {
-                  this.Alert(uid, `Failed to start: ${e.message}`, { duration: 3000 });
-                }
-              }
-            } else if (_pa === 'commit_command') {
-              const _cmd = this.Storages.Get(uid, `field_proc_cmd_${targetInstance._id}`) || '';
-              if (_cmd.trim()) {
-                const _wantDaemon = !!getManageState().pendingDaemon;
-                try {
-                  stopLinkedProcess(targetInstance);
-                  await new Promise(r => setTimeout(r, 200));
-                  const _new = SyPM.exec(_cmd, {
-                    workingDir: getPendingWorkdir(),
-                    name: SyLink.nameFor(targetInstance),
-                    autoRestart: true, restartTries: 5, daemon: _wantDaemon
-                  });
-                  await SyInstances.Model.update(targetInstance._id, {
-                    ProcessId: _new.id, ProcessType: 'command', ProcessSource: _cmd, Running: true, Status: 'Online'
-                  });
-                  setManageState({ processView: 'menu', pendingDaemon: false });
-                  instances = await SyInstances.Model.find();
-                  targetInstance = instances.find(i => i._id === targetInstanceId);
-                } catch (e) {
-                  this.Alert(uid, `Failed to start: ${e.message}`, { duration: 3000 });
-                }
-              }
-            } else if (_pa === 'commit_flow') {
-              const _flow = this.Storages.Get(uid, `texteditor_proc_flow_${targetInstance._id}`) || '';
-              if (_flow.trim()) {
-                const _wantDaemon = !!getManageState().pendingDaemon;
-                try {
-                  stopLinkedProcess(targetInstance);
-                  await new Promise(r => setTimeout(r, 200));
-                  const _flowFile = path.join(os.tmpdir(), `sy_flow_${targetInstance._id}_${Date.now()}.sh`);
-                  fs.writeFileSync(_flowFile, '#!/bin/bash\nset -e\n' + _flow, 'utf-8');
-                  fs.chmodSync(_flowFile, 0o755);
-                  const _new = SyPM.exec(`bash "${_flowFile}"`, {
-                    workingDir: getPendingWorkdir(),
-                    name: SyLink.nameFor(targetInstance),
-                    autoRestart: true, restartTries: 5, daemon: _wantDaemon
-                  });
-                  await SyInstances.Model.update(targetInstance._id, {
-                    ProcessId: _new.id, ProcessType: 'flow', ProcessSource: _flow, Running: true, Status: 'Online'
-                  });
-                  setManageState({ processView: 'menu', pendingDaemon: false });
-                  instances = await SyInstances.Model.find();
-                  targetInstance = instances.find(i => i._id === targetInstanceId);
-                } catch (e) {
-                  this.Alert(uid, `Failed to start flow: ${e.message}`, { duration: 3000 });
-                }
-              }
+            } catch (e) {
+              this.Alert(uid, `Process action failed: ${e.message}`, { duration: 3500 });
             }
 
             manageState = getManageState();
@@ -964,8 +1119,9 @@ class Sy extends SyAPP.Func() {
           }
 
           // Title
-          this.Text(uid, '⚙️ Instance Management');
-          this.Text(uid, '─'.repeat(40));
+          await this.PinnedTop(uid, async () => {
+            this.Text(uid, `${this.TextColor.brightCyan('◈ Manage')}${targetInstance ? this.TextColor.dim('   ' + targetInstance.Name) : ''}`);
+          }, { separator: 'discrete' });
 
           // CONFIRMATION VIEW (Direct Delete)
           if (manageState.confirmDeleteId) {
@@ -1060,61 +1216,91 @@ class Sy extends SyAPP.Func() {
               props: { manage_action: 'back', page: 'manage' }
             });
           }
-          // PROCESS MANAGER VIEW
+          // PROCESS MANAGER VIEW (FullBG, driven by the SyRun layer)
           else if (manageState.processView) {
-            const _proc = targetInstance ? getProcessInfo(targetInstance.ProcessId) : null;
-            const _procAlive = _proc ? getProcessAlive(_proc.id) : false;
-            const _daemonOn = _proc && _proc.config && _proc.config.daemon;
             const _pv = manageState.processView;
+            const _tid = targetInstance ? targetInstance._id : undefined;
+            const _go = (action) => ({ process_action: action, page: 'manage', target_instance: _tid });
+            const _b = (name, action) => ({ name, props: _go(action) });
 
-            this.Text(uid, '🔧 Process Manager');
-            if (targetInstance) this.Text(uid, `Instance: ${targetInstance.Name}`);
-            this.Text(uid, '─'.repeat(40));
+            // Shared footer of the setup views: start options + commit.
+            const _startOptions = (commitAction) => {
+              const _ms = getManageState();
+              this.Buttons(uid, [
+                {
+                  name: _ms.pendingDaemon ? '🔧 Daemon ✓' : '🔧 Daemon',
+                  props: { process_toggle_pending_daemon: true, page: 'manage', target_instance: _tid }
+                },
+                _b(_ms.pendingAuto ? '🔄 Auto-restart ✓' : '🔄 Auto-restart', 'toggle_pending_auto')
+              ]);
+              this.Button(uid, _b(this.TextColor.green('✓ Link & start'), commitAction));
+            };
+
+            this.Text(uid, this.TextColor.dim(`Process${targetInstance ? '  ·  ' + targetInstance.Name : ''}`));
 
             if (_pv === 'menu') {
               if (!targetInstance) {
-                this.Text(uid, 'No target instance.');
-              } else if (!targetInstance.ProcessId) {
-                this.Text(uid, 'No process linked. Choose a method:');
-                this.Button(uid, { name: '📄 From .js File', props: { process_action: 'link_file', page: 'manage', target_instance: targetInstance._id } });
-                this.Button(uid, { name: '📝 Write Code', props: { process_action: 'link_code', page: 'manage', target_instance: targetInstance._id } });
-                this.Button(uid, { name: '💻 Global Command', props: { process_action: 'link_command', page: 'manage', target_instance: targetInstance._id } });
-                this.Button(uid, { name: '🔗 Command Flow', props: { process_action: 'link_flow', page: 'manage', target_instance: targetInstance._id } });
+                this.Text(uid, this.TextColor.dim('No target instance.'));
+              } else if (!(targetInstance.ProcessType && targetInstance.ProcessSource)) {
+                this.Text(uid, this.TextColor.dim('Nothing linked yet — pick a source:'));
+                this.Buttons(uid, [_b('📄 File', 'link_file'), _b('📝 Code', 'link_code')]);
+                this.Buttons(uid, [_b('💻 Command', 'link_command'), _b('🔗 Flow', 'link_flow')]);
               } else {
-                const statusText = _procAlive
-                  ? this.TextColor.green('● ONLINE')
-                  : this.TextColor.red('○ OFFLINE');
-                this.Text(uid, `Status: ${statusText}`);
-                this.Text(uid, `Type:   ${targetInstance.ProcessType || 'unknown'}`);
-                if (targetInstance.ProcessWorkdir) {
-                  this.Text(uid, `Directory: ${targetInstance.ProcessWorkdir}`);
+                const _run = await SyRun.get(_tid);
+                const _tags = [targetInstance.ProcessType];
+                if (_run.Daemon) _tags.push('daemon');
+                if (_run.AutoRestart) _tags.push('auto-restart');
+                if (_run.Locked) _tags.push('locked');
+                this.Text(uid, `${isRunLive(targetInstance) ? this.TextColor.green('●') : this.TextColor.dim('○')} ${this.TextColor.dim(_tags.join(' · '))}`);
+
+                const _notice = this.Storages.Get(uid, 'run_notice');
+                if (_notice) {
+                  this.Text(uid, this.TextColor.red(`⚠ ${_notice}`));
+                  this.Storages.Delete(uid, 'run_notice');
                 }
 
-                if (_procAlive) {
-                  this.Buttons(uid, [
-                    { name: '⏹ Stop', props: { process_action: 'stop', page: 'manage', target_instance: targetInstance._id } },
-                    { name: '🔄 Restart', props: { process_action: 'restart', page: 'manage', target_instance: targetInstance._id } }
-                  ]);
+                // FullBG brings the process up and is the way into it.
+                const _st = await renderRunWidget(targetInstance, _run);
+                if (_st === 'cleared' || _st === 'changed') {
+                  instances = await SyInstances.Model.find();
+                  targetInstance = instances.find(i => i._id === targetInstanceId);
+                }
+                const _up = _st === 'up' || _st === 'changed';
+
+                if (_st === 'cleared') {
+                  this.Text(uid, this.TextColor.dim('Process unlinked from the widget.'));
+                } else if (_st === 'foreign') {
+                  this.Text(uid, this.TextColor.dim('Driven by another session.'));
+                  this.Buttons(uid, [_b('⇄ Take over', 'takeover')]);
+                } else if (_run.Locked) {
+                  // Locked: only the Enter button (plus a way to unlock).
+                  const _row = [];
+                  if (_up) {
+                    _row.push({
+                      name: this.TextColor.bgGreen(this.TextColor.black(' ▶ Enter ')),
+                      props: { run_enter: 1, __skipLoadScreen: true },
+                      action: () => enterRun(targetInstance)
+                    });
+                  } else {
+                    _row.push(_b('▶ Start', 'start'));
+                  }
+                  _row.push(_b(this.TextColor.dim('🔓 Unlock'), 'toggle_lock'));
+                  this.Buttons(uid, _row);
                 } else {
                   this.Buttons(uid, [
-                    { name: '▶ Start', props: { process_action: 'start', page: 'manage', target_instance: targetInstance._id } },
-                    { name: '🔄 Restart', props: { process_action: 'restart', page: 'manage', target_instance: targetInstance._id } }
+                    _up ? _b('⏹ Stop', 'stop') : _b('▶ Start', 'start'),
+                    _b('↻ Restart', 'restart'),
+                    _b('🔒 Lock', 'toggle_lock')
                   ]);
+                  this.Buttons(uid, [
+                    _b(_run.Daemon ? '🔧 Daemon ✓' : '🔧 Daemon', 'toggle_daemon'),
+                    _b(_run.AutoRestart ? '🔄 Auto-restart ✓' : '🔄 Auto-restart', 'toggle_auto')
+                  ]);
+                  this.Buttons(uid, [_b('✏ Edit source', 'edit_source'), _b('⛓ Unlink', 'unlink')]);
                 }
-
-                this.Buttons(uid, [
-                  { name: _daemonOn ? '🔧 Daemon: ON' : '🔧 Daemon: OFF', props: { process_action: 'toggle_daemon', page: 'manage', target_instance: targetInstance._id } },
-                  { name: '📜 Logs', props: { process_action: 'view_logs', page: 'manage', target_instance: targetInstance._id } }
-                ]);
-
-                this.Buttons(uid, [
-                  { name: '✏ Edit', props: { process_action: 'edit_source', page: 'manage', target_instance: targetInstance._id } },
-                  { name: '🔓 Unlink', props: { process_action: 'unlink', page: 'manage', target_instance: targetInstance._id } }
-                ]);
               }
             } else if (_pv === 'link_file') {
-              this.Text(uid, 'Select a .js file to run as a process:');
-              await renderWorkdirSelector();
+              this.Text(uid, this.TextColor.dim('Pick the .js file to run in the background:'));
               await this.File(uid, {
                 name: `proc_file_${targetInstance._id}`,
                 multiple: false,
@@ -1123,85 +1309,45 @@ class Sy extends SyAPP.Func() {
                 displayName: '📁 Select .js File',
                 itemsPerPage: 8
               });
-              // Daemon pre-select toggle — applies to the FIRST spawn.
-              const _pd = !!getManageState().pendingDaemon;
-              this.Button(uid, {
-                name: _pd ? '🔧 Daemon on start: ON' : '🔧 Daemon on start: OFF',
-                props: { process_toggle_pending_daemon: true, page: 'manage', target_instance: targetInstance._id }
-              });
               const _sel = this.FileManager.GetSelected(uid, `proc_file_${targetInstance._id}`);
               if (_sel.length > 0) {
-                this.Text(uid, `Selected: ${_sel[0]}`);
-                this.Button(uid, { name: '✅ Link & Start', props: { process_action: 'commit_file', page: 'manage', target_instance: targetInstance._id } });
+                this.Text(uid, `› ${_sel[0]}`);
+                _startOptions('commit_file');
               }
             } else if (_pv === 'link_code') {
-              this.Text(uid, 'Write Node.js code to run as a process:');
-              await renderWorkdirSelector();
+              this.Text(uid, this.TextColor.dim('Write the code to run in the background:'));
               await this.TextEditor(uid, `proc_code_${targetInstance._id}`, {
                 label: 'Process Code',
                 title: `Code: ${targetInstance.Name}`,
-                initialValue: targetInstance.ProcessSource || '// Node.js code\nconsole.log("hello from process");\n'
+                initialValue: targetInstance.ProcessType === 'code' && targetInstance.ProcessSource
+                  ? targetInstance.ProcessSource
+                  : '// Node.js code\nconsole.log("hello from process");\n'
               });
-              // Daemon pre-select toggle — applies to the FIRST spawn.
-              const _pd = !!getManageState().pendingDaemon;
-              this.Button(uid, {
-                name: _pd ? '🔧 Daemon on start: ON' : '🔧 Daemon on start: OFF',
-                props: { process_toggle_pending_daemon: true, page: 'manage', target_instance: targetInstance._id }
-              });
-              this.Button(uid, { name: '✅ Save & Start', props: { process_action: 'commit_code', page: 'manage', target_instance: targetInstance._id } });
+              _startOptions('commit_code');
             } else if (_pv === 'link_command') {
-              this.Text(uid, 'Enter a global command line:');
+              this.Text(uid, this.TextColor.dim('Command line to run in the background:'));
               await renderWorkdirSelector();
               this.Field(uid, `proc_cmd_${targetInstance._id}`, {
                 label: 'Command',
-                initialValue: targetInstance.ProcessSource || '',
+                initialValue: targetInstance.ProcessType === 'command' ? (targetInstance.ProcessSource || '') : '',
                 maxWidth: 60
               });
-              // Daemon pre-select toggle — applies to the FIRST spawn.
-              const _pd = !!getManageState().pendingDaemon;
-              this.Button(uid, {
-                name: _pd ? '🔧 Daemon on start: ON' : '🔧 Daemon on start: OFF',
-                props: { process_toggle_pending_daemon: true, page: 'manage', target_instance: targetInstance._id }
-              });
-              this.Button(uid, { name: '✅ Save & Start', props: { process_action: 'commit_command', page: 'manage', target_instance: targetInstance._id } });
+              _startOptions('commit_command');
             } else if (_pv === 'link_flow') {
-              this.Text(uid, 'Command flow — one command per line (runs sequentially):');
+              this.Text(uid, this.TextColor.dim('Command flow — one command per line, run in order:'));
               await renderWorkdirSelector();
               await this.TextEditor(uid, `proc_flow_${targetInstance._id}`, {
                 label: 'Command Flow',
                 title: `Flow: ${targetInstance.Name}`,
-                initialValue: targetInstance.ProcessSource || '#!/bin/bash\n# Example flow:\n# curl -o /tmp/script.sh https://example.com/script.sh\n# bash /tmp/script.sh\n'
+                initialValue: targetInstance.ProcessType === 'flow' && targetInstance.ProcessSource
+                  ? targetInstance.ProcessSource
+                  : '# one command per line\n# echo "step one"\n# node app.js\n'
               });
-              // Daemon pre-select toggle — applies to the FIRST spawn.
-              const _pd = !!getManageState().pendingDaemon;
-              this.Button(uid, {
-                name: _pd ? '🔧 Daemon on start: ON' : '🔧 Daemon on start: OFF',
-                props: { process_toggle_pending_daemon: true, page: 'manage', target_instance: targetInstance._id }
-              });
-              this.Button(uid, { name: '✅ Save & Start', props: { process_action: 'commit_flow', page: 'manage', target_instance: targetInstance._id } });
-            } else if (_pv === 'logs') {
-              this.Text(uid, 'Log Output (last 60 lines):');
-              this.Text(uid, '─'.repeat(40));
-              if (_proc && _proc.log && fs.existsSync(_proc.log)) {
-                try {
-                  const _content = fs.readFileSync(_proc.log, 'utf-8');
-                  const _lines = _content.split('\n').slice(-60);
-                  for (const _line of _lines) {
-                    this.Text(uid, _line);
-                  }
-                } catch (e) {
-                  this.Text(uid, `Error reading log: ${e.message}`);
-                }
-              } else {
-                this.Text(uid, 'No log file available.');
-              }
+              _startOptions('commit_flow');
             }
 
-            this.Button(uid, ' ');
-            this.Button(uid, {
-              name: '↩ Back',
-              props: { process_action: 'back', page: 'manage', target_instance: targetInstance ? targetInstance._id : undefined }
-            });
+            // The only return button of this view.
+            this.Button(uid, { name: this.TextColor.dim('↩ Back'), props: _go('back') });
           }
           // DEFAULT: ACTION SELECTION
           else {
@@ -1232,12 +1378,13 @@ class Sy extends SyAPP.Func() {
             ]);
           }
 
-          // Back to main instances page
-          this.Button(uid, ' ');
-          this.Button(uid, {
-            name: '↩ Back to Instances',
-            props: { page: '' }
-          });
+          // Single return button: the confirm / bulk / process views carry their own.
+          if (!manageState.confirmDeleteId && !manageState.action && !manageState.processView) {
+            this.Button(uid, {
+              name: this.TextColor.dim('↩ Instances'),
+              props: { page: '' }
+            });
+          }
         });
       },
       { linked: [Config],syappInit : async ({ mainFuncName, syapp, userConfig, sessions }) => {
