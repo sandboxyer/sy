@@ -22324,7 +22324,9 @@ function levenshteinDistance(str1, str2) {
         // this.FullBG() (persistent background process with reconnectable
         // unique id). Exposed from both the setup panel and the edit
         // sub-panel so the user can flip the mode at any time.
-        toggleFullBackground: `${nsKey}_togglefullbg`
+        toggleFullBackground: `${nsKey}_togglefullbg`,
+        toggleDaemon:        `${nsKey}_toggledaemon`,
+        toggleAutoRestart:   `${nsKey}_toggleautorestart`
       };
 
       // ------------------------------------------------------------------
@@ -22513,6 +22515,8 @@ function levenshteinDistance(str1, str2) {
           // filePath / code / args / dropdown are preserved and simply
           // forwarded to this.FullBG().
           fullBackground: cfg.fullBackground === true,
+          daemon: cfg.daemon === true,
+          autoRestart: cfg.autoRestart === true,
           // NEW: run mode (bg vs normal), sourced EXCLUSIVELY from the
           // call-site config so the widget is 100% driven by the file.
           // Server mode forces 'bg' at boot.
@@ -22644,6 +22648,14 @@ function levenshteinDistance(str1, str2) {
       // rendering as a regular Emb.
       if (state.fullBackground === undefined) {
         state.fullBackground = false;
+        __embStateMutated = true;
+      }
+      if (state.daemon === undefined) {
+        state.daemon = false;
+        __embStateMutated = true;
+      }
+      if (state.autoRestart === undefined) {
+        state.autoRestart = false;
         __embStateMutated = true;
       }
       // Server mode forces BG process mode at boot (defensive).
@@ -23496,6 +23508,36 @@ function levenshteinDistance(str1, str2) {
         } else {
           this.Alert(id, `○ Server mode OFF — Emb is locked from --connect (still BG-mode for its own Enter Func)`, { duration: 4000 });
         }
+      }
+
+      // FullBG process options (daemon / autoRestart) — independent toggles.
+      if (curProps[P.toggleDaemon]) {
+        delete curProps[P.toggleDaemon];
+        state.daemon = state.daemon !== true;
+        if (state.bgProcess && (state.bgProcess.pid || state.bgProcess.id)) {
+          try { _embKillBackgroundProcess(state.bgProcess); } catch (_) {}
+        }
+        state.bgProcess = null;
+        this.Storages.Set(id, storageKey, state);
+        if (outerFilePath) { try { _embDiskSave(outerFilePath, diskKey, state); } catch (_) {} }
+        if (state.source !== 'none') __embPersistArgsToHost();
+        this.Alert(id,
+          state.daemon ? '🧷 FullBG daemon: ON' : '○ FullBG daemon: OFF',
+          { duration: 2000 });
+      }
+      if (curProps[P.toggleAutoRestart]) {
+        delete curProps[P.toggleAutoRestart];
+        state.autoRestart = state.autoRestart !== true;
+        if (state.bgProcess && (state.bgProcess.pid || state.bgProcess.id)) {
+          try { _embKillBackgroundProcess(state.bgProcess); } catch (_) {}
+        }
+        state.bgProcess = null;
+        this.Storages.Set(id, storageKey, state);
+        if (outerFilePath) { try { _embDiskSave(outerFilePath, diskKey, state); } catch (_) {} }
+        if (state.source !== 'none') __embPersistArgsToHost();
+        this.Alert(id,
+          state.autoRestart ? '🔄 FullBG auto-restart: ON' : '○ FullBG auto-restart: OFF',
+          { duration: 2000 });
       }
 
       // ------------------------------------------------------------------
@@ -24421,7 +24463,9 @@ function levenshteinDistance(str1, str2) {
           filePath: state.filePath || undefined,
           code: state.code || undefined,
           saveMode: state.saveMode || undefined,
-          pathMode: state.pathMode || undefined
+          pathMode: state.pathMode || undefined,
+          daemon: state.daemon === true,
+          autoRestart: state.autoRestart === true
         };
         // Propagate the current page prop (same convention used by the
         // rest of this method) so navigation stays contextual.
@@ -24691,6 +24735,21 @@ function levenshteinDistance(str1, str2) {
               });
               if (state.fullBackground === true) {
                 this.Button(id, { name: ColorText.dim('🔒 Run mode locked to BG while FullBG is ON') });
+              }
+              if (state.fullBackground === true || cfg._fullbgPersistent === true) {
+                this.Button(id, { name: ColorText.dim('FullBG process options:') });
+                this.Button(id, {
+                  name: state.daemon === true
+                    ? ColorText.bgGreen(ColorText.black(' ✓ Daemon: ON ')) + ColorText.dim(' (auto-start on boot)')
+                    : ColorText.dim('○ Daemon: OFF') + ColorText.dim(' (user process)'),
+                  props: { [P.toggleDaemon]: true }
+                });
+                this.Button(id, {
+                  name: state.autoRestart === true
+                    ? ColorText.bgGreen(ColorText.black(' ✓ Auto Restart: ON ')) + ColorText.dim(' (restart on crash)')
+                    : ColorText.dim('○ Auto Restart: OFF') + ColorText.dim(' (run once)'),
+                  props: { [P.toggleAutoRestart]: true }
+                });
               }
 
               // ---- Server mode (external accessibility) ----
@@ -25153,6 +25212,21 @@ function levenshteinDistance(str1, str2) {
         });
         if (state.fullBackground === true) {
           this.Button(id, { name: ColorText.dim('🔒 Run mode locked to BG while FullBG is ON') });
+        }
+        if (state.fullBackground === true || cfg._fullbgPersistent === true) {
+          this.Button(id, { name: ColorText.dim('FullBG process options:') });
+          this.Button(id, {
+            name: state.daemon === true
+              ? ColorText.bgGreen(ColorText.black(' ✓ Daemon: ON ')) + ColorText.dim(' (auto-start on boot)')
+              : ColorText.dim('○ Daemon: OFF') + ColorText.dim(' (user process)'),
+            props: { [P.toggleDaemon]: true }
+          });
+          this.Button(id, {
+            name: state.autoRestart === true
+              ? ColorText.bgGreen(ColorText.black(' ✓ Auto Restart: ON ')) + ColorText.dim(' (restart on crash)')
+              : ColorText.dim('○ Auto Restart: OFF') + ColorText.dim(' (run once)'),
+            props: { [P.toggleAutoRestart]: true }
+          });
         }
 
         // NEW: Server mode toggle — unlocks the Emb child for external
@@ -25904,7 +25978,50 @@ function levenshteinDistance(str1, str2) {
         } catch (_) {}
         return false;
       };
-      const savedAlive = isSavedAlive();
+      let savedAlive = isSavedAlive();
+
+      // Daemon-mode REACHABILITY check (robust lock/link):
+      // a systemd/OpenRC daemon can be ActiveState=active while the node
+      // process crash-loops (e.g. ExecStart pointed at a /tmp script
+      // wiped at reboot). Probe /info before adopting; if it fails, kill
+      // the broken unit (lock-free) and force a fresh spawn, which now
+      // uses the persistent script path.
+      {
+        let __isRefresh = false;
+        try {
+          const __session = this.Builds.get(id)?.Session;
+          if (__session && __session.ActualProps && __session.ActualProps._isRefresh === true) {
+            __isRefresh = true;
+          }
+        } catch (_) {}
+        const __daemonAge = Date.now() - (saved && saved.startedAt ? saved.startedAt : 0);
+        if (!__isRefresh && savedAlive && saved && saved.port && saved.id && __daemonAge >= 1500) {
+          let __isDaemonProc = false;
+          try {
+            const __reg = SyPM._loadRegistry();
+            const __proc = __reg.find(p => p.id === saved.id);
+            if (__proc && __proc.config && __proc.config.daemon) __isDaemonProc = true;
+          } catch (_) {}
+          if (__isDaemonProc) {
+            const __reachable = await new Promise((resolve) => {
+              let settled = false;
+              const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+              try {
+                const __req = http.get(`http://127.0.0.1:${saved.port}/info`, { timeout: 1500 }, (res) => {
+                  try { res.resume(); } catch (_) {}
+                  done(res.statusCode === 200);
+                });
+                __req.on('error', () => done(false));
+                __req.on('timeout', () => { try { __req.destroy(); } catch (_) {} done(false); });
+              } catch (_) { done(false); }
+            });
+            if (!__reachable) {
+              try { SyPM.hardKill(saved.id, { lockId: false, lockName: false }); } catch (_) {}
+              savedAlive = false;
+            }
+          }
+        }
+      }
 
       // Emb's own state key is `emb_<name>` — FullBG uses the same name
       // for the underlying Emb call, so this is the storage key we
@@ -29465,12 +29582,15 @@ class ${cls} extends SyAPP.Func() {
         // a fresh spawn (the new ambient env changes /info's serverMode
         // field, so a reused process would keep the old lock state).
         const smKey = state.serverMode === true ? 'sv1' : 'sv0';
+        const fbSuffix = (state.daemon === true || state.autoRestart === true)
+          ? `|fb:${state.daemon === true ? 'd1' : 'd0'}${state.autoRestart === true ? 'r1' : 'r0'}`
+          : '';
         if (state.saveMode === 'inline' && state.code && String(state.code).trim()) {
-          return `inline:${createHash('sha1').update(String(state.code)).digest('hex')}|args:${argsKey}|${smKey}`;
+          return `inline:${createHash('sha1').update(String(state.code)).digest('hex')}|args:${argsKey}|${smKey}${fbSuffix}`;
         }
         return state.filePath
-          ? `file:${state.filePath}|args:${argsKey}|${smKey}`
-          : `code:${(state.code || '').slice(0, 512)}|args:${argsKey}|${smKey}`;
+          ? `file:${state.filePath}|args:${argsKey}|${smKey}${fbSuffix}`
+          : `code:${(state.code || '').slice(0, 512)}|args:${argsKey}|${smKey}${fbSuffix}`;
       };
 
       // ---------------- Reuse / restart existing process ----------------
@@ -29684,14 +29804,32 @@ class ${cls} extends SyAPP.Func() {
             } catch (_) { /* best-effort */ }
           }
           const __safeEmbName = (cfg.name || 'default').replace(/[^a-zA-Z0-9_\-]/g, '_');
-          // `.mjs` extension so Node treats this temp file as ESM by
-          // extension — matches the produced file convention.
-          targetFile = tmpIsSourceDir
-            ? path.join(tmpDir, `.syapp_emb_${__safeEmbName}_${process.pid}.mjs`)
-            : path.join(
-                tmpDir,
-                `emb_${__safeEmbName}_${process.pid}_${Date.now()}.mjs`
-              );
+          // PERSISTENT SCRIPT PATH when FullBG daemon mode is on — the
+          // daemon's ExecStart references this path, so it must survive
+          // reboots (a /tmp script would be wiped → crash-loop). Derived
+          // from the SAME hash FullBG uses for its unique id so the
+          // daemon's ExecStart and this runtime write converge on the
+          // SAME file across reboots.
+          const __willDaemon = !!(
+            ((parentCfg && parentCfg._fullbgPersistent) || state.fullBackground === true) &&
+            state.daemon === true
+          );
+          if (__willDaemon) {
+            const __daemonUid = createHash('sha1')
+              .update(`${this.Name}::${__safeEmbName}`)
+              .digest('hex')
+              .slice(0, 16);
+            const __daemonDir = path.join(os.homedir(), '.syapp', 'fullbg', 'scripts');
+            if (!fs.existsSync(__daemonDir)) fs.mkdirSync(__daemonDir, { recursive: true });
+            targetFile = path.join(__daemonDir, `${__daemonUid}.mjs`);
+          } else {
+            targetFile = tmpIsSourceDir
+              ? path.join(tmpDir, `.syapp_emb_${__safeEmbName}_${process.pid}.mjs`)
+              : path.join(
+                  tmpDir,
+                  `emb_${__safeEmbName}_${process.pid}_${Date.now()}.mjs`
+                );
+          }
           // Temp files created next to user sources are removed when this
           // process exits (one listener for all of them).
           if (tmpIsSourceDir) {
@@ -29907,7 +30045,16 @@ class ${cls} extends SyAPP.Func() {
       const __embEnvPrefix = state.serverMode === true
         ? 'SYAPP_REGISTERED=1'
         : 'SYAPP_EMB_MODE=1 SYAPP_REGISTERED=1';
-      const cmd = `${__embEnvPrefix} ${process.execPath} "${syappJsPath}" --server ${port} "${targetFile}"${argsForCmd.length > 0 ? ' ' + argsForCmd.join(' ') : ''}`;
+      const __fullbgSpawn = !!(
+        (parentCfg && parentCfg._fullbgPersistent) ||
+        state.fullBackground === true
+      );
+      const __fbDaemon = __fullbgSpawn && state.daemon === true;
+      const __fbAutoRestart = __fullbgSpawn && state.autoRestart === true;
+      const __cmdTail = ` ${process.execPath} "${syappJsPath}" --server ${port} "${targetFile}"${argsForCmd.length > 0 ? ' ' + argsForCmd.join(' ') : ''}`;
+      const cmd = __fbDaemon
+        ? `${fs.existsSync('/usr/bin/env') ? '/usr/bin/env' : 'env'} ${__embEnvPrefix}${__cmdTail}`
+        : `${__embEnvPrefix}${__cmdTail}`;
 
       try {
         try { SyPM.cleanup(); } catch (_) {}
@@ -29920,13 +30067,17 @@ class ${cls} extends SyAPP.Func() {
         if (__embOutFile) process.env.SYAPP_EMB_OUTPUT_FILE = __embOutFile;
         else delete process.env.SYAPP_EMB_OUTPUT_FILE;
 
+        const __execCfg = {
+          name: processName,
+          workingDir: process.cwd(),
+          uniqueNameLock: true
+        };
+        if (__fbDaemon) __execCfg.daemon = true;
+        if (__fbAutoRestart) __execCfg.autoRestart = true;
+
         let entry;
         try {
-          entry = SyPM.exec(cmd, {
-            name: processName,
-            workingDir: process.cwd(),
-            uniqueNameLock: true
-          });
+          entry = SyPM.exec(cmd, __execCfg);
         } catch (execErr) {
           if (__embOutFile) { try { fs.unwatchFile(__embOutFile); } catch (_) {} }
           throw execErr;
@@ -29995,6 +30146,8 @@ class ${cls} extends SyAPP.Func() {
           // NEW: carry serverMode on the bgProcess record so callers
           // can inspect whether this child is externally reachable.
           serverMode: state.serverMode === true,
+          daemon: __fbDaemon,
+          autoRestart: __fbAutoRestart,
           ...(__isFullbgPersistent ? { persistent: true } : {})
         };
         this.Storages.Set(parentId, `emb_${cfg.name}`, state);
@@ -30527,6 +30680,12 @@ class ${cls} extends SyAPP.Func() {
       if (state.fullBackground === true) {
         lines.push(`  fullBackground: true,`);
       }
+      if (state.daemon === true) {
+        lines.push(`  daemon: true,`);
+      }
+      if (state.autoRestart === true) {
+        lines.push(`  autoRestart: true,`);
+      }
       // Persist the EmbOutput toggle only when it was turned OFF
       // (ON is the default).
       if (state.outputEnabled === false) {
@@ -30674,6 +30833,12 @@ class ${cls} extends SyAPP.Func() {
       // preserves the widget's FullBG mode.
       if (state.fullBackground === true) {
         lines.push(`  fullBackground: true,`);
+      }
+      if (state.daemon === true) {
+        lines.push(`  daemon: true,`);
+      }
+      if (state.autoRestart === true) {
+        lines.push(`  autoRestart: true,`);
       }
       const ddOut = {};
       if (state.dropdown && typeof state.dropdown === 'object') {
@@ -39205,6 +39370,8 @@ function _embDiskSave(outerFilePath, embName, storageEntry) {
       // NEW: persist fullBackground (FullBG delegation toggle) so a
       // hard restart re-opens the widget in the same mode.
       fullBackground: (storageEntry && storageEntry.fullBackground === true),
+      daemon: (storageEntry && storageEntry.daemon === true),
+      autoRestart: (storageEntry && storageEntry.autoRestart === true),
       updatedAt: Date.now()
     };
     fs.writeFileSync(f, JSON.stringify(payload, null, 2), 'utf8');
@@ -39692,6 +39859,10 @@ function _genFuncJS(state, syappRelPath) {
           // FullBG is locked to background — no runMode override needed.
           if (!it.fullBackground && it.runMode === 'normal') cfg.runMode = 'normal'
           if (it.embOutput === false) cfg.embOutput = false
+          if (it.fullBackground) {
+            if (it.daemon === true) cfg.daemon = true
+            if (it.autoRestart === true) cfg.autoRestart = true
+          }
           if (Array.isArray(it.args) && it.args.length > 0) cfg.args = it.args
           if (it.dropdown && Object.keys(it.dropdown).length) cfg.dropdown = it.dropdown
           const _embMethod = it.fullBackground ? 'FullBG' : 'Emb'
@@ -40011,7 +40182,7 @@ function _sbMakeItemForMethod(methodName, id) {
         pathMode: 'global',
         runMode: 'bg',
         dropdown: {},
-        ...(isFullBG ? { fullBackground: true } : {})
+        ...(isFullBG ? { fullBackground: true, daemon: false, autoRestart: false } : {})
       }
     }
     case 'chart':
@@ -42877,9 +43048,15 @@ class SelfBuilder extends SyAPP_Func {
           // FullBG is locked to background — no runMode override needed.
           if (!it.fullBackground && it.runMode === 'normal') cfg.runMode = 'normal'
           if (it.embOutput === false) cfg.embOutput = false
+          if (it.fullBackground) {
+            if (it.daemon === true) cfg.daemon = true
+            if (it.autoRestart === true) cfg.autoRestart = true
+          }
           if (Array.isArray(it.args) && it.args.length > 0) cfg.args = it.args.slice()
           if (it.dropdown && Object.keys(it.dropdown).length) cfg.dropdown = it.dropdown
           if (it.fullBackground) {
+            if (it.daemon === true) cfg.daemon = true
+            if (it.autoRestart === true) cfg.autoRestart = true
             await this.FullBG(id, cfg)
           } else {
             await this.Emb(id, cfg)
@@ -43399,6 +43576,8 @@ class SelfBuilder extends SyAPP_Func {
         // variant runs 100% in background with a persistent unique ID
         // that survives parent restarts.
         mkToggle('fullBackground', 'FullBG (persistent bg)')
+        mkToggle('daemon', 'FullBG Daemon (boot service)')
+        mkToggle('autoRestart', 'FullBG Auto Restart (on crash)')
         break
       case 'readline':
         mkProp('name', 'Name', 'string')
@@ -44165,6 +44344,8 @@ function _sbCallToItem(call, sessionVar) {
       return {
         type: 'emb',
         fullBackground: true,
+        daemon: cfg.daemon === true,
+        autoRestart: cfg.autoRestart === true,
         name: typeof cfg.name === 'string' ? cfg.name : `fullbg_${_sbNid()}`,
         filePath: typeof cfg.filePath === 'string' ? cfg.filePath : '',
         code: typeof cfg.code === 'string' ? cfg.code : '',
@@ -44176,6 +44357,8 @@ function _sbCallToItem(call, sessionVar) {
               : 'global'),
         runMode: 'bg',
         embOutput: cfg.embOutput === false ? false : true,
+        daemon: cfg.daemon === true,
+        autoRestart: cfg.autoRestart === true,
         dropdown: (cfg.dropdown && typeof cfg.dropdown === 'object' && !Array.isArray(cfg.dropdown))
           ? cfg.dropdown
           : {},
@@ -44238,6 +44421,8 @@ function _sbCallToItem(call, sessionVar) {
         runMode: (cfg.runMode === 'normal') ? 'normal' : 'bg',
         // EmbOutput display toggle (ON unless explicitly `embOutput: false`).
         embOutput: cfg.embOutput === false ? false : true,
+        daemon: cfg.daemon === true,
+        autoRestart: cfg.autoRestart === true,
         dropdown: (cfg.dropdown && typeof cfg.dropdown === 'object' && !Array.isArray(cfg.dropdown))
           ? cfg.dropdown
           : {},
