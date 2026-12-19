@@ -376,7 +376,7 @@ class Sy extends SyAPP.Func() {
 
         const getProcessStatusLabel = (instance) => {
           if (!instance || !instance.ProcessType) return '';
-          return isRunLive(instance) ? '● ' : '○ ';
+          return isRunLive(instance) ? '  ' + this.TextColor.green('● Online') : '';
         };
 
         // ---------- RUN LAYER (SyRun → FullBG) ----------
@@ -927,8 +927,8 @@ class Sy extends SyAPP.Func() {
               await renderInstance(child, depth + 1, false);
             }
           }, {
-            up_buttontext: `${prefix}▸ ${statusSuffix}${instance.Name}${count}`,
-            down_buttontext: `${prefix}▾ ${statusSuffix}${instance.Name}${count}`,
+            up_buttontext: `${prefix}${instance.Name}${count}${statusSuffix}`,
+            down_buttontext: `${prefix}${instance.Name}${count}${statusSuffix}`,
             jumpTo: 0
           });
 
@@ -956,10 +956,12 @@ class Sy extends SyAPP.Func() {
 
         
           await this.PinnedBottom(uid, async () => {
-            this.Buttons(uid, [
-              { name: this.TextColor.orange('＋ New'), props: { new_instance: true, page } },
-              { name: this.TextColor.dim('⚙ Config'), path: 'config' }
-            ]);
+            this.Button(uid, {
+              name: this.TextColor.orange('＋ New'),
+              props: { new_instance: true, page }
+            });
+            this.Button(uid, ' ');
+            this.SideButton(uid, { name: '⚙️ Config', path: 'config' });
 
           },{separator : 'none'});
         });
