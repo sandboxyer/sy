@@ -1831,7 +1831,7 @@ async function loadState(saveName) {
 //  "last" exists at any time). Used by `node Struct.js last` to
 //  resume the most recent generation / customize flow.
 // ============================================================
-async function saveLastState(state) {
+async function saveLastState(state, totalTokens = null) {
     if (structDefaultSplit && state && !state.wizard) {
         state = { ...state, ...structDefaultSplit, splitDefault: true };
     }
@@ -1844,6 +1844,9 @@ async function saveLastState(state) {
     } catch {
         // "last" is best-effort - never abort a generation.
     }
+    // Record this completed generation in the recent-generations
+    // history so it can be re-loaded later (browser / wizard / L view).
+    try { await saveRecentGeneration(state, totalTokens); } catch { /* best-effort */ }
 }
 
 // ============================================================
@@ -1898,6 +1901,240 @@ async function loadLastState() {
     } catch {
         return null;
     }
+}
+
+// ============================================================
+//  RECENT GENERATIONS HISTORY
+//
+//  Every completed generation also records a snapshot of the
+//  ORIGINAL configuration (files + options + parser selections +
+//  TOTAL TOKENS at generation time - NOT the file contents) so
+//  it can be re-loaded later from the browser, the customize
+//  wizard or the L flow view.
+//
+//  When a snapshot is loaded, the CURRENT (updated) files on disk
+//  are used. The saved parser selection is re-applied against the
+//  current content, and any mismatch is reported as a parser
+//  CONFLICT warning instead of silently reusing old content.
+// ============================================================
+const RECENT_HISTORY_FILE = 'struct_recent.json';
+const MAX_RECENT_GENERATIONS = 20;
+
+async function loadRecentGenerations() {
+    try {
+        const savePath = path.join(os.tmpdir(), RECENT_HISTORY_FILE);
+        const data = await fs.readFile(savePath, 'utf8');
+        const parsed = JSON.parse(data);
+        return Array.isArray(parsed) ? parsed : [];
+    } catch {
+        return [];
+    }
+}
+
+async function saveRecentGeneration(state, totalTokens = null) {
+    try {
+        // Strip resume-only meta (wizard / promptFlow); keep only the
+        // configuration that produced the struct.
+        const record = {
+            savedAt: Date.now(),
+            files: Array.isArray(state.files) ? [...state.files] : [],
+            includeInstructions: !!state.includeInstructions,
+            userDemand: state.userDemand || '',
+            outputFormat: state.outputFormat || 'full',
+            parsed: state.parsed && typeof state.parsed === 'object' ? state.parsed : {},
+            referenceOnly: Array.isArray(state.referenceOnly) ? [...state.referenceOnly] : [],
+            deepthinkInstruction: !!state.deepthinkInstruction,
+            deepthinkBudget: Number.isFinite(state.deepthinkBudget) ? state.deepthinkBudget : 4000,
+            deepthinkStrategy: typeof state.deepthinkStrategy === 'string' ? state.deepthinkStrategy : 'auto',
+            deepthinkCustomStrategy: typeof state.deepthinkCustomStrategy === 'string' ? state.deepthinkCustomStrategy : '',
+            splitEnabled: !!state.splitEnabled,
+            splitMode: typeof state.splitMode === 'string' ? state.splitMode : 'tokens',
+            splitTokensPerPart: Number.isFinite(state.splitTokensPerPart) ? state.splitTokensPerPart : 27000,
+            splitPartsCount: Number.isFinite(state.splitPartsCount) ? state.splitPartsCount : 5,
+            totalTokens: Number.isFinite(totalTokens) ? totalTokens : null,
+        };
+        const history = await loadRecentGenerations();
+        history.unshift(record);
+        if (history.length > MAX_RECENT_GENERATIONS) history.length = MAX_RECENT_GENERATIONS;
+        const savePath = path.join(os.tmpdir(), RECENT_HISTORY_FILE);
+        await fs.writeFile(savePath, JSON.stringify(history, null, 2), 'utf8');
+    } catch {
+        // Recent history is best-effort - never abort a generation.
+    }
+}
+
+// Format a past timestamp as "x seconds/minutes/hours/days ago".
+function formatRelativeTime(timestampMs) {
+    const diff = Date.now() - (Number.isFinite(timestampMs) ? timestampMs : Date.now());
+    if (!Number.isFinite(diff) || diff < 0) return 'just now';
+    const totalSeconds = Math.floor(diff / 1000);
+    if (totalSeconds < 60) {
+        return totalSeconds + ' second' + (totalSeconds === 1 ? '' : 's') + ' ago';
+    }
+    const totalMinutes = Math.floor(totalSeconds / 60);
+    if (totalMinutes < 60) {
+        return totalMinutes + ' minute' + (totalMinutes === 1 ? '' : 's') + ' ago';
+    }
+    const totalHours = Math.floor(totalMinutes / 60);
+    if (totalHours < 24) {
+        return totalHours + ' hour' + (totalHours === 1 ? '' : 's') + ' ago';
+    }
+    const totalDays = Math.floor(totalHours / 24);
+    return totalDays + ' day' + (totalDays === 1 ? '' : 's') + ' ago';
+}
+
+// ============================================================
+//  RECENT GENERATIONS PICKER
+//
+//  Raw-mode list of recent generations (newest first) with the
+//  relative time, TOTAL TOKENS at generation time, whether it
+//  used the code parser (and how many parsed files), plus a
+//  short listing of the selected files. Resolves to the picked
+//  record, or null when cancelled (Esc / B / Ctrl+C).
+//
+//  Like openTextEditor, this detaches any pre-existing 'data'
+//  listeners and manages raw mode itself; the caller must
+//  re-attach its own handler after this resolves.
+// ============================================================
+async function showRecentGenerationsPicker(records) {
+    return new Promise(resolve => {
+        const originalRawMode = !!process.stdin.isRaw;
+
+        for (const listener of process.stdin.listeners('data')) {
+            process.stdin.removeListener('data', listener);
+        }
+
+        process.stdin.setRawMode(true);
+        process.stdin.resume();
+        process.stdin.setEncoding('utf8');
+
+        let cursor = 0;
+        let scrollOffset = 0;
+
+        // Two rendered lines per entry: header line + files line.
+        const LINES_PER_ENTRY = 2;
+        const getMaxEntriesVisible = () =>
+            Math.max(1, Math.floor(((process.stdout.rows || 24) - 8) / LINES_PER_ENTRY));
+
+        const adjustScroll = () => {
+            const max = getMaxEntriesVisible();
+            if (cursor < scrollOffset) scrollOffset = cursor;
+            if (cursor >= scrollOffset + max) scrollOffset = cursor - max + 1;
+            const maxScroll = Math.max(0, records.length - max);
+            if (scrollOffset > maxScroll) scrollOffset = maxScroll;
+            if (scrollOffset < 0) scrollOffset = 0;
+        };
+
+        const render = () => {
+            clearScreen();
+            adjustScroll();
+            const max = getMaxEntriesVisible();
+            const cols = process.stdout.columns || 80;
+
+            console.log(`${BOLD}${GREEN}=== RECENT GENERATIONS ===${RESET}`);
+            console.log(`${BOLD}Loads the SAME files and re-parses the UPDATED files on disk.${RESET}`);
+            console.log('─'.repeat(cols));
+
+            if (records.length === 0) {
+                console.log(`${YELLOW}No recent generations found.${RESET}`);
+            } else {
+                const slice = records.slice(scrollOffset, scrollOffset + max);
+                slice.forEach((rec, i) => {
+                    const idx = scrollOffset + i;
+                    const rel = formatRelativeTime(rec.savedAt || 0);
+                    const files = Array.isArray(rec.files) ? rec.files : [];
+                    const parsedCount = rec.parsed ? Object.keys(rec.parsed).length : 0;
+                    const refCount = Array.isArray(rec.referenceOnly) ? rec.referenceOnly.length : 0;
+
+                    const tokensStr = Number.isFinite(rec.totalTokens)
+                        ? `~${formatNumber(rec.totalTokens)} tokens`
+                        : `${files.length} file(s)`;
+                    const parserStr = parsedCount > 0
+                        ? `${MAGENTA}with code parser${RESET} (${parsedCount})`
+                        : `${YELLOW}no code parser${RESET}`;
+                    const refStr = refCount > 0 ? ` | ${MAGENTA}${refCount} ref-only${RESET}` : '';
+
+                    const headLine =
+                        ` ${String(idx + 1).padStart(2, ' ')}. ${YELLOW}${rel}${RESET}  ` +
+                        `${BOLD}${files.length} file(s)${RESET} | ${tokensStr} | ${parserStr}${refStr}`;
+
+                    const shownFiles = files.slice(0, 3).map(f => path.basename(f));
+                    const moreCount = files.length - shownFiles.length;
+                    const filesStr = shownFiles.join(', ') + (moreCount > 0 ? `, +${moreCount} more` : '');
+
+                    const demandRaw = rec.userDemand || '';
+                    const demandFirst = demandRaw.split('\n')[0].slice(0, 60);
+                    const demandStr = demandFirst
+                        ? `  ${MAGENTA}"${demandFirst}${demandRaw.length > 60 ? '…' : ''}"${RESET}`
+                        : '';
+
+                    const infoLine = `     ${BOLD}files:${RESET} ${filesStr}${demandStr}`;
+
+                    if (idx === cursor) {
+                        console.log(`${REVERSE}${headLine}${RESET}`);
+                        console.log(`${REVERSE}${infoLine}${RESET}`);
+                    } else {
+                        console.log(headLine);
+                        console.log(infoLine);
+                    }
+                });
+
+                if (records.length > max) {
+                    const page = Math.floor(scrollOffset / max) + 1;
+                    const totalPages = Math.ceil(records.length / max);
+                    console.log(`─ ${BOLD}${page}${RESET}/${totalPages} ${records.length} entries`);
+                }
+            }
+
+            console.log('─'.repeat(cols));
+            console.log(`${BOLD}Keys:${RESET} ↑/↓ navigate | ${GREEN}Enter${RESET} load this generation | ${BLUE}B/Esc${RESET} cancel`);
+        };
+
+        const cleanup = (result) => {
+            process.stdin.removeListener('data', onKey);
+            process.stdout.removeListener('resize', onResize);
+            process.stdin.setRawMode(originalRawMode);
+            resolve(result);
+        };
+
+        const onResize = () => render();
+
+        const onKey = (key) => {
+            if (key === '\u0003' || key === '\u001b' || key === 'b' || key === 'B' || key === 'q' || key === 'Q') {
+                cleanup(null);
+                return;
+            }
+            if (key === '\u001b[A') {
+                if (cursor > 0) cursor--;
+                render();
+                return;
+            }
+            if (key === '\u001b[B') {
+                if (cursor < records.length - 1) cursor++;
+                render();
+                return;
+            }
+            if (key === '\u001b[5~') {
+                cursor = Math.max(0, cursor - getMaxEntriesVisible());
+                render();
+                return;
+            }
+            if (key === '\u001b[6~') {
+                cursor = Math.min(records.length - 1, cursor + getMaxEntriesVisible());
+                render();
+                return;
+            }
+            if (key === '\r' || key === '\n') {
+                if (records.length === 0) { cleanup(null); return; }
+                cleanup(records[cursor] || null);
+                return;
+            }
+        };
+
+        process.stdout.on('resize', onResize);
+        process.stdin.on('data', onKey);
+        render();
+    });
 }
 
 // ============================================================
@@ -3338,6 +3575,11 @@ async function interactiveMode(initialState = null) {
     let flowSplitPartsCount = structDefaultSplit ? structDefaultSplit.splitPartsCount : 5;
     let flowSaveName = '';
 
+    // Recent generations history (loaded from disk). Shown in the
+    // browser, the customize wizard and the L flow view so previous
+    // generations can be inspected and re-loaded.
+    let recentGenerationsCache = await loadRecentGenerations();
+
     // ============================================================
     //  REAL-TIME IN-PROGRESS SAVE
     //
@@ -3390,7 +3632,8 @@ async function interactiveMode(initialState = null) {
 
     function getMaxEntries() {
         const terminalRows = process.stdout.rows || 24;
-        const extraLines = parsedFiles.size > 0 ? 7 : 6;
+        let extraLines = parsedFiles.size > 0 ? 7 : 6;
+        if (recentGenerationsCache.length > 0) extraLines += 1;
         return Math.max(1, terminalRows - extraLines);
     }
 
@@ -3484,6 +3727,76 @@ async function interactiveMode(initialState = null) {
         }
     }
 
+    // ============================================================
+    //  Load a recent generation into the CURRENT session.
+    //
+    //  - Selects the SAME files (those that still exist on disk).
+    //  - Re-parses files that had a saved parser selection against
+    //    the UPDATED file content (old content is NEVER reused).
+    //  - Reports parser CONFLICTS (validation issues, empty parses
+    //    or re-parse errors) as warnings.
+    //  - Re-applies reference-only marks.
+    // ============================================================
+    async function applyRecentGeneration(record) {
+        for (const f of [...selectedFiles]) {
+            deselectFile(f);
+        }
+
+        const missing = [];
+        for (const f of record.files || []) {
+            try {
+                await fs.access(f);
+                await selectFile(f);
+            } catch {
+                missing.push(f);
+            }
+        }
+
+        const conflicts = [];
+        if (record.parsed && typeof record.parsed === 'object') {
+            for (const [f, info] of Object.entries(record.parsed)) {
+                if (!selectedFiles.has(f)) continue;
+                if (!info || !info.selection) continue;
+                try {
+                    CodeParser.parse(f);
+                    const summary = CodeParser.getSummary();
+                    const filtered = CodeParser.generateFiltered(info.selection);
+                    const report = CodeParser.getLastReport();
+                    const validation = report.validation || { ok: true, issues: [] };
+                    const originalContent = await fs.readFile(f, 'utf8');
+                    if (filtered && filtered.trim()) {
+                        parsedFiles.set(f, {
+                            parsedContent: filtered,
+                            originalSize: originalContent.length,
+                            parsedSize: filtered.length,
+                            stats: summary,
+                            notes: report.notes || [],
+                            validation,
+                            selection: info.selection,
+                        });
+                        const parsedTokenCount = Math.max(1, Math.round(filtered.length / 4));
+                        const previousTokenCount = selectedTokenCounts.get(f) || 0;
+                        selectedTokenCounts.set(f, parsedTokenCount);
+                        totalTokens += (parsedTokenCount - previousTokenCount);
+                        if (!validation.ok) {
+                            conflicts.push({ file: f, issues: validation.issues });
+                        }
+                    } else {
+                        conflicts.push({ file: f, issues: ['Empty parse result - using original file content.'] });
+                    }
+                } catch (err) {
+                    conflicts.push({ file: f, issues: ['Could not re-parse: ' + err.message] });
+                }
+            }
+        }
+
+        for (const f of record.referenceOnly || []) {
+            if (selectedFiles.has(f)) referenceOnlyFiles.add(f);
+        }
+
+        return { missing, conflicts };
+    }
+
     const render = () => {
         // Persist the current browser state so `node Struct.js -r`
         // can return to this exact file selection next run.
@@ -3510,7 +3823,11 @@ async function interactiveMode(initialState = null) {
         }
         
         console.log('─'.repeat(process.stdout.columns || 80));
-        console.log(`${BOLD}Navigation:${RESET} ↑/↓ move, PgUp/PgDn page, Enter open/select, Space toggle, a current, A recursive, I with imports, l list, f find, s commits, t tmp, G gen, C customize, P gen+request, b back, q quit`);
+        if (recentGenerationsCache.length > 0) {
+            const latest = recentGenerationsCache[0];
+            console.log(`${MAGENTA}${BOLD}⏱  Recent generations: ${recentGenerationsCache.length} (latest ${formatRelativeTime(latest.savedAt)}) - press H to load${RESET}`);
+        }
+        console.log(`${BOLD}Navigation:${RESET} ↑/↓ move, PgUp/PgDn page, Enter open/select, Space toggle, a current, A recursive, I with imports, l list, f find, s commits, t tmp, H recent, G gen, C customize, P gen+request, b back, q quit`);
         console.log('─'.repeat(process.stdout.columns || 80));
 
         visibleEntries.forEach((entry, index) => {
@@ -3759,7 +4076,7 @@ async function interactiveMode(initialState = null) {
         //  (Esc / Ctrl+C) behaves exactly like pressing LEFT ARROW:
         //  it steps back to the previous row.
         // ============================================================
-        const jsFiles = [...selectedFiles].filter(isJavaScriptFile);
+        let jsFiles = [...selectedFiles].filter(isJavaScriptFile);
 
         // Track what THIS session added so we can undo cleanly on "back".
         const sessionParsedFiles = new Set();
@@ -3768,6 +4085,7 @@ async function interactiveMode(initialState = null) {
         // The ordered list of "rows" in the wizard. Each row is a step.
         // A row is only shown when its `visible()` returns true.
         const ROW = {
+            LOAD_RECENT: 'load-recent',
             PARSE: 'parse',
             PARSE_FILES: 'parse-files',
             REF: 'ref',
@@ -3804,6 +4122,9 @@ async function interactiveMode(initialState = null) {
         let splitPartsCount = structDefaultSplit ? structDefaultSplit.splitPartsCount : 5;          // int (default: 5 parts, only used when splitMode='parts')
         let saveName = '';                // string
 
+        // Recent generations cache for the wizard's LOAD_RECENT row.
+        let wizardRecentGenerations = await loadRecentGenerations();
+
         // Estimated total struct tokens used ONLY for the live split
         // previews in the wizard. The actual split runs on the real
         // generated content so this is just a helpful forecast.
@@ -3820,6 +4141,7 @@ async function interactiveMode(initialState = null) {
         // Which rows are currently part of the flow (some are conditional).
         const visibleRows = () => {
             const rows = [];
+            if (wizardRecentGenerations.length > 0) rows.push(ROW.LOAD_RECENT);
             if (jsFiles.length > 0) {
                 rows.push(ROW.PARSE);
                 if (parseChoice === 'yes') rows.push(ROW.PARSE_FILES);
@@ -3896,9 +4218,52 @@ async function interactiveMode(initialState = null) {
             }
         };
 
+        // Apply a picked recent-generation record to THIS wizard's state
+        // (files + re-parse happen via applyRecentGeneration).
+        const applyRecordToWizard = async (picked) => {
+            const result = await applyRecentGeneration(picked);
+            jsFiles = [...selectedFiles].filter(isJavaScriptFile);
+
+            userDemand = picked.userDemand || '';
+            includeInstructions = typeof picked.includeInstructions === 'boolean' ? picked.includeInstructions : true;
+            outputFormat = picked.outputFormat || 'tagged';
+            deepthinkInstruction = !!picked.deepthinkInstruction;
+            deepthinkBudget = Number.isFinite(picked.deepthinkBudget) ? picked.deepthinkBudget : 4000;
+            deepthinkStrategy = picked.deepthinkStrategy || 'auto';
+            deepthinkCustomStrategy = picked.deepthinkCustomStrategy || '';
+            splitEnabled = !!picked.splitEnabled;
+            splitMode = picked.splitMode || 'tokens';
+            splitTokensPerPart = Number.isFinite(picked.splitTokensPerPart) ? picked.splitTokensPerPart : 27000;
+            splitPartsCount = Number.isFinite(picked.splitPartsCount) ? picked.splitPartsCount : 5;
+
+            sessionParsedFiles.clear();
+            if (parsedFiles.size > 0) {
+                parseChoice = 'yes';
+                filesToParse = [...parsedFiles.keys()];
+                for (const f of filesToParse) sessionParsedFiles.add(f);
+            } else {
+                parseChoice = 'no';
+                filesToParse = [];
+            }
+
+            sessionRefFiles.clear();
+            if (referenceOnlyFiles.size > 0) {
+                refChoice = 'yes';
+                filesToMarkRef = [...referenceOnlyFiles];
+                for (const f of filesToMarkRef) sessionRefFiles.add(f);
+            } else {
+                refChoice = 'no';
+                filesToMarkRef = [];
+            }
+
+            return result;
+        };
+
         // Format a row's current value for the summary display.
         const rowValueText = (row) => {
             switch (row) {
+                case ROW.LOAD_RECENT:
+                    return `${wizardRecentGenerations.length} available`;
                 case ROW.PARSE:
                     return jsFiles.length === 0 ? '(skipped - no JS files)' : (parseChoice === 'yes' ? 'yes' : 'no');
                 case ROW.PARSE_FILES:
@@ -3965,6 +4330,7 @@ async function interactiveMode(initialState = null) {
         // Human-readable label for a row.
         const rowLabelText = (row) => {
             switch (row) {
+                case ROW.LOAD_RECENT: return 'Load a recent generation?';
                 case ROW.PARSE: return 'Parse JS files with CodeParser?';
                 case ROW.PARSE_FILES: return '  Which files to parse?';
                 case ROW.REF: return 'Mark files as reference-only?';
@@ -4026,6 +4392,17 @@ async function interactiveMode(initialState = null) {
             console.log(`${BOLD}${BLUE}Step-by-step wizard${RESET}  ${MAGENTA}(← Left Arrow = back one step, Enter = confirm)${RESET}`);
             console.log('─'.repeat(process.stdout.columns || 80));
             console.log(`${BOLD}Selected:${RESET} ${selectedFiles.size} file(s) | ${BOLD}Tokens:${RESET} ${formatNumber(totalTokens)}`);
+            if (wizardRecentGenerations.length > 0) {
+                console.log(`${MAGENTA}⏱  Recent generations:${RESET}`);
+                wizardRecentGenerations.slice(0, 3).forEach((rec, i) => {
+                    const fileCount = Array.isArray(rec.files) ? rec.files.length : 0;
+                    const tokStr = Number.isFinite(rec.totalTokens) ? ` - ~${formatNumber(rec.totalTokens)} tokens` : '';
+                    console.log(`    ${MAGENTA}${i + 1}. ${formatRelativeTime(rec.savedAt)}${RESET} - ${fileCount} file(s)${tokStr}`);
+                });
+                if (wizardRecentGenerations.length > 3) {
+                    console.log(`    ${MAGENTA}... and ${wizardRecentGenerations.length - 3} more${RESET}`);
+                }
+            }
             console.log('─'.repeat(process.stdout.columns || 80));
 
             const rows = visibleRows();
@@ -4215,6 +4592,49 @@ async function interactiveMode(initialState = null) {
             let res;
 
             switch (currentRow) {
+                case ROW.LOAD_RECENT: {
+                    res = await askStepWithBack(
+                        `${BOLD}Load a recent generation? (y/n):${RESET}`,
+                        '',
+                        'n'
+                    );
+                    if (res.type === 'back') { exitGenerate = true; break; }
+
+                    const a = res.value.toLowerCase();
+                    if (a === 'y' || a === 'yes') {
+                        const records = await loadRecentGenerations();
+                        wizardRecentGenerations = records;
+                        if (records.length > 0) {
+                            const picked = await showRecentGenerationsPicker(records);
+                            if (picked) {
+                                const result = await applyRecordToWizard(picked);
+                                process.stdin.setRawMode(false);
+                                clearScreen();
+                                console.log(`${GREEN}${BOLD}Loaded recent generation from ${formatRelativeTime(picked.savedAt)}${RESET}`);
+                                console.log(`Files selected: ${selectedFiles.size} | Tokens: ${formatNumber(totalTokens)}`);
+                                if (result.missing.length > 0) {
+                                    console.log(`\n${YELLOW}⚠️  ${result.missing.length} saved file(s) no longer exist and were skipped:${RESET}`);
+                                    result.missing.forEach(f => console.log(`  • ${f}`));
+                                }
+                                if (result.conflicts.length > 0) {
+                                    console.log(`\n${RED}${BOLD}⚠️  PARSER CONFLICTS detected - the code parser configuration changed:${RESET}`);
+                                    for (const c of result.conflicts) {
+                                        console.log(`  ${RED}• ${path.basename(c.file)}${RESET}`);
+                                        c.issues.forEach(issue => console.log(`      - ${issue}`));
+                                    }
+                                } else {
+                                    console.log(`\n${GREEN}No parser conflicts detected.${RESET}`);
+                                }
+                                await askQuestion('Press Enter to continue...');
+                                currentRow = ROW.SAVE;
+                                break;
+                            }
+                        }
+                    }
+                    currentRow = nextRow(ROW.LOAD_RECENT);
+                    break;
+                }
+
                 case ROW.PARSE: {
                     res = await askStepWithBack(
                         `${BOLD}Parse JS files with CodeParser? (y/n):${RESET}`,
@@ -4748,7 +5168,7 @@ async function interactiveMode(initialState = null) {
                             parseChoice,
                             refChoice,
                         },
-                    });
+                    }, totalTokens);
 
                     generated = true;
                     break;
@@ -5047,7 +5467,7 @@ async function interactiveMode(initialState = null) {
                         splitMode: 'tokens',
                         splitTokensPerPart: 27000,
                         splitPartsCount: 5,
-                    });
+                    }, totalTokens);
 
                     cleanupAndExit(0);
                     return;
@@ -5143,7 +5563,7 @@ async function interactiveMode(initialState = null) {
                             enabled: true,
                             lastPrompt: userDemand.trim(),
                         },
-                    });
+                    }, totalTokens);
 
                     cleanupAndExit(0);
                     return;
@@ -5329,9 +5749,12 @@ async function interactiveMode(initialState = null) {
         // CodeParser parse state. Mirrors the wizard's parseChoice /
         // filesToParse pair, but lives at the flow-view level so the
         // parse-file sub-view can edit it directly.
-        const jsFiles = [...selectedFiles].filter(isJavaScriptFile);
+        let jsFiles = [...selectedFiles].filter(isJavaScriptFile);
         let parseChoice = 'no';
         let filesToParse = [];
+
+        // Recent generations cache for the L flow view (H key).
+        let flowRecentGenerations = await loadRecentGenerations();
 
         // Reference-only state. Mirrors the wizard's refChoice /
         // filesToMarkRef pair.
@@ -5701,10 +6124,14 @@ async function interactiveMode(initialState = null) {
                 console.log(`${YELLOW}${referenceOnlyFiles.size} file(s) marked REFERENCE-ONLY (do not modify).${RESET}`);
             }
 
+            if (flowRecentGenerations.length > 0) {
+                const latest = flowRecentGenerations[0];
+                console.log(`${MAGENTA}⏱  Recent generations: ${flowRecentGenerations.length} (latest ${formatRelativeTime(latest.savedAt)}) - press H to load${RESET}`);
+            }
             console.log(
                 `${BOLD}Keys:${RESET} ↑/↓ navigate | Enter edit | ` +
                 `${MAGENTA}E${RESET} edit prompt | ${MAGENTA}P${RESET} parse | ${MAGENTA}R${RESET} ref | ` +
-                `${MAGENTA}F${RESET} files | ${GREEN}G${RESET} generate | ${BLUE}B/Esc${RESET} back`
+                `${MAGENTA}F${RESET} files | ${MAGENTA}H${RESET} recent | ${GREEN}G${RESET} generate | ${BLUE}B/Esc${RESET} back`
             );
         };
 
@@ -6029,7 +6456,7 @@ async function interactiveMode(initialState = null) {
                 splitMode,
                 splitTokensPerPart,
                 splitPartsCount,
-            });
+            }, totalTokens);
 
             // Remember the prompt across invocations.
             if (promptText) lastPromptText = promptText;
@@ -6541,6 +6968,87 @@ async function interactiveMode(initialState = null) {
                     process.stdin.removeListener('data', onFlowKey);
                     process.stdin.on('data', onRefFileListKey);
                     renderRefFileList();
+                    return;
+                }
+
+                // ---------- H: load a recent generation ----------
+                if (key === 'h' || key === 'H') {
+                    process.stdin.removeListener('data', onFlowKey);
+                    process.stdin.setRawMode(false);
+                    const records = await loadRecentGenerations();
+                    flowRecentGenerations = records;
+                    if (records.length === 0) {
+                        await askQuestion('No recent generations found. Press Enter to continue...');
+                        process.stdin.setRawMode(true);
+                        process.stdin.resume();
+                        process.stdin.on('data', onFlowKey);
+                        renderFlowConfig();
+                        return;
+                    }
+                    const picked = await showRecentGenerationsPicker(records);
+                    if (picked) {
+                        const result = await applyRecentGeneration(picked);
+
+                        // Update the flow-view local state from the record.
+                        promptText = picked.userDemand || '';
+                        lastPromptText = promptText;
+                        includeInstructions = typeof picked.includeInstructions === 'boolean' ? picked.includeInstructions : true;
+                        outputFormat = picked.outputFormat || 'tagged';
+                        deepthinkInstruction = !!picked.deepthinkInstruction;
+                        deepthinkBudget = Number.isFinite(picked.deepthinkBudget) ? picked.deepthinkBudget : 4000;
+                        deepthinkStrategy = picked.deepthinkStrategy || 'auto';
+                        deepthinkCustomStrategy = picked.deepthinkCustomStrategy || '';
+                        splitEnabled = !!picked.splitEnabled;
+                        splitMode = picked.splitMode || 'tokens';
+                        splitTokensPerPart = Number.isFinite(picked.splitTokensPerPart) ? picked.splitTokensPerPart : 27000;
+                        splitPartsCount = Number.isFinite(picked.splitPartsCount) ? picked.splitPartsCount : 5;
+
+                        // Refresh the parse / reference selection from the
+                        // re-parsed session state.
+                        jsFiles = [...selectedFiles].filter(isJavaScriptFile);
+                        sessionParsedFiles.clear();
+                        if (parsedFiles.size > 0) {
+                            parseChoice = 'yes';
+                            filesToParse = [...parsedFiles.keys()];
+                            for (const f of filesToParse) sessionParsedFiles.add(f);
+                        } else {
+                            parseChoice = 'no';
+                            filesToParse = [];
+                        }
+                        sessionRefFiles.clear();
+                        if (referenceOnlyFiles.size > 0) {
+                            refChoice = 'yes';
+                            filesToMarkRef = [...referenceOnlyFiles];
+                            for (const f of filesToMarkRef) sessionRefFiles.add(f);
+                        } else {
+                            refChoice = 'no';
+                            filesToMarkRef = [];
+                        }
+
+                        focusedRow = 'prompt';
+
+                        clearScreen();
+                        console.log(`${GREEN}${BOLD}Loaded recent generation from ${formatRelativeTime(picked.savedAt)}${RESET}`);
+                        console.log(`Files selected: ${selectedFiles.size} | Tokens: ${formatNumber(totalTokens)}`);
+                        if (result.missing.length > 0) {
+                            console.log(`\n${YELLOW}⚠️  ${result.missing.length} saved file(s) no longer exist and were skipped:${RESET}`);
+                            result.missing.forEach(f => console.log(`  • ${f}`));
+                        }
+                        if (result.conflicts.length > 0) {
+                            console.log(`\n${RED}${BOLD}⚠️  PARSER CONFLICTS detected - the code parser configuration changed:${RESET}`);
+                            for (const c of result.conflicts) {
+                                console.log(`  ${RED}• ${path.basename(c.file)}${RESET}`);
+                                c.issues.forEach(issue => console.log(`      - ${issue}`));
+                            }
+                        } else {
+                            console.log(`\n${GREEN}No parser conflicts detected.${RESET}`);
+                        }
+                        await askQuestion('Press Enter to continue...');
+                    }
+                    process.stdin.setRawMode(true);
+                    process.stdin.resume();
+                    process.stdin.on('data', onFlowKey);
+                    renderFlowConfig();
                     return;
                 }
 
@@ -7259,6 +7767,42 @@ async function interactiveMode(initialState = null) {
         }
     }
 
+    // Present the recent-generations picker, apply the chosen record
+    // to the session and print a missing/conflict summary. Returns the
+    // apply result ({ missing, conflicts }) or null when cancelled.
+    async function pickAndApplyRecentGeneration() {
+        process.stdin.setRawMode(false);
+        const records = await loadRecentGenerations();
+        recentGenerationsCache = records;
+        if (records.length === 0) {
+            await askQuestion('No recent generations found. Press Enter to continue...');
+            return null;
+        }
+        const picked = await showRecentGenerationsPicker(records);
+        if (!picked) return null;
+
+        const result = await applyRecentGeneration(picked);
+
+        clearScreen();
+        console.log(`${GREEN}${BOLD}Loaded recent generation from ${formatRelativeTime(picked.savedAt)}${RESET}`);
+        console.log(`Files selected: ${selectedFiles.size} | Tokens: ${formatNumber(totalTokens)}`);
+        if (result.missing.length > 0) {
+            console.log(`\n${YELLOW}⚠️  ${result.missing.length} saved file(s) no longer exist and were skipped:${RESET}`);
+            result.missing.forEach(f => console.log(`  • ${f}`));
+        }
+        if (result.conflicts.length > 0) {
+            console.log(`\n${RED}${BOLD}⚠️  PARSER CONFLICTS detected - the code parser configuration changed:${RESET}`);
+            for (const c of result.conflicts) {
+                console.log(`  ${RED}• ${path.basename(c.file)}${RESET}`);
+                c.issues.forEach(issue => console.log(`      - ${issue}`));
+            }
+        } else {
+            console.log(`\n${GREEN}No parser conflicts detected.${RESET}`);
+        }
+        await askQuestion('Press Enter to continue...');
+        return result;
+    }
+
     const onKeypress = async (key) => {
         const maxEntries = getMaxEntries();
 
@@ -7336,6 +7880,19 @@ async function interactiveMode(initialState = null) {
             // and every flow option (including parse & reference-only
             // selection) is editable below it.
             await showSelectedFilesList();
+            return;
+        }
+
+        if (key === 'h' || key === 'H') {
+            // RECENT GENERATIONS: pick a previous generation, load the
+            // SAME files and re-parse the UPDATED files (with parser
+            // conflict warnings).
+            process.stdin.removeListener('data', onKeypress);
+            await pickAndApplyRecentGeneration();
+            process.stdin.setRawMode(true);
+            process.stdin.resume();
+            process.stdin.on('data', onKeypress);
+            render();
             return;
         }
 
@@ -7584,7 +8141,7 @@ async function interactiveMode(initialState = null) {
                 splitMode: 'tokens',
                 splitTokensPerPart: 27000,
                 splitPartsCount: 5,
-            });
+            }, totalTokens);
 
             cleanupAndExit(0);
             return;
@@ -7691,7 +8248,7 @@ async function interactiveMode(initialState = null) {
                     enabled: true,
                     lastPrompt: userDemand.trim(),
                 },
-            });
+            }, totalTokens);
 
             cleanupAndExit(0);
             return;
@@ -7944,7 +8501,7 @@ async function interactiveMode(initialState = null) {
                 enabled: true,
                 lastPrompt: userDemand.trim(),
             },
-        });
+        }, totalTokens);
 
         cleanupAndExit(0);
         return;
