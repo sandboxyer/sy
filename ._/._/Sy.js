@@ -6,6 +6,10 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { createHash } from 'crypto'
+import { execFileSync } from 'child_process'
+import { fileURLToPath } from 'url'
+
+const SYAPP_JS = fileURLToPath(new URL('../SyAPP.js', import.meta.url));
 
 class SyInstances {
   static Model = SyDB.Model('SyInstances', {
@@ -316,6 +320,258 @@ class SyLink {
   }
 }
 
+// ================================================================
+// CI runner — written to disk as a standalone .cjs (never runs here).
+// Lives inside the background process: runs the steps, polls
+// "git pull", and on a new HEAD does: down → hook flow → up.
+// ================================================================
+function syCiRunner() {
+  const fs = require('fs');
+  const { spawn, execFile, execFileSync } = require('child_process');
+  const cfg = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+  let child = null;
+  let started = '';
+  let run = 0;
+  let lastNote = '';
+
+  // level: 'ok' (green) or 'error' (red). The file is refreshed on every check.
+  const note = (level, msg) => {
+    try { fs.writeFileSync(cfg.status, JSON.stringify({ level: level, msg: msg, at: Date.now() })); } catch (e) {}
+    if (msg === lastNote) return;
+    lastNote = msg;
+    console.log('[CI] ' + msg);
+  };
+
+  const env = Object.assign({}, process.env, { GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' });
+  if (!env.GIT_SSH_COMMAND) env.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes';
+  const git = (args) => new Promise((resolve) => {
+    execFile('git', ['-C', cfg.repo].concat(args), { env: env, timeout: 60000 }, (err, out, errOut) => {
+      resolve({ ok: !err, out: String(out).trim(), err: String(errOut || (err && err.message) || '').trim() });
+    });
+  });
+
+  // Resolved on every check, so a manual branch switch is respected.
+  const pullArgs = async () => {
+    const branch = (await git(['symbolic-ref', '--short', '-q', 'HEAD'])).out;
+    if (!branch) return null;
+    const upstream = await git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
+    if (upstream.ok) return ['pull', '--ff-only'];
+    const remotes = (await git(['remote'])).out.split('\n').filter(Boolean);
+    const remote = remotes.includes('origin') ? 'origin' : remotes[0];
+    return remote ? ['pull', '--ff-only', remote, branch] : null;
+  };
+
+  const exec = (step, cwd) => new Promise((resolve) => {
+    const opts = { cwd: cwd, stdio: 'inherit' };
+    child = step.argv
+      ? spawn(process.execPath, step.argv, opts)
+      : spawn(step.cmd, Object.assign({ shell: true }, opts));
+    child.on('error', (e) => { note('error', e.message); resolve(1); });
+    child.on('exit', (code) => resolve(code === null ? 1 : code));
+  });
+
+  const tree = (pid) => {
+    let out = '';
+    try { out = execFileSync('pgrep', ['-P', String(pid)], { encoding: 'utf8' }); } catch (e) {}
+    return out.split('\n').filter(Boolean).map(Number)
+      .reduce((all, kid) => all.concat(tree(kid)), []).concat(pid);
+  };
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return false; } };
+  const signal = (pids, sig) => pids.forEach((p) => { try { process.kill(p, sig); } catch (e) {} });
+
+  const down = async () => {
+    if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
+    const pids = tree(child.pid);
+    signal(pids, 'SIGTERM');
+    for (let i = 0; i < 30 && pids.some(alive); i++) await new Promise((r) => setTimeout(r, 100));
+    signal(pids, 'SIGKILL');
+  };
+
+  const up = async () => {
+    const mine = ++run;
+    let code = 0;
+    for (const step of cfg.steps) {
+      if (mine !== run) return;
+      code = await exec(step, cfg.cwd);
+    }
+    if (mine !== run) return;
+    console.log('[CI] process exited (' + code + ')');
+    if (cfg.autoRestart && code !== 0) setTimeout(() => { if (mine === run) up(); }, 2000);
+  };
+
+  const check = async () => {
+    const args = await pullArgs();
+    const pull = args ? await git(args) : { ok: true, err: '' };
+    const head = (await git(['rev-parse', 'HEAD'])).out;
+    const short = head.slice(0, 7);
+    if (head && head !== started) {
+      note('ok', 'Updated to ' + short + ', restarting');
+      run++;
+      await down();
+      for (const cmd of cfg.hook) {
+        console.log('[CI] hook: ' + cmd);
+        const code = await exec({ cmd: cmd }, cfg.hookDir);
+        if (code !== 0) { note('error', 'Hook failed (' + code + '): ' + cmd); break; }
+      }
+      started = (await git(['rev-parse', 'HEAD'])).out;
+      up();
+    } else if (pull.ok) {
+      note('ok', '✓ Nothing new · ' + short + (args ? '' : ' (no pull source, watching local commits)'));
+    } else if (/couldn't find remote ref/i.test(pull.err)) {
+      note('ok', '✓ Nothing new · ' + short + ' (branch not on the remote yet)');
+    } else {
+      const lines = pull.err.split('\n');
+      note('error', 'Pull failed: ' + (lines.find((l) => /^(fatal|error):/.test(l)) || lines.pop()));
+    }
+  };
+
+  // The next check is always scheduled, even if this one throws.
+  const tick = async () => {
+    try { await check(); }
+    catch (e) { note('error', 'Check failed: ' + e.message); }
+    finally { setTimeout(tick, cfg.interval * 1000); }
+  };
+
+  // A closed terminal pipe must not stop the loop.
+  process.stdout.on('error', () => {});
+  // Ctrl+C reaches the child by itself; the supervisor must survive it.
+  process.on('SIGINT', () => {});
+  for (const s of ['SIGTERM', 'SIGHUP']) {
+    process.on(s, () => { run++; down().then(() => process.exit(0)); });
+  }
+
+  git(['rev-parse', 'HEAD']).then((r) => {
+    started = r.out;
+    up();
+    tick();
+  });
+}
+
+// ================================================================
+// Repo mode settings (own collection, so SyRuns stays untouched)
+// ================================================================
+class SyRepos {
+  static Model = SyDB.Model('SyRepos', {
+    InstanceId: { required: true, type: 'string', indexed: true },
+    CI: { required: true, type: 'boolean', default: false },
+    Interval: { required: false, type: 'string', default: '5' },
+    Hook: { required: false, type: 'string', default: '' }
+  });
+}
+
+class SyRepo {
+  static DIR = path.join(os.homedir(), '.syapp', 'ci');
+  static RUNNER = 'sy-ci-runner.cjs';
+  static _cache = new Map();
+
+  static async get(instanceId) {
+    const found = await SyRepos.Model.find({ InstanceId: String(instanceId) });
+    return (found && found[0]) || { InstanceId: String(instanceId), CI: false, Interval: '5', Hook: '' };
+  }
+
+  static async save(instanceId, data) {
+    const doc = await SyRepo.get(instanceId);
+    if (doc._id) await SyRepos.Model.update(doc._id, data);
+    else await SyRepos.Model.create({ InstanceId: String(instanceId), ...data });
+  }
+
+  static async purge(instanceId) {
+    try {
+      const docs = await SyRepos.Model.find({ InstanceId: String(instanceId) });
+      for (const d of docs || []) await SyRepos.Model.delete(d._id);
+    } catch (_) { /* ignore */ }
+    try { fs.unlinkSync(path.join(SyRepo.DIR, `${instanceId}.json`)); } catch (_) { /* ignore */ }
+    SyRepo.clearStatus(instanceId);
+  }
+
+  static lines(text) {
+    return String(text || '').split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('#'));
+  }
+
+  /** Directory of the picked file, or where the command / flow runs. */
+  static dirFor(inst) {
+    if (!inst || !inst.ProcessSource) return null;
+    if (inst.ProcessType === 'file') return path.dirname(path.resolve(inst.ProcessSource));
+    if (inst.ProcessType === 'command' || inst.ProcessType === 'flow') return inst.ProcessWorkdir || process.cwd();
+    return null;
+  }
+
+  /** { root, branch } or null. Cached for 5s (renders are frequent). */
+  static detect(dir) {
+    if (!dir) return null;
+    const hit = SyRepo._cache.get(dir);
+    if (hit && Date.now() - hit.at < 5000) return hit.info;
+    const git = (...args) => {
+      try {
+        return execFileSync('git', ['-C', dir, ...args], {
+          encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore']
+        }).trim();
+      } catch (_) { return null; }
+    };
+    const root = git('rev-parse', '--show-toplevel');
+    const info = root ? { root, branch: git('symbolic-ref', '--short', '-q', 'HEAD') } : null;
+    SyRepo._cache.set(dir, { at: Date.now(), info });
+    return info;
+  }
+
+  static statusFile(instanceId) {
+    return path.join(SyRepo.DIR, `${instanceId}.status.json`);
+  }
+
+  static status(instanceId) {
+    try { return JSON.parse(fs.readFileSync(SyRepo.statusFile(instanceId), 'utf8')); }
+    catch (_) { return null; }
+  }
+
+  static clearStatus(instanceId) {
+    try { fs.unlinkSync(SyRepo.statusFile(instanceId)); } catch (_) { /* ignore */ }
+  }
+
+  static isRunner(state) {
+    const cmd = (state.fallbackOriginal && state.fallbackOriginal.command) || state.command;
+    return String(cmd || '').includes(SyRepo.RUNNER);
+  }
+
+  /** Write runner + spec and return the command line FullBG must run. */
+  static prepare(inst, run, repo, info, resolve) {
+    fs.mkdirSync(SyRepo.DIR, { recursive: true });
+    const cwd = (inst.ProcessType !== 'file' && inst.ProcessWorkdir) || process.cwd();
+    const toStep = (r) => ({ argv: [SYAPP_JS, r.file, ...r.args] });
+    let steps;
+    if (inst.ProcessType === 'file') {
+      const r = resolve({ filePath: inst.ProcessSource }, cwd, { cwd });
+      steps = [r ? toStep(r) : { argv: [path.resolve(inst.ProcessSource)] }];
+    } else {
+      const cmds = inst.ProcessType === 'flow'
+        ? SyRepo.lines(inst.ProcessSource)
+        : [String(inst.ProcessSource).trim()];
+      steps = cmds.map((cmd) => {
+        const r = resolve({ command: cmd }, cwd, { cwd });
+        return r ? toStep(r) : { cmd };
+      });
+    }
+    const write = (file, text) => {
+      let old = null;
+      try { old = fs.readFileSync(file, 'utf8'); } catch (_) { /* new file */ }
+      if (old !== text) fs.writeFileSync(file, text, 'utf8');
+    };
+    const runner = path.join(SyRepo.DIR, SyRepo.RUNNER);
+    const spec = path.join(SyRepo.DIR, `${inst._id}.json`);
+    write(runner, `(${syCiRunner.toString()})();\n`);
+    write(spec, JSON.stringify({
+      repo: info.root,
+      cwd,
+      hookDir: SyRepo.dirFor(inst),
+      steps,
+      hook: SyRepo.lines(repo.Hook),
+      interval: Math.max(1, parseInt(repo.Interval, 10) || 5),
+      autoRestart: run.AutoRestart === true,
+      status: SyRepo.statusFile(inst._id)
+    }, null, 2));
+    return [process.execPath, runner, spec].map(s => JSON.stringify(s)).join(' ');
+  }
+}
+
 class Sy extends SyAPP.Func() {
   constructor() {
     super(
@@ -417,6 +673,8 @@ class Sy extends SyAPP.Func() {
         const linkSource = async (inst, type, source, workdir) => {
           const ms = getManageState();
           await resetRun(inst);
+          // A new source never inherits CI: it must be turned on again.
+          await SyRepo.save(inst._id, { CI: false });
           await SyInstances.Model.update(inst._id, {
             ProcessId: null, ProcessType: type, ProcessSource: source,
             ProcessWorkdir: workdir || null, Running: true, Status: 'Online'
@@ -438,7 +696,7 @@ class Sy extends SyAPP.Func() {
 
         // Instance source → FullBG config. File/code travel in the config;
         // command / flow are seeded into the widget state.
-        const widgetConfig = (inst, run) => {
+        const widgetConfig = (inst, run, ciCommand) => {
           const name = SyLink.nameFor(inst);
           const cfg = {
             name,
@@ -446,11 +704,11 @@ class Sy extends SyAPP.Func() {
             autoRestart: run.AutoRestart === true,
             dropdown: { up_buttontext: '◈ Process', down_buttontext: 'Hide process', up_emoji: '▶', down_emoji: '▼' }
           };
-          if (inst.ProcessType === 'file') cfg.filePath = inst.ProcessSource;
-          else if (inst.ProcessType === 'code') cfg.code = inst.ProcessSource;
+          if (!ciCommand && inst.ProcessType === 'file') cfg.filePath = inst.ProcessSource;
+          else if (!ciCommand && inst.ProcessType === 'code') cfg.code = inst.ProcessSource;
           else if (!this.Storages.Has(uid, `emb_${name}`)) {
-            const isFlow = inst.ProcessType === 'flow';
-            const eff = effectiveSource(inst);
+            const isFlow = !ciCommand && inst.ProcessType === 'flow';
+            const eff = ciCommand || effectiveSource(inst);
             this.Storages.Set(uid, `emb_${name}`, {
               source: 'command', filePath: null, code: null, saveMode: 'inline', error: null,
               pickMode: false, editPanel: false, morePanel: false, setupPanel: false,
@@ -485,6 +743,9 @@ class Sy extends SyAPP.Func() {
 
           let type = null;
           let source = null;
+          // The CI supervisor command is not the user's source.
+          if (SyRepo.isRunner(st)) return null;
+
           const o = st.fallbackReadline ? st.fallbackOriginal : null;
           if (o) {
             if (o.kind === 'file') { type = 'file'; source = o.filePath; }
@@ -555,12 +816,20 @@ class Sy extends SyAPP.Func() {
 
           const build = this.Builds.get(uid);
           const mark = build.Buttons.length;
-          await this.FullBG(uid, widgetConfig(inst, run));
+          const repo = await SyRepo.get(inst._id);
+          const git = repo.CI === true ? SyRepo.detect(SyRepo.dirFor(inst)) : null;
+          const ciCommand = git
+            ? SyRepo.prepare(inst, run, repo, git, (s, dir, c) => this._rlResolveFunc(s, dir, c))
+            : null;
+          await this.FullBG(uid, widgetConfig(inst, run, ciCommand));
           // Locked UI: FullBG keeps the process alive, but its own controls
           // are hidden — only the Enter button of the lock row remains.
           if (run.Locked === true) build.Buttons.splice(mark);
 
-          return (await syncFromWidget(inst)) || 'up';
+          const synced = await syncFromWidget(inst);
+          // Source edited inside the widget: rebuild so CI wraps the new one.
+          if (synced === 'changed' && repo.CI === true) await resetRun(inst);
+          return synced || 'up';
         };
 
         const stopLinkedProcess = (instance) => SyLink.killForInstance(instance) > 0;
@@ -615,6 +884,7 @@ class Sy extends SyAPP.Func() {
 
           for (const pid of idsToDelete) {
             await SyRun.purge(this.Name, pid);
+            await SyRepo.purge(pid);
             this.Storages.Delete(uid, `emb_${SyLink.nameFor({ _id: pid })}`);
           }
 
@@ -1054,6 +1324,27 @@ class Sy extends SyAPP.Func() {
                 await SyRun.patch(_id, { Enabled: true });
                 await SyInstances.Model.update(_id, { Running: true, Status: 'Online' });
                 await _refresh();
+              } else if (_pa === 'toggle_ci') {
+                const _c = await SyRepo.get(_id);
+                if (_c.CI || SyRepo.detect(SyRepo.dirFor(targetInstance))) {
+                  await resetRun(targetInstance);
+                  SyRepo.clearStatus(_id);
+                  await SyRepo.save(_id, { CI: !_c.CI });
+                }
+              } else if (_pa === 'ci_config') {
+                setManageState({ processView: 'ci' });
+              } else if (_pa === 'ci_save') {
+                const _old = await SyRepo.get(_id);
+                const _int = this.Storages.Get(uid, `field_proc_ci_int_${_id}`);
+                const _hook = this.Storages.Get(uid, `texteditor_proc_ci_hook_${_id}`);
+                await SyRepo.save(_id, {
+                  Interval: String(Math.max(1, parseInt(_int ?? _old.Interval, 10) || 5)),
+                  Hook: String(_hook ?? _old.Hook ?? '')
+                });
+                this.Storages.Delete(uid, `field_proc_ci_int_${_id}`);
+                this.Storages.Delete(uid, `texteditor_proc_ci_hook_${_id}`);
+                if (_old.CI) await resetRun(targetInstance);
+                setManageState({ processView: 'menu' });
               } else if (_pa === 'takeover') {
                 await SyRun.acquire(_id, true);
               } else if (_pa === 'toggle_lock') {
@@ -1253,6 +1544,7 @@ class Sy extends SyAPP.Func() {
                 if (_run.Daemon) _tags.push('daemon');
                 if (_run.AutoRestart) _tags.push('auto-restart');
                 if (_run.Locked) _tags.push('locked');
+                if ((await SyRepo.get(_tid)).CI) _tags.push('CI');
                 this.Text(uid, `${isRunLive(targetInstance) ? this.TextColor.green('●') : this.TextColor.dim('○')} ${this.TextColor.dim(_tags.join(' · '))}`);
 
                 const _notice = this.Storages.Get(uid, 'run_notice');
@@ -1299,6 +1591,26 @@ class Sy extends SyAPP.Func() {
                     _b(_run.AutoRestart ? '🔄 Auto-restart ✓' : '🔄 Auto-restart', 'toggle_auto')
                   ]);
                   this.Buttons(uid, [_b('✏ Edit source', 'edit_source'), _b('⛓ Unlink', 'unlink')]);
+
+                  // ---------- Repo mode ----------
+                  const _git = SyRepo.detect(SyRepo.dirFor(targetInstance));
+                  if (_git) {
+                    const _repo = await SyRepo.get(_tid);
+                    this.Text(uid, this.TextColor.dim(`⎇ ${_git.branch || '(detached HEAD)'}  ·  ${_git.root}`));
+                    if (_repo.CI) {
+                      const _s = SyRepo.status(_tid);
+                      const _color = _s && _s.level === 'ok' ? 'green' : _s && _s.level === 'error' ? 'red' : 'dim';
+                      this.Text(uid, this.TextColor[_color](
+                        `CI every ${_repo.Interval}s  ·  ${_s ? `${_s.msg}  ·  checked ${new Date(_s.at).toLocaleTimeString()}` : 'waiting for the first check'}`
+                      ));
+                    }
+                    const _ciRow = [];
+                    if (_git.branch || _repo.CI) {
+                      _ciRow.push(_b(_repo.CI ? this.TextColor.green('⟳ CI: ON') : '⟳ CI: OFF', 'toggle_ci'));
+                    }
+                    _ciRow.push(_b('⚙ CI settings', 'ci_config'));
+                    this.Buttons(uid, _ciRow);
+                  }
                 }
               }
             } else if (_pv === 'link_file') {
@@ -1346,6 +1658,20 @@ class Sy extends SyAPP.Func() {
                   : '# one command per line\n# echo "step one"\n# node app.js\n'
               });
               _startOptions('commit_flow');
+            } else if (_pv === 'ci' && targetInstance) {
+              const _repo = await SyRepo.get(_tid);
+              this.Field(uid, `proc_ci_int_${_tid}`, {
+                label: 'Check every (seconds)',
+                initialValue: String(_repo.Interval || '5'),
+                maxWidth: 6
+              });
+              this.Text(uid, this.TextColor.dim('Optional flow run between down and up, one command per line:'));
+              await this.TextEditor(uid, `proc_ci_hook_${_tid}`, {
+                label: 'Down/Up Flow',
+                title: `CI hook: ${targetInstance.Name}`,
+                initialValue: _repo.Hook || '# npm install\n# npm run build\n'
+              });
+              this.Button(uid, _b(this.TextColor.green('✓ Save CI settings'), 'ci_save'));
             }
 
             // The only return button of this view.
