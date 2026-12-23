@@ -1223,6 +1223,55 @@ function generateSafetyWarning() {
 }
 
 // ============================================================
+//  Generate the FINAL ATTENTION block appended at the VERY END
+//  of struct.txt when the TAGGED REPLACEMENTS output format
+//  ("tag replace mode") is used.
+//
+//  Its purpose is a last-minute safety reminder about the three
+//  highest-risk mistakes an AI makes in tag mode:
+//    1. wrong replace-tags schema
+//    2. fabricated / paraphrased ORIGINAL parts
+//    3. getting stuck half-way through the generation
+//
+//  Purely additive: this only returns a string. It does not
+//  touch any existing behavior anywhere.
+// ============================================================
+function generateReplaceTagsCaution() {
+    const rule = '-'.repeat(50);
+    let caution = '';
+
+    caution += `${rule}\n`;
+    caution += `FINAL ATTENTION - REPLACE TAGS SAFETY\n`;
+    caution += `${rule}\n\n`;
+    caution += `Before you finalize your response, verify these last points:\n\n`;
+    caution += `  * REPLACE TAGS SCHEMA: Every replacement you emit MUST use the\n`;
+    caution += `    [CODEREPLACER-START] / [NEW-REPLACE-START] / [ORIGINAL-START]\n`;
+    caution += `    ... [/ORIGINAL-END] / [REPLACE-START] ... [/REPLACE-END] /\n`;
+    caution += `    [/NEW-REPLACE-END] / [/CODEREPLACER-END] schema exactly as\n`;
+    caution += `    specified in the OUTPUT FORMAT section above. Do not invent\n`;
+    caution += `    tag names, do not mix them, do not leave any tag open.\n\n`;
+    caution += `  * ORIGINAL PARTS: The [ORIGINAL-START] ... [/ORIGINAL-END]\n`;
+    caution += `    block MUST contain the EXACT original text from the file\n`;
+    caution += `    (including whitespace and line breaks). Do NOT paraphrase,\n`;
+    caution += `    summarize, reformat, truncate, or fabricate the original\n`;
+    caution += `    content - the replacement will be rejected if it does not\n`;
+    caution += `    match the actual file byte-for-byte.\n\n`;
+    caution += `  * DO NOT GET STUCK IN THE MIDDLE OF THE GENERATION: Finish\n`;
+    caution += `    every replacement block you start. Never leave a tag\n`;
+    caution += `    unclosed, a block half-written, or a file partially updated.\n`;
+    caution += `    If a change is too large for one block, split it into\n`;
+    caution += `    multiple complete [NEW-REPLACE-START] blocks - do NOT stop\n`;
+    caution += `    the response half-way through.\n\n`;
+    caution += `  * STANDALONE RESPONSE: Every response MUST be complete and\n`;
+    caution += `    self-contained. Include ALL replacements needed to satisfy\n`;
+    caution += `    the request - never rely on a previous response, and never\n`;
+    caution += `    reference a message you did not receive.\n\n`;
+    caution += `${rule}\n`;
+
+    return caution;
+}
+
+// ============================================================
 //  Check if file is a JavaScript/TypeScript file
 // ============================================================
 function isJavaScriptFile(filePath) {
@@ -1647,6 +1696,22 @@ async function generateStruct(filePaths, outputFileName = 'struct.txt', options 
         } catch (err) {
             console.error(`\nError reading ${filePath}: ${err.message}`);
         }
+    }
+
+    // ============================================================
+    //  FINAL ATTENTION for TAGGED REPLACEMENTS mode.
+    //
+    //  Appended AFTER ALL files so it lands as the very LAST
+    //  content of struct.txt. Only emitted when the user chose
+    //  the "tag replace mode" (outputFormat === 'tagged') and
+    //  the AI instructions block is enabled (the caution only
+    //  makes sense as part of the instructions context).
+    //
+    //  Additive: purely appends a string to structContent before
+    //  the write phase. No existing behavior is changed.
+    // ============================================================
+    if (includeInstructions && outputFormat === 'tagged') {
+        structContent += generateReplaceTagsCaution();
     }
 
     // ============================================================
