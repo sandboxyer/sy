@@ -424,6 +424,7 @@ function syCiRunner() {
   };
 
   const check = async () => {
+    applyToken();
     const args = await pullArgs();
     const pull = args ? await git(args) : { ok: true, err: '' };
     const head = (await git(['rev-parse', 'HEAD'])).out;
@@ -793,12 +794,17 @@ class SyRepo {
   /** Write runner + spec and return the command line FullBG must run. */
   static prepare(inst, run, repo, info, resolve) {
     fs.mkdirSync(SyRepo.DIR, { recursive: true });
-    const cwd = (inst.ProcessType !== 'file' && inst.ProcessWorkdir) || process.cwd();
+    const cwd = inst.ProcessType === 'repo'
+      ? SyRepo.cloneDir(inst._id)
+      : ((inst.ProcessType !== 'file' && inst.ProcessWorkdir) || process.cwd());
     const toStep = (r) => ({ argv: [SYAPP_JS, r.file, ...r.args] });
     let steps;
     if (inst.ProcessType === 'file') {
       const r = resolve({ filePath: inst.ProcessSource }, cwd, { cwd });
       steps = [r ? toStep(r) : { argv: [path.resolve(inst.ProcessSource)] }];
+    } else if (inst.ProcessType === 'repo') {
+      // The repo init flow is a generated bash script (it cds into the clone).
+      steps = [{ cmd: `bash ${JSON.stringify(SyRepo.scriptPath(inst._id))}` }];
     } else {
       const cmds = inst.ProcessType === 'flow'
         ? SyRepo.lines(inst.ProcessSource)
