@@ -255,6 +255,7 @@ FORCE_REMOVE=false              # NEW: skip interactive menu and force remove
 FORCE_REMOVE_UPDATE=false       # NEW: force remove existing then install fresh
 DEV_MODE=false                  # NEW: install extra dev-only commands when --dev is passed
 ENV_MODE=false                  # NEW: open system-level env preset menu (--env)
+GET_DISTROS_MODE=false          # NEW: copy downloaded distro files only (--getdistros)
 
 # NEW: List for files/directories manually included from actual filesystem (gitignored files)
 BUILD_INCLUDE_LIST="/tmp/build_include_$$.txt"
@@ -4236,6 +4237,89 @@ perform_remove() {
 # END OF REMOVE INSTALLATION FUNCTION
 # =============================================================================
 
+# =============================================================================
+# GET DISTROS FUNCTION (--getdistros)
+# =============================================================================
+# Copies the downloaded distro base images from the repository to the install
+# directory. Does NOTHING else - no symlinks, no post-install scripts, no
+# full copy. Only the base images themselves are copied, and only those that
+# actually exist in the repository.
+#
+# Currently recognized distro base images (as produced by qemu.sh):
+#   - alpine-cloudinit.qcow2           (alpine)
+#   - noble-server-cloudimg-amd64.img  (ubuntu)
+#
+# Reports exactly which distributions were copied (alpine, ubuntu, both, none).
+# =============================================================================
+
+get_distros() {
+    echo "========================================="
+    echo "  $PROJECT_NAME: Get Downloaded Distros"
+    echo "========================================="
+    echo ""
+    echo "Repository:  $REPO_DIR"
+    echo "Install dir: $INSTALL_DIR"
+    echo ""
+
+    _gd_copied_alpine=false
+    _gd_copied_ubuntu=false
+
+    # Look for alpine distro image anywhere in the repo (excluding .git)
+    _gd_alpine_file=$(find "$REPO_DIR" -name "alpine-cloudinit.qcow2" -type f -not -path '*/.git/*' 2>/dev/null | head -1)
+
+    # Look for ubuntu distro image anywhere in the repo (excluding .git)
+    _gd_ubuntu_file=$(find "$REPO_DIR" -name "noble-server-cloudimg-amd64.img" -type f -not -path '*/.git/*' 2>/dev/null | head -1)
+
+    if [ -z "$_gd_alpine_file" ] && [ -z "$_gd_ubuntu_file" ]; then
+        echo "No downloaded distro images found in repository."
+        echo "Expected one of:"
+        echo "  - alpine-cloudinit.qcow2 (alpine)"
+        echo "  - noble-server-cloudimg-amd64.img (ubuntu)"
+        exit 1
+    fi
+
+    mkdir -p "$INSTALL_DIR"
+
+    if [ -n "$_gd_alpine_file" ]; then
+        _gd_rel_path="${_gd_alpine_file#$REPO_DIR/}"
+        _gd_dest="$INSTALL_DIR/$_gd_rel_path"
+        mkdir -p "$(dirname "$_gd_dest")"
+        if cp -p "$_gd_alpine_file" "$_gd_dest"; then
+            echo "Copied alpine distro: $_gd_rel_path"
+            _gd_copied_alpine=true
+        else
+            echo "ERROR: Failed to copy alpine distro: $_gd_alpine_file"
+        fi
+    fi
+
+    if [ -n "$_gd_ubuntu_file" ]; then
+        _gd_rel_path="${_gd_ubuntu_file#$REPO_DIR/}"
+        _gd_dest="$INSTALL_DIR/$_gd_rel_path"
+        mkdir -p "$(dirname "$_gd_dest")"
+        if cp -p "$_gd_ubuntu_file" "$_gd_dest"; then
+            echo "Copied ubuntu distro: $_gd_rel_path"
+            _gd_copied_ubuntu=true
+        else
+            echo "ERROR: Failed to copy ubuntu distro: $_gd_ubuntu_file"
+        fi
+    fi
+
+    echo ""
+    echo "========================================="
+    if [ "$_gd_copied_alpine" = true ] && [ "$_gd_copied_ubuntu" = true ]; then
+        echo "  Copied BOTH distros: alpine and ubuntu"
+    elif [ "$_gd_copied_alpine" = true ]; then
+        echo "  Copied alpine distro only"
+    elif [ "$_gd_copied_ubuntu" = true ]; then
+        echo "  Copied ubuntu distro only"
+    else
+        echo "  No distros were copied"
+        exit 1
+    fi
+    echo "========================================="
+    return 0
+}
+
 cleanup() {
     sudo dpkg --configure -a > /dev/null 2>&1 || true
 }
@@ -4273,6 +4357,7 @@ for arg in "$@"; do
         --version) BUILD_MODE=true; BUILD_VERSION="latest" ;;
         --dev) DEV_MODE=true ;;
         --env) ENV_MODE=true ;;
+        --getdistros) GET_DISTROS_MODE=true ;;
     esac
     # Handle --build with optional save name
     # This catches: ./install.sh --build mysave  OR  ./install.sh --build --tar mysave
@@ -4285,6 +4370,19 @@ for arg in "$@"; do
     fi
     prev_arg="$arg"
 done
+
+# =========================================================================
+# HANDLE --getdistros MODE (completely separate from normal install)
+# =========================================================================
+# When --getdistros is passed, we completely bypass the default installation
+# process. Instead we only look for distro base images that have already been
+# downloaded into the repository, and copy those files into the install
+# directory. Nothing else in the normal install flow is executed.
+# =========================================================================
+if [ "$GET_DISTROS_MODE" = true ]; then
+    get_distros
+    exit 0
+fi
 
 # =========================================================================
 # ENVIRONMENT PRESETS (--env)
