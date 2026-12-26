@@ -374,15 +374,29 @@ function syCiRunner() {
     } catch (e) {}
   };
 
-  // Resolved on every check, so a manual branch switch is respected.
-  const pullArgs = async () => {
+  // Resolve an explicit fetch ref + merge ref, so `git pull` never has to
+  // guess between multiple branches (which fails with "Cannot fast-forward
+  // to multiple branches"). Respects a manual branch switch on every check.
+  const pullRef = async () => {
     const branch = (await git(['symbolic-ref', '--short', '-q', 'HEAD'])).out;
     if (!branch) return null;
-    const upstream = await git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
-    if (upstream.ok) return ['pull', '--ff-only'];
+    const up = await git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']);
+    if (up.ok && up.out.includes('/')) {
+      const i = up.out.indexOf('/');
+      return { remote: up.out.slice(0, i), branch: up.out.slice(i + 1), remoteRef: up.out };
+    }
     const remotes = (await git(['remote'])).out.split('\n').filter(Boolean);
     const remote = remotes.includes('origin') ? 'origin' : remotes[0];
-    return remote ? ['pull', '--ff-only', remote, branch] : null;
+    if (!remote) return null;
+    return { remote: remote, branch: branch, remoteRef: remote + '/' + branch };
+  };
+
+  // Fetch the branch explicitly, then merge --ff-only its remote-tracking
+  // ref. Deterministic, never ambiguous, and works with or without @{u}.
+  const pull = async (ref) => {
+    const f = await git(['fetch', '--prune', ref.remote, ref.branch]);
+    if (!f.ok) return f;
+    return await git(['merge', '--ff-only', ref.remoteRef]);
   };
 
   const exec = (step, cwd) => new Promise((resolve) => {
@@ -425,11 +439,15 @@ function syCiRunner() {
 
   const check = async () => {
     applyToken();
-    const args = await pullArgs();
-    const pull = args ? await git(args) : { ok: true, err: '' };
+    const ref = await pullRef();
+    const res = ref ? await pull(ref) : { ok: true, err: '' };
     const head = (await git(['rev-parse', 'HEAD'])).out;
     const short = head.slice(0, 7);
     if (head && head !== started) {
+      // Snapshot the HEAD we are about to act on *before* tearing anything
+      // down. The hooks can move HEAD; comparing against a post-hook read
+      // is what made the runner restart on every check.
+      started = head;
       note('ok', 'Updated to ' + short + ', restarting');
       run++;
       await down();
@@ -438,14 +456,13 @@ function syCiRunner() {
         const code = await exec({ cmd: cmd }, cfg.hookDir);
         if (code !== 0) { note('error', 'Hook failed (' + code + '): ' + cmd); break; }
       }
-      started = (await git(['rev-parse', 'HEAD'])).out;
       up();
-    } else if (pull.ok) {
-      note('ok', '✓ Nothing new · ' + short + (args ? '' : ' (no pull source, watching local commits)'));
-    } else if (/couldn't find remote ref/i.test(pull.err)) {
+    } else if (res.ok) {
+      note('ok', '✓ Nothing new · ' + short + (ref ? '' : ' (no pull source, watching local commits)'));
+    } else if (/couldn't find remote ref/i.test(res.err) || /no such remote ref/i.test(res.err)) {
       note('ok', '✓ Nothing new · ' + short + ' (branch not on the remote yet)');
     } else {
-      const lines = pull.err.split('\n');
+      const lines = res.err.split('\n');
       note('error', 'Pull failed: ' + (lines.find((l) => /^(fatal|error):/.test(l)) || lines.pop()));
     }
   };
@@ -510,7 +527,10 @@ function syCloneRunner(cfg) {
     if (cfg.token) git(['-C', cfg.dir, 'remote', 'set-url', 'origin', cfg.url]);
     if (cfg.branch) {
       note('cloning', 'Checking out ' + cfg.branch + '…');
-      git(['-C', cfg.dir, 'checkout', cfg.branch, '--']);
+      // No trailing '--': the separator disables DWIM, so a branch that
+      // only exists as origin/<branch> after clone cannot be resolved and
+      // git fails with "fatal: invalid reference: <branch>".
+      git(['-C', cfg.dir, 'checkout', cfg.branch]);
     }
     note('ready', 'Cloned.');
   } catch (e) {
