@@ -1650,6 +1650,35 @@ class Sy extends SyAPP.Func() {
                   await linkSource(targetInstance, 'flow', _flow, getPendingWorkdir());
                   await _refresh();
                 }
+              } else if (_pa === 'commit_repo') {
+                // The "✓ Link & start" button of the repo setup form emits
+                // `process_action: 'commit_repo'`. There was no handler for it,
+                // so the form simply re-rendered unchanged. This closes the
+                // loop: validate → link source → persist full repo config →
+                // kick off the background clone.
+                const _url = String(this.Storages.Get(uid, `field_proc_repo_url_${_id}`) || '').trim();
+                const _token = String(this.Storages.Get(uid, `field_proc_repo_token_${_id}`) || '').trim();
+                const _branch = String(this.Storages.Get(uid, `field_proc_repo_branch_${_id}`) || '').trim();
+                const _flow = this.Storages.Get(uid, `texteditor_proc_repo_flow_${_id}`) || '';
+                const _ciOn = this.Storages.Get(uid, `proc_repo_ci_${_id}`) ?? (await SyRepo.get(_id)).CI === true;
+                const _int = String(this.Storages.Get(uid, `field_proc_repo_int_${_id}`) || '5');
+                const _hook = this.Storages.Get(uid, `texteditor_proc_repo_hook_${_id}`) || '';
+                const _err = SyRepo.preflight({ url: _url, token: _token, flow: _flow, branch: _branch });
+                if (_err) {
+                  this.Storages.Set(uid, `repo_form_${_id}`, _err);
+                  await _refresh();
+                } else {
+                  this.Storages.Delete(uid, `repo_form_${_id}`);
+                  await linkSource(targetInstance, 'repo', _url, null);
+                  await SyRepo.save(_id, {
+                    CI: !!_ciOn,
+                    Interval: String(Math.max(1, parseInt(_int, 10) || 5)),
+                    Hook: String(_hook || ''),
+                    Token: _token, Branch: _branch, Flow: String(_flow || '')
+                  });
+                  await _refresh();
+                  await SyRepo.startClone(targetInstance);
+                }
               }
             } catch (e) {
               this.Alert(uid, `Process action failed: ${e.message}`, { duration: 3500 });
