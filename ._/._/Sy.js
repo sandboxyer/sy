@@ -396,6 +396,12 @@ function syCiRunner() {
   const pull = async (ref) => {
     const f = await git(['fetch', '--prune', ref.remote, ref.branch]);
     if (!f.ok) return f;
+    const m = await git(['merge', '--ff-only', ref.remoteRef]);
+    // Sy's own clone only: files rewritten by the flow (e.g. package-lock.json)
+    // must not block updates. They stay recoverable in "git stash list".
+    if (m.ok || !cfg.managed || !/local changes/i.test(m.err)) return m;
+    const s = await git(['stash', 'push', '-m', 'sy-ci']);
+    if (!s.ok) return s;
     return await git(['merge', '--ff-only', ref.remoteRef]);
   };
 
@@ -444,9 +450,8 @@ function syCiRunner() {
     const head = (await git(['rev-parse', 'HEAD'])).out;
     const short = head.slice(0, 7);
     if (head && head !== started) {
-      // Snapshot the HEAD we are about to act on *before* tearing anything
-      // down. The hooks can move HEAD; comparing against a post-hook read
-      // is what made the runner restart on every check.
+      // Snapshot the HEAD we are about to act on before tearing anything down.
+      // It is read again after the hooks, because they can move HEAD.
       started = head;
       note('ok', 'Updated to ' + short + ', restarting');
       run++;
@@ -456,6 +461,8 @@ function syCiRunner() {
         const code = await exec({ cmd: cmd }, cfg.hookDir);
         if (code !== 0) { note('error', 'Hook failed (' + code + '): ' + cmd); break; }
       }
+      const after = (await git(['rev-parse', 'HEAD'])).out;
+      if (after) started = after;
       up();
     } else if (res.ok) {
       note('ok', '✓ Nothing new · ' + short + (ref ? '' : ' (no pull source, watching local commits)'));
@@ -849,6 +856,7 @@ class SyRepo {
       steps,
       hook: SyRepo.lines(repo.Hook),
       token: repo.Token || '',
+      managed: inst.ProcessType === 'repo',
       interval: Math.max(1, parseInt(repo.Interval, 10) || 5),
       autoRestart: run.AutoRestart === true,
       status: SyRepo.statusFile(inst._id)
@@ -1651,6 +1659,7 @@ class Sy extends SyAPP.Func() {
                   await resetRun(targetInstance);
                   SyRepo.clearStatus(_id);
                   await SyRepo.save(_id, { CI: !_c.CI });
+                  this.Storages.Delete(uid, `proc_repo_ci_${_id}`);
                 }
               } else if (_pa === 'ci_config') {
                 setManageState({ processView: 'ci' });
@@ -1667,6 +1676,9 @@ class Sy extends SyAPP.Func() {
                 this.Storages.Delete(uid, `field_proc_ci_int_${_id}`);
                 this.Storages.Delete(uid, `texteditor_proc_ci_hook_${_id}`);
                 this.Storages.Delete(uid, `field_proc_ci_token_${_id}`);
+                for (const _k of ['field_proc_repo_token', 'field_proc_repo_int', 'texteditor_proc_repo_hook']) {
+                  this.Storages.Delete(uid, `${_k}_${_id}`);
+                }
                 if (_old.CI) await resetRun(targetInstance);
                 setManageState({ processView: 'menu' });
               } else if (_pa === 'takeover') {
@@ -1711,13 +1723,15 @@ class Sy extends SyAPP.Func() {
                 // so the form simply re-rendered unchanged. This closes the
                 // loop: validate → link source → persist full repo config →
                 // kick off the background clone.
-                const _url = String(this.Storages.Get(uid, `field_proc_repo_url_${_id}`) || '').trim();
-                const _token = String(this.Storages.Get(uid, `field_proc_repo_token_${_id}`) || '').trim();
-                const _branch = String(this.Storages.Get(uid, `field_proc_repo_branch_${_id}`) || '').trim();
-                const _flow = this.Storages.Get(uid, `texteditor_proc_repo_flow_${_id}`) || '';
-                const _ciOn = this.Storages.Get(uid, `proc_repo_ci_${_id}`) ?? (await SyRepo.get(_id)).CI === true;
-                const _int = String(this.Storages.Get(uid, `field_proc_repo_int_${_id}`) || '5');
-                const _hook = this.Storages.Get(uid, `texteditor_proc_repo_hook_${_id}`) || '';
+                const _old = await SyRepo.get(_id);
+                const _oldUrl = targetInstance.ProcessType === 'repo' ? targetInstance.ProcessSource : '';
+                const _url = String(this.Storages.Get(uid, `field_proc_repo_url_${_id}`) ?? _oldUrl ?? '').trim();
+                const _token = String(this.Storages.Get(uid, `field_proc_repo_token_${_id}`) ?? _old.Token ?? '').trim();
+                const _branch = String(this.Storages.Get(uid, `field_proc_repo_branch_${_id}`) ?? _old.Branch ?? '').trim();
+                const _flow = this.Storages.Get(uid, `texteditor_proc_repo_flow_${_id}`) ?? _old.Flow ?? '';
+                const _ciOn = this.Storages.Get(uid, `proc_repo_ci_${_id}`) ?? _old.CI === true;
+                const _int = String(this.Storages.Get(uid, `field_proc_repo_int_${_id}`) ?? _old.Interval ?? '5');
+                const _hook = this.Storages.Get(uid, `texteditor_proc_repo_hook_${_id}`) ?? _old.Hook ?? '';
                 const _err = SyRepo.preflight({ url: _url, token: _token, flow: _flow, branch: _branch });
                 if (_err) {
                   this.Storages.Set(uid, `repo_form_${_id}`, _err);
@@ -1733,6 +1747,10 @@ class Sy extends SyAPP.Func() {
                   });
                   await _refresh();
                   await SyRepo.startClone(targetInstance);
+                  for (const _k of ['field_proc_repo_url', 'field_proc_repo_token', 'field_proc_repo_branch',
+                    'texteditor_proc_repo_flow', 'proc_repo_ci', 'field_proc_repo_int', 'texteditor_proc_repo_hook']) {
+                    this.Storages.Delete(uid, `${_k}_${_id}`);
+                  }
                 }
               }
             } catch (e) {
@@ -2055,8 +2073,9 @@ class Sy extends SyAPP.Func() {
                 });
               }
               // What the button will actually submit.
-              const _vUrl = String(this.Storages.Get(uid, `field_proc_repo_url_${_tid}`) || '').trim();
-              const _vFlow = this.Storages.Get(uid, `texteditor_proc_repo_flow_${_tid}`);
+              const _vUrl = String(this.Storages.Get(uid, `field_proc_repo_url_${_tid}`)
+                ?? (targetInstance.ProcessType === 'repo' ? targetInstance.ProcessSource : '') ?? '').trim();
+              const _vFlow = this.Storages.Get(uid, `texteditor_proc_repo_flow_${_tid}`) ?? _repo.Flow;
               this.Button(uid, {
                 name: this.TextColor.dim(`Ready to send: repo ${_vUrl ? '✓' : '✗ empty'} · ${SyRepo.lines(_vFlow).length} command(s)`)
               });
