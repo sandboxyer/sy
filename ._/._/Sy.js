@@ -448,6 +448,53 @@ function syCiRunner() {
 }
 
 // ================================================================
+// Clone runner — written to disk and started by SyPM as its own process
+// ("syclone-<id>"), fully separated from the init flow. It reports
+// through the status file and removes its own script (it holds the URL).
+// ================================================================
+function syCloneRunner(cfg) {
+  const fs = require('fs');
+  const { spawnSync } = require('child_process');
+  try { fs.unlinkSync(__filename); } catch (e) {}
+
+  const hide = (text) => {
+    let s = String(text || '');
+    if (cfg.token) s = s.split(cfg.token).join('***');
+    return s.replace(/x-access-token:[^@\s]*@/g, 'x-access-token:***@');
+  };
+  const note = (state, msg) => {
+    console.log('[clone] ' + hide(msg));
+    fs.writeFileSync(cfg.status + '.tmp', JSON.stringify({ state: state, msg: hide(msg), at: Date.now() }));
+    fs.renameSync(cfg.status + '.tmp', cfg.status);
+  };
+
+  const env = Object.assign({}, process.env, { GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' });
+  if (!env.GIT_SSH_COMMAND) env.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes';
+  const git = (args) => {
+    const r = spawnSync('git', args, { env: env, encoding: 'utf8', timeout: 600000, maxBuffer: 16 * 1024 * 1024 });
+    if (!r.error && r.status === 0) return;
+    const lines = String(r.stderr || '').split('\n').filter(Boolean);
+    const main = lines.filter((l) => /^(fatal|error|remote):/.test(l)).join(' ');
+    throw new Error((r.error && r.error.message) || main || lines.pop() || 'git failed');
+  };
+
+  try {
+    note('cloning', 'Cloning repository…');
+    git(['clone', '--', cfg.url, cfg.dir]);
+    if (cfg.token) git(['-C', cfg.dir, 'remote', 'set-url', 'origin', cfg.url]);
+    if (cfg.branch) {
+      note('cloning', 'Checking out ' + cfg.branch + '…');
+      git(['-C', cfg.dir, 'checkout', cfg.branch, '--']);
+    }
+    note('ready', 'Cloned.');
+  } catch (e) {
+    try { fs.rmSync(cfg.dir, { recursive: true, force: true }); } catch (err) {}
+    note('error', e.message);
+    process.exitCode = 1;
+  }
+}
+
+// ================================================================
 // Repo mode settings (own collection, so SyRuns stays untouched)
 // ================================================================
 class SyRepos {
@@ -463,19 +510,202 @@ class SyRepo {
   static DIR = path.join(os.homedir(), '.syapp', 'ci');
   static RUNNER = 'sy-ci-runner.cjs';
   static _cache = new Map();
+  static _watch = new Set();
+  static REPOS = path.join(os.homedir(), '.syapp', 'repos');
+  // Kept in a private (0600) file, not in the DB collection.
+  static FILE_KEYS = ['Token', 'Flow', 'Branch'];
+
+  static file(instanceId, ext) {
+    return path.join(SyRepo.DIR, `${instanceId}.${ext}`);
+  }
+
+  static readJSON(file) {
+    try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { return null; }
+  }
+
+  static writeJSON(file, data) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  }
+
+  static log(instanceId, msg) {
+    try {
+      fs.mkdirSync(SyRepo.DIR, { recursive: true });
+      fs.appendFileSync(SyRepo.file(instanceId, 'form.log'), `${new Date().toISOString()} ${msg}\n`, { mode: 0o600 });
+    } catch (_) { /* logging must never break the form */ }
+  }
+
+  /** Everything that can be checked before touching the current process. */
+  static preflight({ url, token, flow, branch }) {
+    if (!url) return 'Repo is empty: type it in the Repo field and press Enter.';
+    if (SyRepo.lines(flow).length === 0) return 'Init Flow has no command (lines starting with # are ignored).';
+    if (branch && /^-|\s/.test(branch)) return 'Invalid branch name.';
+    if (token && /[\s@:\/]/.test(token)) return 'The token has invalid characters.';
+    let full;
+    try { full = SyRepo.authUrl(url, ''); SyRepo.authUrl(url, token); } catch (e) { return e.message; }
+    if (!/^(https?|ssh|git|file):\/\//i.test(full) && !/^[^@\s]+@[^:\s]+:/.test(full) && !fs.existsSync(full)) {
+      return `"${url}" is not a repository URL or owner/repo.`;
+    }
+    for (const bin of ['git', 'bash']) {
+      try { execFileSync(bin, ['--version'], { timeout: 3000, stdio: 'ignore' }); }
+      catch (_) { return `"${bin}" is not installed or not in PATH.`; }
+    }
+    return null;
+  }
 
   static async get(instanceId) {
     const found = await SyRepos.Model.find({ InstanceId: String(instanceId) });
-    return (found && found[0]) || { InstanceId: String(instanceId), CI: false, Interval: '5', Hook: '' };
+    const doc = (found && found[0]) || { InstanceId: String(instanceId), CI: false, Interval: '5', Hook: '' };
+    return { ...doc, ...(SyRepo.readJSON(SyRepo.file(instanceId, 'repo.json')) || {}) };
   }
 
   static async save(instanceId, data) {
+    const secret = {};
+    const rest = {};
+    for (const [k, v] of Object.entries(data)) (SyRepo.FILE_KEYS.includes(k) ? secret : rest)[k] = v;
+    if (Object.keys(secret).length) {
+      const file = SyRepo.file(instanceId, 'repo.json');
+      SyRepo.writeJSON(file, { ...(SyRepo.readJSON(file) || {}), ...secret });
+    }
+    if (!Object.keys(rest).length) return;
     const doc = await SyRepo.get(instanceId);
-    if (doc._id) await SyRepos.Model.update(doc._id, data);
-    else await SyRepos.Model.create({ InstanceId: String(instanceId), ...data });
+    if (doc._id) await SyRepos.Model.update(doc._id, rest);
+    else await SyRepos.Model.create({ InstanceId: String(instanceId), ...rest });
+  }
+
+  // ---------- clone layer ----------
+  static cloneDir(instanceId) {
+    return path.join(SyRepo.REPOS, String(instanceId), 'repo');
+  }
+
+  static scriptPath(instanceId) {
+    return SyRepo.file(instanceId, 'init.sh');
+  }
+
+  static cloneAlive(instanceId) {
+    return SyLink._registry().filter(p => p.name === `syclone-${instanceId}` && SyLink.alive(p.id));
+  }
+
+  /** { state: 'none' | 'cloning' | 'ready' | 'error', msg, at } */
+  static cloneState(instanceId) {
+    const read = () => SyRepo.readJSON(SyRepo.file(instanceId, 'clone.json'))
+      || { state: 'none', msg: 'Not cloned yet.' };
+    let s = read();
+    if (s.state === 'cloning' && Date.now() - s.at > 3000 && SyRepo.cloneAlive(instanceId).length === 0) {
+      s = read(); // it may have finished between the two checks
+      if (s.state === 'cloning') s = { state: 'error', msg: `Clone process ended unexpectedly (see ~/.sypm/logs/syclone-${instanceId}.log).` };
+    }
+    if (s.state === 'ready' && !fs.existsSync(path.join(SyRepo.cloneDir(instanceId), '.git'))) {
+      return { state: 'none', msg: 'The cloned directory is missing.' };
+    }
+    return s;
+  }
+
+  static stopClone(instanceId) {
+    const status = SyRepo.file(instanceId, 'clone.json');
+    const cloning = (SyRepo.readJSON(status) || {}).state === 'cloning';
+    for (const p of SyRepo.cloneAlive(instanceId)) SyLink.kill(p.id);
+    if (!cloning) return;
+    try { fs.rmSync(SyRepo.cloneDir(instanceId), { recursive: true, force: true }); } catch (_) { /* ignore */ }
+    SyRepo.writeJSON(status, { state: 'error', msg: 'Clone stopped.', at: Date.now() });
+  }
+
+  /** Keep ONE backup of the previous clone as repo.old. */
+  static backup(instanceId) {
+    const dir = SyRepo.cloneDir(instanceId);
+    SyRepo._cache.delete(dir);
+    if (!fs.existsSync(dir)) return;
+    fs.rmSync(`${dir}.old`, { recursive: true, force: true });
+    fs.renameSync(dir, `${dir}.old`);
+  }
+
+  static retire(instanceId) {
+    SyRepo.stopClone(instanceId);
+    SyRepo.backup(instanceId);
+    try { fs.unlinkSync(SyRepo.file(instanceId, 'clone.json')); } catch (_) { /* ignore */ }
+  }
+
+  static github(url) {
+    const m = /^(?:(?:https?|ssh):\/\/(?:[^@\/]+@)?github\.com\/|git@github\.com:)([^\/\s]+)\/([^\/\s]+?)(?:\.git)?\/?$/i.exec(String(url).trim());
+    return m ? `${m[1]}/${m[2]}` : null;
+  }
+
+  static authUrl(url, token) {
+    let u = String(url || '').trim();
+    if (/^[\w.-]+\/[\w.-]+$/.test(u) && !fs.existsSync(u)) u = `https://github.com/${u.replace(/\.git$/, '')}.git`;
+    if (!token) return u;
+    const slug = SyRepo.github(u);
+    if (!slug) throw new Error('A token needs a github.com repository URL.');
+    return `https://x-access-token:${token}@github.com/${slug}.git`;
+  }
+
+  /** Set (or remove) the token on the origin of an existing clone. */
+  static applyToken(root, token) {
+    try {
+      const origin = execFileSync('git', ['-C', root, 'remote', 'get-url', 'origin'], {
+        encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore']
+      }).trim();
+      const slug = SyRepo.github(origin);
+      if (!slug) return false;
+      const next = token ? SyRepo.authUrl(origin, token) : `https://github.com/${slug}.git`;
+      execFileSync('git', ['-C', root, 'remote', 'set-url', 'origin', next], { timeout: 3000, stdio: 'ignore' });
+      return true;
+    } catch (_) { return false; }
+  }
+
+  /** Start the background clone. Errors land in the status file. */
+  static async startClone(inst) {
+    const id = inst._id;
+    const status = SyRepo.file(id, 'clone.json');
+    try {
+      const cfg = await SyRepo.get(id);
+      SyRepo.stopClone(id);
+      SyRepo.backup(id);
+      const url = SyRepo.authUrl(inst.ProcessSource, cfg.Token);
+      fs.mkdirSync(path.dirname(SyRepo.cloneDir(id)), { recursive: true, mode: 0o700 });
+      SyRepo.writeJSON(status, { state: 'cloning', msg: 'Starting clone…', at: Date.now() });
+      const script = SyRepo.file(id, 'clone.cjs');
+      try { fs.unlinkSync(script); } catch (_) { /* new file */ }
+      const spec = { url, token: cfg.Token || '', branch: cfg.Branch || '', dir: SyRepo.cloneDir(id), status };
+      fs.writeFileSync(script, `(${syCloneRunner.toString()})(${JSON.stringify(spec)});\n`, { mode: 0o600 });
+      SyPM.run(script, { name: `syclone-${id}` });
+    } catch (e) {
+      SyRepo.log(id, `clone start failed: ${e.message}`);
+      SyRepo.writeJSON(status, { state: 'error', msg: e.message, at: Date.now() });
+    }
+  }
+
+  /** The init flow as ONE shell script (so cd / export persist), run inside the clone. */
+  static writeScript(inst, flow, resolve) {
+    const dir = SyRepo.cloneDir(inst._id);
+    const q = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+    const steps = SyRepo.lines(flow);
+    const body = ['#!/usr/bin/env bash', `cd ${q(dir)} || exit 1`, '__c=0'];
+    steps.forEach((cmd, i) => {
+      // Same resolution as the command flow: SyAPP funcs boot through SyAPP.js.
+      const r = resolve({ command: cmd }, dir, { cwd: dir });
+      body.push(
+        `printf '%s\\n' ${q(`[flow ${i + 1}/${steps.length}] ${cmd}`)}`,
+        r ? [process.execPath, SYAPP_JS, r.file, ...r.args].map(q).join(' ') : cmd,
+        '__c=$?',
+        `[ "$__c" -eq 0 ] || echo "[flow step ${i + 1} exited: code $__c]"`
+      );
+    });
+    body.push('echo "[flow complete]"', 'exit $__c');
+    fs.mkdirSync(SyRepo.DIR, { recursive: true });
+    fs.writeFileSync(SyRepo.scriptPath(inst._id), body.join('\n') + '\n', { mode: 0o700 });
   }
 
   static async purge(instanceId) {
+    try {
+      SyRepo.stopClone(instanceId);
+      fs.rmSync(path.join(SyRepo.REPOS, String(instanceId)), { recursive: true, force: true });
+      for (const ext of ['repo.json', 'clone.json', 'clone.cjs', 'init.sh', 'form.log']) {
+        fs.rmSync(SyRepo.file(instanceId, ext), { force: true });
+      }
+    } catch (_) { /* ignore */ }
     try {
       const docs = await SyRepos.Model.find({ InstanceId: String(instanceId) });
       for (const d of docs || []) await SyRepos.Model.delete(d._id);
@@ -491,6 +721,9 @@ class SyRepo {
   /** Directory of the picked file, or where the command / flow runs. */
   static dirFor(inst) {
     if (!inst || !inst.ProcessSource) return null;
+    if (inst.ProcessType === 'repo') {
+      return SyRepo.cloneState(inst._id).state === 'ready' ? SyRepo.cloneDir(inst._id) : null;
+    }
     if (inst.ProcessType === 'file') return path.dirname(path.resolve(inst.ProcessSource));
     if (inst.ProcessType === 'command' || inst.ProcessType === 'flow') return inst.ProcessWorkdir || process.cwd();
     return null;
@@ -648,6 +881,7 @@ class Sy extends SyAPP.Func() {
         const wrapCd = (dir, cmd) => (dir ? `cd ${JSON.stringify(dir)} && ${cmd}` : cmd);
         const flowSteps = (text) => String(text || '').split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('#'));
         const effectiveSource = (inst) => {
+          if (inst.ProcessType === 'repo') return `bash ${JSON.stringify(SyRepo.scriptPath(inst._id))}`;
           if (inst.ProcessType === 'command') return wrapCd(inst.ProcessWorkdir, String(inst.ProcessSource || '').trim());
           if (inst.ProcessType === 'flow') return flowSteps(inst.ProcessSource).map(s => wrapCd(inst.ProcessWorkdir, s)).join('\n');
           return inst.ProcessSource || '';
@@ -666,6 +900,7 @@ class Sy extends SyAPP.Func() {
 
         // Kill + forget everything, including the widget state.
         const resetRun = async (inst) => {
+          SyRepo.stopClone(inst._id);
           haltRun(inst);
           this.Storages.Delete(uid, embKeyOf(inst));
         };
@@ -741,6 +976,9 @@ class Sy extends SyAPP.Func() {
             return 'cleared';
           }
 
+          // The repo init script is generated; it never replaces the repo URL.
+          if (inst.ProcessType === 'repo') return null;
+
           let type = null;
           let source = null;
           // The CI supervisor command is not the user's source.
@@ -810,13 +1048,35 @@ class Sy extends SyAPP.Func() {
 
         // Gate + drive FullBG for one instance. Returns
         // 'off' | 'foreign' | 'up' | 'changed' | 'cleared'.
+        // Redraw once the background clone ends, so the init flow starts.
+        const watchClone = (instanceId) => {
+          const syapp = this._syappInstance;
+          if (!syapp || SyRepo._watch.has(instanceId)) return;
+          SyRepo._watch.add(instanceId);
+          const timer = setInterval(() => {
+            if (SyRepo.cloneState(instanceId).state === 'cloning') return;
+            const session = syapp.Sessions.get(syapp.MainSessionID);
+            if (session && (session.InAction || (syapp.HUD && syapp.HUD.isEditing))) return;
+            clearInterval(timer);
+            SyRepo._watch.delete(instanceId);
+            if (session && session.ActualPath === this.Name && session.ActualProps && session.ActualProps.page === 'manage') {
+              syapp.LoadScreen(this.Name, { props: { page: 'manage' }, resetSelection: false }).catch(() => {});
+            }
+          }, 700);
+          if (timer.unref) timer.unref();
+        };
+
         const renderRunWidget = async (inst, run) => {
+          if (inst.ProcessType === 'repo' && SyRepo.cloneState(inst._id).state !== 'ready') return 'clone';
           if (run.Enabled !== true) return 'off';
           if (!(await SyRun.acquire(inst._id))) return 'foreign';
 
           const build = this.Builds.get(uid);
           const mark = build.Buttons.length;
           const repo = await SyRepo.get(inst._id);
+          if (inst.ProcessType === 'repo') {
+            SyRepo.writeScript(inst, repo.Flow, (s, dir, c) => this._rlResolveFunc(s, dir, c));
+          }
           const git = repo.CI === true ? SyRepo.detect(SyRepo.dirFor(inst)) : null;
           const ciCommand = git
             ? SyRepo.prepare(inst, run, repo, git, (s, dir, c) => this._rlResolveFunc(s, dir, c))
@@ -1301,7 +1561,11 @@ class Sy extends SyAPP.Func() {
                   processView: getManageState().processView === 'menu' ? null : 'menu',
                   pendingDaemon: false, pendingAuto: false, pendingWorkdir: false
                 });
-              } else if (['link_file', 'link_code', 'link_command', 'link_flow'].includes(_pa)) {
+              } else if (_pa === 'repo_ci_toggle') {
+                const _key = `proc_repo_ci_${_id}`;
+                const _cur = this.Storages.Get(uid, _key) ?? (await SyRepo.get(_id)).CI === true;
+                this.Storages.Set(uid, _key, !_cur);
+              } else if (['link_file', 'link_code', 'link_command', 'link_flow', 'link_repo'].includes(_pa)) {
                 setManageState({ processView: _pa });
               } else if (_pa === 'toggle_pending_auto') {
                 setManageState({ pendingAuto: !getManageState().pendingAuto });
@@ -1315,6 +1579,7 @@ class Sy extends SyAPP.Func() {
                 setManageState({ processView: 'menu', pendingDaemon: false, pendingAuto: false });
               } else if (_pa === 'stop') {
                 haltRun(targetInstance);
+                SyRepo.stopClone(_id);
                 await SyRun.patch(_id, { Enabled: false });
                 await _offline();
                 await _refresh();
@@ -1323,6 +1588,10 @@ class Sy extends SyAPP.Func() {
                 haltRun(targetInstance);
                 await SyRun.patch(_id, { Enabled: true });
                 await SyInstances.Model.update(_id, { Running: true, Status: 'Online' });
+                if (targetInstance.ProcessType === 'repo'
+                  && !['ready', 'cloning'].includes(SyRepo.cloneState(_id).state)) {
+                  await SyRepo.startClone(targetInstance);
+                }
                 await _refresh();
               } else if (_pa === 'toggle_ci') {
                 const _c = await SyRepo.get(_id);
@@ -1538,6 +1807,7 @@ class Sy extends SyAPP.Func() {
                 this.Text(uid, this.TextColor.dim('Nothing linked yet — pick a source:'));
                 this.Buttons(uid, [_b('📄 File', 'link_file'), _b('📝 Code', 'link_code')]);
                 this.Buttons(uid, [_b('💻 Command', 'link_command'), _b('🔗 Flow', 'link_flow')]);
+                this.Buttons(uid, [_b('🐙 Repo', 'link_repo')]);
               } else {
                 const _run = await SyRun.get(_tid);
                 const _tags = [targetInstance.ProcessType];
@@ -1563,6 +1833,16 @@ class Sy extends SyAPP.Func() {
 
                 if (_st === 'cleared') {
                   this.Text(uid, this.TextColor.dim('Process unlinked from the widget.'));
+                } else if (_st === 'clone') {
+                  const _cl = SyRepo.cloneState(_tid);
+                  if (_cl.state === 'cloning') {
+                    watchClone(_tid);
+                    this.Text(uid, this.TextColor.yellow(`⏳ ${_cl.msg}`));
+                    this.Buttons(uid, [_b('⏹ Cancel clone', 'stop'), _b('↻ Refresh', 'refresh')]);
+                  } else {
+                    this.Text(uid, this.TextColor.red(`⚠ ${_cl.msg}`));
+                    this.Buttons(uid, [_b('↻ Retry clone', 'start'), _b('✏ Edit source', 'edit_source'), _b('⛓ Unlink', 'unlink')]);
+                  }
                 } else if (_st === 'foreign') {
                   this.Text(uid, this.TextColor.dim('Driven by another session.'));
                   this.Buttons(uid, [_b('⇄ Take over', 'takeover')]);
@@ -1658,6 +1938,47 @@ class Sy extends SyAPP.Func() {
                   : '# one command per line\n# echo "step one"\n# node app.js\n'
               });
               _startOptions('commit_flow');
+            } else if (_pv === 'link_repo' && targetInstance) {
+              const _repo = await SyRepo.get(_tid);
+              const _ciOn = this.Storages.Get(uid, `proc_repo_ci_${_tid}`) ?? _repo.CI === true;
+              this.Text(uid, this.TextColor.dim('GitHub repository (URL or owner/repo). Press Enter to confirm each field.'));
+              this.Field(uid, `proc_repo_url_${_tid}`, {
+                label: 'Repo',
+                initialValue: targetInstance.ProcessType === 'repo' ? (targetInstance.ProcessSource || '') : '',
+                maxWidth: 80
+              });
+              this.Field(uid, `proc_repo_token_${_tid}`, {
+                label: 'Fine-grained token (private only)', initialValue: _repo.Token || '', maxWidth: 80
+              });
+              this.Field(uid, `proc_repo_branch_${_tid}`, {
+                label: 'Branch (empty = default)', initialValue: _repo.Branch || '', maxWidth: 40
+              });
+              this.Text(uid, this.TextColor.dim('Init flow, run inside the clone, one command per line:'));
+              await this.TextEditor(uid, `proc_repo_flow_${_tid}`, {
+                label: 'Init Flow',
+                title: `Init flow: ${targetInstance.Name}`,
+                initialValue: _repo.Flow || '# npm install\n# node app.js\n'
+              });
+              this.Button(uid, _b(_ciOn ? this.TextColor.green('⟳ CI: ON') : '⟳ CI: OFF', 'repo_ci_toggle'));
+              if (_ciOn) {
+                this.Field(uid, `proc_repo_int_${_tid}`, {
+                  label: 'Check every (seconds)', initialValue: String(_repo.Interval || '5'), maxWidth: 6
+                });
+                await this.TextEditor(uid, `proc_repo_hook_${_tid}`, {
+                  label: 'Down/Up Flow',
+                  title: `CI hook: ${targetInstance.Name}`,
+                  initialValue: _repo.Hook || '# npm install\n# npm run build\n'
+                });
+              }
+              // What the button will actually submit.
+              const _vUrl = String(this.Storages.Get(uid, `field_proc_repo_url_${_tid}`) || '').trim();
+              const _vFlow = this.Storages.Get(uid, `texteditor_proc_repo_flow_${_tid}`);
+              this.Button(uid, {
+                name: this.TextColor.dim(`Ready to send: repo ${_vUrl ? '✓' : '✗ empty'} · ${SyRepo.lines(_vFlow).length} command(s)`)
+              });
+              _startOptions('commit_repo');
+              const _err = this.Storages.Get(uid, `repo_form_${_tid}`);
+              if (_err) this.Button(uid, { name: this.TextColor.red(`⚠ ${_err}`) });
             } else if (_pv === 'ci' && targetInstance) {
               const _repo = await SyRepo.get(_tid);
               this.Field(uid, `proc_ci_int_${_tid}`, {
