@@ -334,12 +334,20 @@ function syCiRunner() {
   let run = 0;
   let lastNote = '';
 
+  // Never leak the token into the status file or the console.
+  const hide = (text) => {
+    let s = String(text || '');
+    if (cfg.token) s = s.split(cfg.token).join('***');
+    return s.replace(/x-access-token:[^@\s]*@/g, 'x-access-token:***@');
+  };
+
   // level: 'ok' (green) or 'error' (red). The file is refreshed on every check.
   const note = (level, msg) => {
-    try { fs.writeFileSync(cfg.status, JSON.stringify({ level: level, msg: msg, at: Date.now() })); } catch (e) {}
-    if (msg === lastNote) return;
-    lastNote = msg;
-    console.log('[CI] ' + msg);
+    const safe = hide(msg);
+    try { fs.writeFileSync(cfg.status, JSON.stringify({ level: level, msg: safe, at: Date.now() })); } catch (e) {}
+    if (safe === lastNote) return;
+    lastNote = safe;
+    console.log('[CI] ' + safe);
   };
 
   const env = Object.assign({}, process.env, { GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' });
@@ -349,6 +357,22 @@ function syCiRunner() {
       resolve({ ok: !err, out: String(out).trim(), err: String(errOut || (err && err.message) || '').trim() });
     });
   });
+
+  // Private repos: put the token on origin so `git pull` can authenticate.
+  const applyToken = () => {
+    if (!cfg.token) return;
+    try {
+      const origin = execFileSync('git', ['-C', cfg.repo, 'remote', 'get-url', 'origin'], {
+        encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore']
+      }).trim();
+      const m = /^(?:(?:https?|ssh):\/\/(?:[^@\/]+@)?github\.com\/|git@github\.com:)([^\/\s]+)\/([^\/\s]+?)(?:\.git)?\/?$/i.exec(origin);
+      if (!m) return;
+      const next = 'https://x-access-token:' + cfg.token + '@github.com/' + m[1] + '/' + m[2] + '.git';
+      if (next !== origin) {
+        execFileSync('git', ['-C', cfg.repo, 'remote', 'set-url', 'origin', next], { timeout: 3000, stdio: 'ignore' });
+      }
+    } catch (e) {}
+  };
 
   // Resolved on every check, so a manual branch switch is respected.
   const pullArgs = async () => {
@@ -440,6 +464,7 @@ function syCiRunner() {
     process.on(s, () => { run++; down().then(() => process.exit(0)); });
   }
 
+  applyToken();
   git(['rev-parse', 'HEAD']).then((r) => {
     started = r.out;
     up();
@@ -797,6 +822,7 @@ class SyRepo {
       hookDir: SyRepo.dirFor(inst),
       steps,
       hook: SyRepo.lines(repo.Hook),
+      token: repo.Token || '',
       interval: Math.max(1, parseInt(repo.Interval, 10) || 5),
       autoRestart: run.AutoRestart === true,
       status: SyRepo.statusFile(inst._id)
@@ -1606,12 +1632,15 @@ class Sy extends SyAPP.Func() {
                 const _old = await SyRepo.get(_id);
                 const _int = this.Storages.Get(uid, `field_proc_ci_int_${_id}`);
                 const _hook = this.Storages.Get(uid, `texteditor_proc_ci_hook_${_id}`);
+                const _token = this.Storages.Get(uid, `field_proc_ci_token_${_id}`);
                 await SyRepo.save(_id, {
                   Interval: String(Math.max(1, parseInt(_int ?? _old.Interval, 10) || 5)),
-                  Hook: String(_hook ?? _old.Hook ?? '')
+                  Hook: String(_hook ?? _old.Hook ?? ''),
+                  Token: String(_token ?? _old.Token ?? '')
                 });
                 this.Storages.Delete(uid, `field_proc_ci_int_${_id}`);
                 this.Storages.Delete(uid, `texteditor_proc_ci_hook_${_id}`);
+                this.Storages.Delete(uid, `field_proc_ci_token_${_id}`);
                 if (_old.CI) await resetRun(targetInstance);
                 setManageState({ processView: 'menu' });
               } else if (_pa === 'takeover') {
@@ -2010,6 +2039,11 @@ class Sy extends SyAPP.Func() {
               if (_err) this.Button(uid, { name: this.TextColor.red(`⚠ ${_err}`) });
             } else if (_pv === 'ci' && targetInstance) {
               const _repo = await SyRepo.get(_tid);
+              this.Field(uid, `proc_ci_token_${_tid}`, {
+                label: 'Token (private repos)',
+                initialValue: _repo.Token || '',
+                maxWidth: 80
+              });
               this.Field(uid, `proc_ci_int_${_tid}`, {
                 label: 'Check every (seconds)',
                 initialValue: String(_repo.Interval || '5'),
