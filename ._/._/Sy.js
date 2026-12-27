@@ -333,6 +333,9 @@ function syCiRunner() {
   let started = '';
   let run = 0;
   let lastNote = '';
+  // Upper bound for a single hook command, so a hook that never exits
+  // cannot freeze the check loop (and the status file) forever.
+  const HOOK_TIMEOUT = 10 * 60 * 1000;
 
   // Never leak the token into the status file or the console.
   const hide = (text) => {
@@ -405,13 +408,31 @@ function syCiRunner() {
     return await git(['merge', '--ff-only', ref.remoteRef]);
   };
 
-  const exec = (step, cwd) => new Promise((resolve) => {
+  const exec = (step, cwd, timeoutMs) => new Promise((resolve) => {
     const opts = { cwd: cwd, stdio: 'inherit' };
-    child = step.argv
+    const proc = step.argv
       ? spawn(process.execPath, step.argv, opts)
       : spawn(step.cmd, Object.assign({ shell: true }, opts));
-    child.on('error', (e) => { note('error', e.message); resolve(1); });
-    child.on('exit', (code) => resolve(code === null ? 1 : code));
+    child = proc;
+    let settled = false;
+    let timer = null;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      resolve(code);
+    };
+    // An optional timeout keeps a hook (or any step) that never exits from
+    // stalling the check loop forever.
+    if (timeoutMs) {
+      timer = setTimeout(() => {
+        console.log('[CI] command timed out after ' + Math.round(timeoutMs / 1000) + 's, killing it');
+        try { if (proc.pid) signal(tree(proc.pid), 'SIGKILL'); } catch (e) {}
+        finish(124);
+      }, timeoutMs);
+    }
+    proc.on('error', (e) => { note('error', e.message); finish(1); });
+    proc.on('exit', (code) => finish(code === null ? 1 : code));
   });
 
   const tree = (pid) => {
@@ -440,7 +461,7 @@ function syCiRunner() {
     }
     if (mine !== run) return;
     console.log('[CI] process exited (' + code + ')');
-    if (cfg.autoRestart && code !== 0) setTimeout(() => { if (mine === run) up(); }, 2000);
+    if (cfg.autoRestart && code !== 0) setTimeout(() => { if (mine === run) up().catch(() => {}); }, 2000);
   };
 
   const check = async () => {
@@ -458,12 +479,12 @@ function syCiRunner() {
       await down();
       for (const cmd of cfg.hook) {
         console.log('[CI] hook: ' + cmd);
-        const code = await exec({ cmd: cmd }, cfg.hookDir);
+        const code = await exec({ cmd: cmd }, cfg.hookDir, HOOK_TIMEOUT);
         if (code !== 0) { note('error', 'Hook failed (' + code + '): ' + cmd); break; }
       }
       const after = (await git(['rev-parse', 'HEAD'])).out;
       if (after) started = after;
-      up();
+      up().catch((e) => note('error', 'Restart failed: ' + ((e && e.message) || e)));
     } else if (res.ok) {
       note('ok', '✓ Nothing new · ' + short + (ref ? '' : ' (no pull source, watching local commits)'));
     } else if (/couldn't find remote ref/i.test(res.err) || /no such remote ref/i.test(res.err)) {
@@ -474,15 +495,38 @@ function syCiRunner() {
     }
   };
 
-  // The next check is always scheduled, even if this one throws.
+  // The next check is scheduled BEFORE this one runs, so a check that
+  // throws — or one that hangs (git, a hook, a child that never dies) —
+  // can never stop the loop and leave the status file (and its "checked"
+  // time) frozen. A watchdog releases the busy flag if a check overruns,
+  // so the loop keeps running even when the previous check never settles.
+  const CHECK_TIMEOUT = 15 * 60 * 1000;
+  let busy = false;
+  let watchdog = null;
+
   const tick = async () => {
+    setTimeout(tick, cfg.interval * 1000);
+    if (busy) return;
+    busy = true;
+    watchdog = setTimeout(() => {
+      if (!busy) return;
+      busy = false;
+      note('error', 'Check timed out — retrying');
+    }, CHECK_TIMEOUT);
+    if (watchdog.unref) watchdog.unref();
     try { await check(); }
-    catch (e) { note('error', 'Check failed: ' + e.message); }
-    finally { setTimeout(tick, cfg.interval * 1000); }
+    catch (e) { note('error', 'Check failed: ' + ((e && e.message) || e)); }
+    finally {
+      busy = false;
+      if (watchdog) { clearTimeout(watchdog); watchdog = null; }
+    }
   };
 
   // A closed terminal pipe must not stop the loop.
   process.stdout.on('error', () => {});
+  // An unexpected error must never kill the loop either.
+  process.on('uncaughtException', (e) => note('error', 'Runner error: ' + ((e && e.message) || e)));
+  process.on('unhandledRejection', (e) => note('error', 'Runner error: ' + ((e && e.message) || e)));
   // Ctrl+C reaches the child by itself; the supervisor must survive it.
   process.on('SIGINT', () => {});
   for (const s of ['SIGTERM', 'SIGHUP']) {
@@ -492,7 +536,10 @@ function syCiRunner() {
   applyToken();
   git(['rev-parse', 'HEAD']).then((r) => {
     started = r.out;
-    up();
+    up().catch((e) => note('error', 'Start failed: ' + ((e && e.message) || e)));
+    tick();
+  }).catch((e) => {
+    note('error', 'Start failed: ' + ((e && e.message) || e));
     tick();
   });
 }
@@ -1123,6 +1170,32 @@ class Sy extends SyAPP.Func() {
               syapp.LoadScreen(this.Name, { props: { page: 'manage' }, resetSelection: false }).catch(() => {});
             }
           }, 700);
+          if (timer.unref) timer.unref();
+        };
+
+        // Redraw the process view whenever the CI status file changes, so
+        // the "checked" time keeps updating while the view stays open.
+        const watchCi = (instanceId) => {
+          const syapp = this._syappInstance;
+          const key = `ci_${instanceId}`;
+          if (!syapp || SyRepo._watch.has(key)) return;
+          SyRepo._watch.add(key);
+          let last = (SyRepo.status(instanceId) || {}).at || 0;
+          const timer = setInterval(() => {
+            const session = syapp.Sessions.get(syapp.MainSessionID);
+            const here = session && session.ActualPath === this.Name
+              && (!session.ActualProps || session.ActualProps.page === 'manage');
+            if (!here) {
+              clearInterval(timer);
+              SyRepo._watch.delete(key);
+              return;
+            }
+            const at = (SyRepo.status(instanceId) || {}).at || 0;
+            if (at === last) return;
+            if (session.InAction || (syapp.HUD && syapp.HUD.isEditing)) return;
+            last = at;
+            syapp.LoadScreen(this.Name, { props: { page: 'manage' }, resetSelection: false }).catch(() => {});
+          }, 1000);
           if (timer.unref) timer.unref();
         };
 
@@ -1981,6 +2054,7 @@ class Sy extends SyAPP.Func() {
                     this.Text(uid, this.TextColor.dim(`⎇ ${_git.branch || '(detached HEAD)'}  ·  ${_git.root}`));
                     if (_repo.CI) {
                       const _s = SyRepo.status(_tid);
+                      watchCi(_tid);
                       const _color = _s && _s.level === 'ok' ? 'green' : _s && _s.level === 'error' ? 'red' : 'dim';
                       this.Text(uid, this.TextColor[_color](
                         `CI every ${_repo.Interval}s  ·  ${_s ? `${_s.msg}  ·  checked ${new Date(_s.at).toLocaleTimeString()}` : 'waiting for the first check'}`
