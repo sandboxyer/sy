@@ -333,9 +333,41 @@ function syCiRunner() {
   let started = '';
   let run = 0;
   let lastNote = '';
-  // Upper bound for a single hook command, so a hook that never exits
-  // cannot freeze the check loop (and the status file) forever.
-  const HOOK_TIMEOUT = 10 * 60 * 1000;
+  // A hook is never killed by time. This only logs a warning; a new commit
+  // is what replaces a hook that never exits.
+  const HOOK_WARN = 10 * 60 * 1000;
+  let deploying = null;
+
+  // Persistent history of every flow execution (date and time, runner pid).
+  const record = (msg) => {
+    try {
+      fs.appendFileSync(cfg.runLog, new Date().toLocaleString('sv-SE') + ' [' + cfg.id + '] CI pid=' + process.pid + ' ' + hide(msg) + '\n', { mode: 0o600 });
+    } catch (e) {}
+  };
+
+  // Only ONE runner per instance: a leftover one (still alive after a
+  // restart) would run the same flow a second time.
+  const isRunner = (pid) => {
+    try {
+      const cmd = execFileSync('ps', ['-ww', '-o', 'args=', '-p', String(pid)], { encoding: 'utf8' });
+      return cmd.includes(process.argv[2]);
+    } catch (e) {
+      try { return fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').includes(process.argv[2]); } catch (err) { return false; }
+    }
+  };
+  const takeOver = async () => {
+    let old = 0;
+    try { old = Number(fs.readFileSync(cfg.lock, 'utf8')) || 0; } catch (e) {}
+    fs.writeFileSync(cfg.lock, String(process.pid));
+    if (!old || old === process.pid || !isRunner(old)) return;
+    record('stopping the previous runner pid=' + old);
+    try { process.kill(old, 'SIGTERM'); } catch (e) {}
+    for (let i = 0; i < 50 && isRunner(old); i++) await new Promise((r) => setTimeout(r, 100));
+    if (isRunner(old)) signal(tree(old), 'SIGKILL');
+  };
+  const owns = () => {
+    try { return Number(fs.readFileSync(cfg.lock, 'utf8')) === process.pid; } catch (e) { return true; }
+  };
 
   // Never leak the token into the status file or the console.
   const hide = (text) => {
@@ -452,39 +484,62 @@ function syCiRunner() {
     signal(pids, 'SIGKILL');
   };
 
-  const up = async () => {
+  const up = async (reason) => {
     const mine = ++run;
     let code = 0;
+    record('flow start (' + reason + ') at ' + started.slice(0, 7));
     for (const step of cfg.steps) {
       if (mine !== run) return;
       code = await exec(step, cfg.cwd);
     }
     if (mine !== run) return;
+    record('flow exit code ' + code);
     console.log('[CI] process exited (' + code + ')');
-    if (cfg.autoRestart && code !== 0) setTimeout(() => { if (mine === run) up().catch(() => {}); }, 2000);
+    if (cfg.autoRestart && code !== 0) setTimeout(() => { if (mine === run) up('auto-restart').catch(() => {}); }, 2000);
+  };
+
+  // Hook + up run OUTSIDE the check loop, so checking never stops. "mine"
+  // cancels this deploy when a newer one takes its place.
+  const deploy = async (mine) => {
+    for (const cmd of cfg.hook) {
+      if (mine !== run) return;
+      console.log('[CI] hook: ' + cmd);
+      record('hook start: ' + cmd);
+      const warn = setTimeout(() => record('hook still running after 10 min (not killed): ' + cmd), HOOK_WARN);
+      const code = await exec({ cmd: cmd }, cfg.hookDir);
+      clearTimeout(warn);
+      if (mine !== run) return;
+      record('hook exit code ' + code + ': ' + cmd);
+      if (code !== 0) { note('error', 'Hook failed (' + code + '): ' + cmd); break; }
+    }
+    const after = (await git(['rev-parse', 'HEAD'])).out;
+    if (mine !== run) return;
+    if (after) started = after;
+    deploying = null;
+    await up('update');
   };
 
   const check = async () => {
+    // A newer runner replaced this one: stop, never run the flow twice.
+    if (!owns()) { run++; await down(); process.exit(0); }
     applyToken();
     const ref = await pullRef();
     const res = ref ? await pull(ref) : { ok: true, err: '' };
     const head = (await git(['rev-parse', 'HEAD'])).out;
     const short = head.slice(0, 7);
-    if (head && head !== started) {
+    const remoteHead = ref ? (await git(['rev-parse', ref.remoteRef])).out : '';
+    // While a hook runs, only a NEW remote commit replaces it (a hook that
+    // moves HEAD by itself must not restart the deploy in a loop).
+    if (head && head !== started && !(deploying !== null && remoteHead === deploying)) {
       // Snapshot the HEAD we are about to act on before tearing anything down.
       // It is read again after the hooks, because they can move HEAD.
       started = head;
       note('ok', 'Updated to ' + short + ', restarting');
-      run++;
+      record('update detected ' + short);
+      const mine = ++run;
+      deploying = remoteHead;
       await down();
-      for (const cmd of cfg.hook) {
-        console.log('[CI] hook: ' + cmd);
-        const code = await exec({ cmd: cmd }, cfg.hookDir, HOOK_TIMEOUT);
-        if (code !== 0) { note('error', 'Hook failed (' + code + '): ' + cmd); break; }
-      }
-      const after = (await git(['rev-parse', 'HEAD'])).out;
-      if (after) started = after;
-      up().catch((e) => note('error', 'Restart failed: ' + ((e && e.message) || e)));
+      deploy(mine).catch((e) => { deploying = null; note('error', 'Restart failed: ' + ((e && e.message) || e)); });
     } else if (res.ok) {
       note('ok', '✓ Nothing new · ' + short + (ref ? '' : ' (no pull source, watching local commits)'));
     } else if (/couldn't find remote ref/i.test(res.err) || /no such remote ref/i.test(res.err)) {
@@ -534,9 +589,9 @@ function syCiRunner() {
   }
 
   applyToken();
-  git(['rev-parse', 'HEAD']).then((r) => {
+  takeOver().catch(() => {}).then(() => git(['rev-parse', 'HEAD'])).then((r) => {
     started = r.out;
-    up().catch((e) => note('error', 'Start failed: ' + ((e && e.message) || e)));
+    up('runner start').catch((e) => note('error', 'Start failed: ' + ((e && e.message) || e)));
     tick();
   }).catch((e) => {
     note('error', 'Start failed: ' + ((e && e.message) || e));
@@ -628,6 +683,38 @@ class SyRepo {
     const tmp = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
     fs.renameSync(tmp, file);
+  }
+
+  static RUNS = path.join(os.homedir(), '.syapp', 'ci', 'runs.log');
+
+  /** One line, with local date and time, in the execution history. */
+  static record(instanceId, msg) {
+    try {
+      fs.mkdirSync(SyRepo.DIR, { recursive: true });
+      fs.appendFileSync(SyRepo.RUNS, `${new Date().toLocaleString('sv-SE')} [${instanceId}] ${msg}\n`, { mode: 0o600 });
+    } catch (_) { /* logging must never break the app */ }
+  }
+
+  /** Last history lines of one instance. */
+  static history(instanceId, count = 8) {
+    try {
+      return fs.readFileSync(SyRepo.RUNS, 'utf8').split('\n')
+        .filter(l => l.includes(`[${instanceId}]`)).slice(-count);
+    } catch (_) { return []; }
+  }
+
+  /** Stop a CI runner that survived the kill of its parent process. */
+  static stopRunner(instanceId) {
+    const lock = SyRepo.file(instanceId, 'runner.pid');
+    try {
+      const pid = Number(fs.readFileSync(lock, 'utf8')) || 0;
+      const cmd = execFileSync('ps', ['-ww', '-o', 'args=', '-p', String(pid)], {
+        encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore']
+      });
+      // Checked against the spec path, so a recycled pid is never killed.
+      if (cmd.includes(SyRepo.file(instanceId, 'json'))) process.kill(pid, 'SIGTERM');
+    } catch (_) { /* not running */ }
+    try { fs.unlinkSync(lock); } catch (_) { /* ignore */ }
   }
 
   static log(instanceId, msg) {
@@ -801,6 +888,7 @@ class SyRepo {
   static async purge(instanceId) {
     try {
       SyRepo.stopClone(instanceId);
+      SyRepo.stopRunner(instanceId);
       fs.rmSync(path.join(SyRepo.REPOS, String(instanceId)), { recursive: true, force: true });
       for (const ext of ['repo.json', 'clone.json', 'clone.cjs', 'init.sh', 'form.log']) {
         fs.rmSync(SyRepo.file(instanceId, ext), { force: true });
@@ -906,7 +994,10 @@ class SyRepo {
       managed: inst.ProcessType === 'repo',
       interval: Math.max(1, parseInt(repo.Interval, 10) || 5),
       autoRestart: run.AutoRestart === true,
-      status: SyRepo.statusFile(inst._id)
+      status: SyRepo.statusFile(inst._id),
+      id: String(inst._id),
+      lock: SyRepo.file(inst._id, 'runner.pid'),
+      runLog: SyRepo.RUNS
     }, null, 2));
     return [process.execPath, runner, spec].map(s => JSON.stringify(s)).join(' ');
   }
@@ -997,9 +1088,16 @@ class Sy extends SyAPP.Func() {
         // Kill the process and clear its FullBG traces (widget state is kept).
         const haltRun = (inst) => {
           SyLink.killForInstance(inst);
+          SyRepo.stopRunner(inst._id);
           SyRun.purgeFiles(this.Name, inst);
           const st = this.Storages.Get(uid, embKeyOf(inst));
           if (st && typeof st === 'object') {
+            // Command based widgets are rebuilt from the DB, so a restart
+            // never reuses the old ReadLine wrapper.
+            if (['command', 'flow', 'repo'].includes(inst.ProcessType) || SyRepo.isRunner(st)) {
+              this.Storages.Delete(uid, embKeyOf(inst));
+              return;
+            }
             st.bgProcess = null;
             this.Storages.Set(uid, embKeyOf(inst), st);
           }
@@ -1156,6 +1254,20 @@ class Sy extends SyAPP.Func() {
         // Gate + drive FullBG for one instance. Returns
         // 'off' | 'foreign' | 'up' | 'changed' | 'cleared'.
         // Redraw once the background clone ends, so the init flow starts.
+        // While "Enter" / "Enter Func" streams a process, the terminal belongs
+        // to that stream: redrawing this app would pile screens on top of it.
+        const trackStream = (syapp) => {
+          if (!syapp || syapp._syStreamTracked || typeof syapp._runRemoteSession !== 'function') return;
+          syapp._syStreamTracked = true;
+          const original = syapp._runRemoteSession;
+          syapp._runRemoteSession = async (...args) => {
+            syapp._syStreaming = (syapp._syStreaming || 0) + 1;
+            try { return await original(...args); }
+            finally { syapp._syStreaming--; }
+          };
+        };
+        trackStream(this._syappInstance);
+
         const watchClone = (instanceId) => {
           const syapp = this._syappInstance;
           if (!syapp || SyRepo._watch.has(instanceId)) return;
@@ -1163,7 +1275,7 @@ class Sy extends SyAPP.Func() {
           const timer = setInterval(() => {
             if (SyRepo.cloneState(instanceId).state === 'cloning') return;
             const session = syapp.Sessions.get(syapp.MainSessionID);
-            if (session && (session.InAction || (syapp.HUD && syapp.HUD.isEditing))) return;
+            if (syapp._syStreaming || (session && (session.InAction || (syapp.HUD && syapp.HUD.isEditing)))) return;
             clearInterval(timer);
             SyRepo._watch.delete(instanceId);
             if (session && session.ActualPath === this.Name && session.ActualProps && session.ActualProps.page === 'manage') {
@@ -1192,7 +1304,7 @@ class Sy extends SyAPP.Func() {
             }
             const at = (SyRepo.status(instanceId) || {}).at || 0;
             if (at === last) return;
-            if (session.InAction || (syapp.HUD && syapp.HUD.isEditing)) return;
+            if (syapp._syStreaming || session.InAction || (syapp.HUD && syapp.HUD.isEditing)) return;
             last = at;
             syapp.LoadScreen(this.Name, { props: { page: 'manage' }, resetSelection: false }).catch(() => {});
           }, 1000);
@@ -1215,6 +1327,14 @@ class Sy extends SyAPP.Func() {
             ? SyRepo.prepare(inst, run, repo, git, (s, dir, c) => this._rlResolveFunc(s, dir, c))
             : null;
           await this.FullBG(uid, widgetConfig(inst, run, ciCommand));
+          // History: one line per NEW background process.
+          const bg = (this.Storages.Get(uid, embKeyOf(inst)) || {}).bgProcess;
+          if (bg && bg.pid) {
+            const mark2 = `process started pid=${bg.pid}`;
+            if (!SyRepo.history(inst._id, 200).some(l => l.endsWith(`${mark2} (${git ? 'CI' : 'normal'})`))) {
+              SyRepo.record(inst._id, `${mark2} (${git ? 'CI' : 'normal'})`);
+            }
+          }
           // Locked UI: FullBG keeps the process alive, but its own controls
           // are hidden — only the Enter button of the lock row remains.
           if (run.Locked === true) build.Buttons.splice(mark);
@@ -2066,6 +2186,15 @@ class Sy extends SyAPP.Func() {
                     }
                     _ciRow.push(_b('⚙ CI settings', 'ci_config'));
                     this.Buttons(uid, _ciRow);
+                  }
+
+                  // ---------- Execution history ----------
+                  const _hist = SyRepo.history(_tid);
+                  if (_hist.length) {
+                    this.Text(uid, this.TextColor.dim(`Last runs (${SyRepo.RUNS}):`));
+                    for (const _line of _hist) {
+                      this.Text(uid, this.TextColor.dim(_line.replace(`[${_tid}] `, '')));
+                    }
                   }
                 }
               }

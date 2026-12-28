@@ -26111,10 +26111,16 @@ function levenshteinDistance(str1, str2) {
             __existingState.saveMode === null;
 
           if (!__explicitlyCleared) {
-            const __stateNeedsSource = !__existingState ||
+            // A command / command-flow state has no filePath / code yet, but
+            // it DOES have a source. Overwriting it with the saved record (the
+            // ReadLine host code) would nest one ReadLine inside another.
+            const __hasCommandSource = !!__existingState &&
+              __existingState.source === 'command' &&
+              !!(__existingState.command || (Array.isArray(__existingState.commandFlow) && __existingState.commandFlow.length));
+            const __stateNeedsSource = !__hasCommandSource && (!__existingState ||
               typeof __existingState !== 'object' ||
               __existingState.source === 'none' ||
-              (!__existingState.filePath && !__existingState.code);
+              (!__existingState.filePath && !__existingState.code));
 
             if (__stateNeedsSource) {
               const __rehydrated = {
@@ -26470,6 +26476,7 @@ class ${cls} extends SyAPP.Func() {
         while (H.lines.length > t && H.lines.length > H.org) lineUp()
       }
       const writeText = (t) => {
+        H.home = false
         const p0 = H.partial
         const s0 = H.ps
         const sc = H.cur.repeat(t.length)
@@ -26506,7 +26513,10 @@ class ${cls} extends SyAPP.Func() {
           }
           else { H.partial = ''; H.ps = '' }
         } else if (f === 'J') {
-          if (m === 0) { H.partial = H.partial.slice(0, H.col); H.ps = H.ps.slice(0, H.col); H.below = []; H.bs = [] }
+          // Home + clear-down is how refreshing interfaces (console.clear,
+          // SyAPP menus) redraw: drop the old page so copies never stack up.
+          if (m === 0 && H.home) clearAll()
+          else if (m === 0) { H.partial = H.partial.slice(0, H.col); H.ps = H.ps.slice(0, H.col); H.below = []; H.bs = [] }
           else if (m === 1) {
             for (let k = H.org; k < H.lines.length; k++) { H.lines[k] = ''; H.ls[k] = '' }
             const e2 = Math.min(H.col + 1, H.partial.length)
@@ -26535,7 +26545,7 @@ class ${cls} extends SyAPP.Func() {
           H.partial = H.partial.slice(0, H.col) + ' '.repeat(cnt) + H.partial.slice(H.col + n)
           H.ps = H.ps.slice(0, H.col) + D.repeat(cnt) + H.ps.slice(H.col + n)
         }
-        else if (f === 'H' || f === 'f') { moveRow((a[0] > 0 ? a[0] : 1) - 1); H.col = Math.max(0, (a[1] > 0 ? a[1] : 1) - 1) }
+        else if (f === 'H' || f === 'f') { moveRow((a[0] > 0 ? a[0] : 1) - 1); H.col = Math.max(0, (a[1] > 0 ? a[1] : 1) - 1); H.home = !(a[0] > 1) && !(a[1] > 1) }
       }
       const feed = (input) => {
         const s = H.esc + String(input)
@@ -26678,8 +26688,30 @@ class ${cls} extends SyAPP.Func() {
           fs.renameSync(t, CFG.flowLogFile)
         } catch (_) {}
       }
+      const syncSize = () => {
+        if (!H.pty || !H.proc) return
+        const R = Math.max(5, (process.stdout.rows || 24) - 3)
+        const C = Math.max(20, (process.stdout.columns || 80) - 1)
+        const key = H.proc.pid + ':' + R + 'x' + C
+        if (H.size === key) return
+        const queue = [H.proc.pid]
+        while (queue.length) {
+          const pid = queue.shift()
+          let tty = ''
+          try { tty = fs.readlinkSync('/proc/' + pid + '/fd/0') } catch (_) {}
+          if (tty.indexOf('/dev/pts/') === 0) {
+            // stty changes the window size, which sends SIGWINCH to the app.
+            const r = spawnSync('stty', ['-F', tty, 'rows', String(R), 'cols', String(C)], { stdio: 'ignore', timeout: 2000 })
+            if (r.status === 0) { H.size = key; H.rows = R }
+            return
+          }
+          const kids = spawnSync('pgrep', ['-P', String(pid)], { encoding: 'utf8', timeout: 2000 })
+          for (const k of String(kids.stdout || '').split('\n')) { if (k) queue.push(Number(k)) }
+        }
+      }
       const start = () => {
         H.starts++
+        H.home = false
         H.below = []
         H.bs = []
         H.cur = D
@@ -26928,6 +26960,7 @@ class ${cls} extends SyAPP.Func() {
         }
         const render = (force) => {
           if (done) return
+          syncSize()
           syncMouse()
           const f = frame()
           const n = clientsN()
