@@ -92,7 +92,19 @@ class SyRun {
     const run = await SyRun.get(key);
     if (!run._id) return true;
     const until = Number(run.LeaseUntil) || 0;
-    if (!force && run.Owner && run.Owner !== SyRun.owner && until > now) return false;
+    if (!force && run.Owner && run.Owner !== SyRun.owner && until > now) {
+      // A lease whose owner process no longer exists is stale: after a
+      // Ctrl+C + relaunch the previous owner's lease used to block the new
+      // session for up to LEASE_MS, so the widget showed "driven by another
+      // session" instead of re-attaching to the still-running process.
+      // Take it over immediately when the recorded owner pid is gone.
+      const ownerPid = parseInt(String(run.Owner).split('-')[0], 10);
+      let ownerAlive = false;
+      if (ownerPid > 0 && ownerPid !== process.pid) {
+        try { process.kill(ownerPid, 0); ownerAlive = true; } catch (_) { ownerAlive = false; }
+      }
+      if (ownerAlive) return false;
+    }
 
     const next = now + SyRun.LEASE_MS;
     try {
@@ -108,6 +120,32 @@ class SyRun {
   static recordKey(funcName, widgetName) {
     const safe = String(widgetName).replace(/[^a-zA-Z0-9_\-]/g, '_');
     return createHash('sha1').update(`${funcName}::${safe}`).digest('hex').slice(0, 16);
+  }
+
+  /** Read the FullBG record of an instance (null when absent / corrupt). */
+  static record(funcName, instance) {
+    try {
+      const file = path.join(os.homedir(), '.syapp', 'fullbg', `${SyRun.recordKey(funcName, SyLink.nameFor(instance))}.json`);
+      if (!fs.existsSync(file)) return null;
+      const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+      return (j && typeof j === 'object' && j.pid) ? j : null;
+    } catch (_) { return null; }
+  }
+
+  /**
+   * True when the FullBG record of this instance still points at a LIVE
+   * process. Used to re-adopt a process that survived the app exit instead
+   * of offering "Start" (which would kill it and spawn a new one).
+   */
+  static liveRecord(funcName, instance) {
+    const rec = SyRun.record(funcName, instance);
+    if (!rec) return false;
+    try { process.kill(rec.pid, 0); return true; } catch (_) {}
+    try {
+      const p = SyLink._registry().find(x => (rec.id && x.id === rec.id) || x.pid === rec.pid);
+      if (p && SyLink.alive(p.id)) return true;
+    } catch (_) {}
+    return false;
   }
 
   /** Remove the FullBG record + respawn gate so the next start is clean. */
@@ -1313,7 +1351,17 @@ class Sy extends SyAPP.Func() {
 
         const renderRunWidget = async (inst, run) => {
           if (inst.ProcessType === 'repo' && SyRepo.cloneState(inst._id).state !== 'ready') return 'clone';
-          if (run.Enabled !== true) return 'off';
+          if (run.Enabled !== true) {
+            // A FullBG record that is still alive means the process survived
+            // the last exit. Adopt it (re-enable the run) instead of showing
+            // "Start", which would kill the live process and spawn a new one.
+            if (SyRun.liveRecord(this.Name, inst)) {
+              await SyRun.patch(inst._id, { Enabled: true });
+              run = { ...run, Enabled: true };
+            } else {
+              return 'off';
+            }
+          }
           if (!(await SyRun.acquire(inst._id))) return 'foreign';
 
           const build = this.Builds.get(uid);

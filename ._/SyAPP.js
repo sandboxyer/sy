@@ -25978,7 +25978,53 @@ function levenshteinDistance(str1, str2) {
         } catch (_) {}
         return false;
       };
+
+      // Locate the LIVE process that owns this record's port.
+      //
+      // The pid stored in the record can go stale while the process itself
+      // keeps running (e.g. a daemon unit restarted by systemd with a new
+      // MainPID, or a registry entry rewritten with a different pid). A
+      // stale pid made `isSavedAlive()` false, which sent FullBG down the
+      // RESPAWN path — killing and re-spawning a healthy process every time
+      // the Func was re-entered. Looking the process up again by PORT
+      // closes that hole: the found pid/id/name are adopted into `saved`,
+      // so the adoption / reuse logic that follows uses the live values.
+      const findLiveForSavedPort = () => {
+        const port = saved && saved.port;
+        if (!port) return null;
+        try {
+          for (const p of SyPM._loadRegistry()) {
+            if (!p || !p.pid || !SyPM._isPidAlive(p.pid)) continue;
+            const cmd = String((p.config && p.config.command) || '');
+            const byName = typeof p.name === 'string' && p.name.includes(`-${port}-`);
+            const byCmd = new RegExp(`--server\\s+${port}\\b`).test(cmd);
+            if (byName || byCmd) return { pid: p.pid, id: p.id || null, name: p.name || null, log: p.log || null };
+          }
+        } catch (_) {}
+        try {
+          const hits = SyPM._scanProcesses(new RegExp(`SyAPP\\.(?:m?js|cjs)\\b.*--server\\s+${port}\\b`));
+          const nodeHit = (hits || []).find(h => /^\S*node\S*\s/.test(String(h.cmd || ''))) || (hits || [])[0];
+          if (nodeHit && nodeHit.pid) return { pid: nodeHit.pid, id: null, name: null, log: null };
+        } catch (_) {}
+        return null;
+      };
+
       let savedAlive = isSavedAlive();
+      if (!savedAlive && saved && saved.pid) {
+        const live = findLiveForSavedPort();
+        if (live && live.pid) {
+          saved.pid = live.pid;
+          if (live.id) saved.id = live.id;
+          if (live.name) saved.name = live.name;
+          if (live.log) saved.log = live.log;
+          savedAlive = isSavedAlive();
+          if (savedAlive) {
+            // Persist the re-resolved pid so the next entry does not have
+            // to look it up again.
+            try { fs.writeFileSync(recordFile, JSON.stringify(saved, null, 2), 'utf8'); } catch (_) {}
+          }
+        }
+      }
 
       // Daemon-mode REACHABILITY check (robust lock/link):
       // a systemd/OpenRC daemon can be ActiveState=active while the node
@@ -26003,21 +26049,36 @@ function levenshteinDistance(str1, str2) {
             if (__proc && __proc.config && __proc.config.daemon) __isDaemonProc = true;
           } catch (_) {}
           if (__isDaemonProc) {
-            const __reachable = await new Promise((resolve) => {
-              let settled = false;
-              const done = (v) => { if (!settled) { settled = true; resolve(v); } };
-              try {
-                const __req = http.get(`http://127.0.0.1:${saved.port}/info`, { timeout: 1500 }, (res) => {
-                  try { res.resume(); } catch (_) {}
-                  done(res.statusCode === 200);
-                });
-                __req.on('error', () => done(false));
-                __req.on('timeout', () => { try { __req.destroy(); } catch (_) {} done(false); });
-              } catch (_) { done(false); }
-            });
+            // Probe up to 3 times before deciding the daemon is dead.
+            // A single 1.5 s miss used to hardKill a perfectly healthy
+            // process, which is exactly what made re-entering the Func
+            // restart the whole chain.
+            let __reachable = false;
+            for (let __try = 0; __try < 3 && !__reachable; __try++) {
+              if (__try > 0) await new Promise(r => setTimeout(r, 400));
+              __reachable = await new Promise((resolve) => {
+                let settled = false;
+                const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+                try {
+                  const __req = http.get(`http://127.0.0.1:${saved.port}/info`, { timeout: 1500 }, (res) => {
+                    try { res.resume(); } catch (_) {}
+                    done(res.statusCode === 200);
+                  });
+                  __req.on('error', () => done(false));
+                  __req.on('timeout', () => { try { __req.destroy(); } catch (_) {} done(false); });
+                } catch (_) { done(false); }
+              });
+            }
             if (!__reachable) {
-              try { SyPM.hardKill(saved.id, { lockId: false, lockName: false }); } catch (_) {}
-              savedAlive = false;
+              // Only tear the unit down when the recorded pid really is
+              // gone — a live pid whose HTTP simply did not answer must be
+              // left alone.
+              let __stillAlive = false;
+              try { __stillAlive = SyPM._isPidAlive(saved.pid); } catch (_) {}
+              if (!__stillAlive) {
+                try { SyPM.hardKill(saved.id, { lockId: false, lockName: false }); } catch (_) {}
+                savedAlive = false;
+              }
             }
           }
         }
@@ -45949,8 +46010,11 @@ function _embKillBackgroundProcess(bg) {
   // subsequent render is free to spawn a new child under a fresh port.
   if (bg.id) {
     try {
-      SyPM.hardKill(bg.id, { lockId: false, lockName: false });
-      return;
+      // Only skip the fallback below when hardKill actually located and
+      // tore down the registry entry. A stale id (record whose entry was
+      // rewritten or adopted under a different pid) used to make this
+      // return silently, leaving the process alive.
+      if (SyPM.hardKill(bg.id, { lockId: false, lockName: false })) return;
     } catch (_) {}
   }
 
