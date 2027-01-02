@@ -4450,6 +4450,9 @@ static async Restart() {
         SyPM._removeFromRegistry(p.id);
     }
 
+    // Also remove SYDB processes/services that the registry no longer tracks (e.g. after a reboot)
+    await this.#purgeSydbProcesses();
+
     this.#serverStarted = false;
     this.#serverStarting = false;
     this.#startPromise = null;
@@ -4553,7 +4556,7 @@ static async Start(forceNodeJS = false) {
 
     // Mark as starting and create a promise for this start attempt
     this.#serverStarting = true;
-    this.#startPromise = this.#startServer(forceNodeJS);
+    this.#startPromise = this.#startServerLocked(forceNodeJS);
     
     // Wait for the server to start
     return await this.#startPromise;
@@ -4576,6 +4579,8 @@ static async #startServer(forceNodeJS = false) {
             // Try C version first
             createCFileFromString(code, './test.c');
             let c_process = await SyPM.run(`${C_Code}
+                ${this.#singletonGuard()}
+                await __sydbSingletonLock();
                 console.log("Starting SYDB HTTP Server...");
                 console.log(await C.run('./test.c', {args : ['--server']}));
             `, {daemon : true,workingDir : process.cwd(),name : 'sydb_c'});
@@ -4587,9 +4592,12 @@ static async #startServer(forceNodeJS = false) {
                 console.log('SyDB C server failed to start, fallback to JS_SyDB...');
 
                 await SyPM.run(`${js_sydb_raw}
-                    console.log("Starting SYDB JS HTTP Server...");
-                    let db = new JS_SyDB();
-                    db.httpServerStart(8080);
+                    ${this.#singletonGuard()}
+                    __sydbSingletonLock().then(() => {
+                        console.log("Starting SYDB JS HTTP Server...");
+                        let db = new JS_SyDB();
+                        db.httpServerStart(8080);
+                    });
                 `, {daemon : true,workingDir : process.cwd(),name : 'sydb', uniqueNameLock : true});
 
                 await new Promise(resolve => setTimeout(resolve, 1000));
@@ -4608,9 +4616,12 @@ static async #startServer(forceNodeJS = false) {
             // Directly start NodeJS version
             console.log('Starting SYDB JS HTTP Server directly...');
             await SyPM.run(`${js_sydb_raw}
-                console.log("Starting SYDB JS HTTP Server...");
-                let db = new JS_SyDB();
-                db.httpServerStart(8080);
+                ${this.#singletonGuard()}
+                __sydbSingletonLock().then(() => {
+                    console.log("Starting SYDB JS HTTP Server...");
+                    let db = new JS_SyDB();
+                    db.httpServerStart(8080);
+                });
             `, {daemon : true,workingDir : process.cwd(),name : 'sydb', uniqueNameLock : true});
 
             await new Promise(resolve => setTimeout(resolve, 1000));
@@ -4627,6 +4638,231 @@ static async #startServer(forceNodeJS = false) {
         return false;
     }
 }
+
+   // ============================================================================
+   // SINGLE INSTANCE LOCK
+   // ============================================================================
+
+   /** @private - held by a client while it is starting the server */
+   static #launcherLockPort = 27811;
+
+   /** @private - held by the server process for its whole life */
+   static #instanceLockPort = 27812;
+
+   /**
+    * Code injected into the server script. Must work in both ESM and CommonJS
+    * @private
+    * @static
+    * @returns {string}
+    */
+   static #singletonGuard() {
+       return `
+       const __sydbSingletonLock = async () => {
+           const net = await import('net');
+           await new Promise((resolve) => {
+               const lock = net.createServer((socket) => socket.destroy());
+               lock.once('error', (error) => {
+                   console.error('SYDB instance lock unavailable (' + error.code + '), another SYDB process is running. Exiting.');
+                   process.exit(0);
+               });
+               lock.listen({ port: ${this.#instanceLockPort}, host: '127.0.0.1', exclusive: true }, () => {
+                   lock.unref();
+                   resolve();
+               });
+           });
+       };
+       `;
+   }
+
+   /**
+    * Try to take a lock; the OS releases it automatically if the process dies
+    * @private
+    * @static
+    * @async
+    * @param {number} port
+    * @returns {Promise<Object|null>} The lock server, or null if already held
+    */
+   static async #tryLock(port) {
+       const { createServer } = await import('net');
+       return await new Promise(resolve => {
+           const server = createServer(socket => socket.destroy());
+           server.once('error', () => resolve(null));
+           server.listen({ port, host: '127.0.0.1', exclusive: true }, () => resolve(server));
+       });
+   }
+
+   /** @private */
+   static async #isInstanceLockHeld() {
+       const lock = await this.#tryLock(this.#instanceLockPort);
+       if (!lock) return true;
+       await new Promise(resolve => lock.close(resolve));
+       return false;
+   }
+
+   /** @private - the server always listens on 8080 */
+   static async #waitForServer(timeout) {
+       const deadline = Date.now() + timeout;
+       do {
+           try {
+               const response = await fetch('http://localhost:8080/api/databases', {
+                   signal: AbortSignal.timeout(2000)
+               });
+               if (response.ok) return true;
+           } catch {
+               // Not ready yet
+           }
+           await new Promise(resolve => setTimeout(resolve, 500));
+       } while (Date.now() < deadline);
+       return false;
+   }
+
+   /** @private - every SYDB server process, tracked by SyPM or not */
+   static #findSydbPids() {
+       const pids = [];
+       try {
+           for (const entry of fs.readdirSync('/proc')) {
+               if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue;
+               try {
+                   const args = fs.readFileSync(`/proc/${entry}/cmdline`, 'utf-8').split('\0');
+                   if (/node/.test(args[0]) && args.slice(1).some(arg => /sypm_sydb(_c|_js)?_\d+\.m?js$/.test(arg))) {
+                       pids.push(Number(entry));
+                   }
+               } catch {
+                   // Process ended while reading
+               }
+           }
+       } catch {
+           // No /proc on this system
+       }
+       return pids;
+   }
+
+   /** @private - ids of every boot service that belongs to SYDB */
+   static #findSydbServiceIds() {
+       const ids = [];
+       for (const dir of ['/etc/systemd/system', '/etc/init.d']) {
+           try {
+               for (const file of fs.readdirSync(dir)) {
+                   const match = file.match(/^sypm-([a-z0-9]+)(\.service)?$/);
+                   if (!match) continue;
+                   const content = fs.readFileSync(path.join(dir, file), 'utf-8');
+                   if (/SyPM Managed Process: sydb(_c|_js)?"?$/m.test(content)) {
+                       ids.push(match[1]);
+                   }
+               }
+           } catch {
+               // Directory or file not readable
+           }
+       }
+       return ids;
+   }
+
+   /**
+    * Remove every old SYDB service, process and registry entry
+    * @private
+    * @static
+    * @async
+    */
+   static async #purgeSydbProcesses() {
+       const names = ['sydb', 'sydb_c', 'sydb_js'];
+       const entries = SyPM._loadRegistry().filter(p => names.includes(p.name));
+       const serviceIds = this.#findSydbServiceIds();
+
+       // Stop services first, otherwise Restart=always brings the process back
+       for (const id of serviceIds) {
+           const command = fs.existsSync(`/etc/systemd/system/sypm-${id}.service`)
+               ? `systemctl stop sypm-${id}.service`
+               : `rc-service sypm-${id} stop`;
+           try {
+               execSync(`sudo -n ${command} || ${command}`, { stdio: 'ignore' });
+           } catch {
+               // Not running or no permission
+           }
+       }
+
+       for (const pid of this.#findSydbPids()) {
+           SyPM._killProcessTree(pid);
+       }
+
+       for (const id of serviceIds) {
+           SyPM._disableDaemon(id);
+       }
+
+       for (const entry of entries) {
+           SyPM._removeFromRegistry(entry.id);
+           if (entry.tempFilePath) {
+               try {
+                   fs.unlinkSync(entry.tempFilePath);
+               } catch {
+                   // Already removed
+               }
+           }
+       }
+
+       // Give the OS a moment to release the instance lock
+       for (let i = 0; i < 20 && await this.#isInstanceLockHeld(); i++) {
+           await new Promise(resolve => setTimeout(resolve, 250));
+       }
+   }
+
+   /**
+    * Start the server while holding the system-wide launcher lock
+    * @private
+    * @static
+    * @async
+    * @param {boolean} forceNodeJS
+    * @returns {Promise<boolean>}
+    */
+   static async #startServerLocked(forceNodeJS = false) {
+       let launcherLock = null;
+       let started = false;
+       try {
+           const deadline = Date.now() + 90000;
+           while (!(launcherLock = await this.#tryLock(this.#launcherLockPort))) {
+               if (await this.#isServerActuallyRunning()) {
+                   started = true;
+                   break;
+               }
+               if (Date.now() > deadline) {
+                   throw new Error('Timed out waiting for another process that is starting SYDB');
+               }
+               await new Promise(resolve => setTimeout(resolve, 500));
+           }
+
+           if (!started) {
+               started = await this.#isServerActuallyRunning();
+           }
+
+           if (!started) {
+               // A server may be alive but still booting (e.g. right after a reboot)
+               const alive = await this.#isInstanceLockHeld() || this.#findSydbPids().length > 0;
+
+               if (alive && await this.#waitForServer(15000)) {
+                   // Healthy on 8080: never start a second one, even if baseUrl differs
+                   started = await this.#isServerActuallyRunning();
+                   if (!started) {
+                       console.error(`SYDB is already running on port 8080, not on ${this.#baseUrl}`);
+                   }
+               } else {
+                   await this.#purgeSydbProcesses();
+                   started = await this.#startServer(forceNodeJS);
+                   // Keep the launcher lock until the server answers
+                   if (started) await this.#waitForServer(15000);
+               }
+           }
+       } catch (error) {
+           console.error('Failed to start SYDB Server:', error.message);
+           started = false;
+       } finally {
+           if (launcherLock) {
+               await new Promise(resolve => launcherLock.close(resolve));
+           }
+           this.#serverStarted = started;
+           this.#serverStarting = false;
+           if (!started) this.#startPromise = null;
+       }
+       return started;
+   }
 
    /**
     * Stop the SYDB server
