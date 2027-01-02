@@ -8,6 +8,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { execSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 
 const GODADDY_API  = 'https://api.godaddy.com/v3/domains'
 const RECORD_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SRV', 'SOA', 'CAA']
@@ -32,6 +33,54 @@ const LE_INTERVAL_MS  = 12 * 60 * 60 * 1000
 const DM_GLOBAL_DIR   = path.join(os.homedir(), '.sypm', 'domainmanager')
 const DM_GLOBAL_FILE  = path.join(DM_GLOBAL_DIR, 'config.json')
 
+// ------------------------------------------------------------------
+// Wildcard subdomain registry. With a wildcard DNS record and wildcard
+// certificate in place, adding a subdomain is only a local write: one
+// small file per subdomain, sharded into 65,536 folders by hash, so
+// add / lookup / remove stay direct with millions of entries.
+// ------------------------------------------------------------------
+const SUBS_DIR      = path.join(DM_GLOBAL_DIR, 'subdomains')
+const SUB_LABEL_RE  = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/
+const SUB_DOMAIN_RE = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$/
+
+function subdomainFile(domain, label) {
+  if (!SUB_DOMAIN_RE.test(domain) || !SUB_LABEL_RE.test(label)) return null
+  const h = createHash('sha1').update(label).digest('hex')
+  return path.join(SUBS_DIR, domain, h.slice(0, 2), h.slice(2, 4), label + '.json')
+}
+
+// Returns { ok: true, record } or { ok: false, error }.
+function addSubdomain(domain, label, target = '') {
+  const d = String(domain || '').toLowerCase()
+  const l = String(label || '').trim().toLowerCase()
+  const file = subdomainFile(d, l)
+  if (!file) return { ok: false, error: 'invalid name (use a-z, 0-9 and "-", one level, max 63)' }
+  const record = { host: `${l}.${d}`, label: l, domain: d, target, createdAt: new Date().toISOString() }
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    // 'wx' fails if the file exists, so two users can never claim the same name
+    fs.writeFileSync(file, JSON.stringify(record), { encoding: 'utf8', flag: 'wx' })
+    return { ok: true, record }
+  } catch (e) {
+    return { ok: false, error: e.code === 'EEXIST' ? 'already taken' : e.message }
+  }
+}
+
+// Accepts a Host header ("shop.example.com:443"). Returns the record or null.
+function getSubdomain(host) {
+  const h = String(host || '').toLowerCase().replace(/:\d+$/, '').replace(/\.$/, '')
+  const dot = h.indexOf('.')
+  if (dot < 1) return null
+  const file = subdomainFile(h.slice(dot + 1), h.slice(0, dot))
+  if (!file) return null
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')) } catch (_) { return null }
+}
+
+function removeSubdomain(domain, label) {
+  const file = subdomainFile(String(domain || '').toLowerCase(), String(label || '').trim().toLowerCase())
+  if (!file) return false
+  try { fs.unlinkSync(file); return true } catch (_) { return false }
+}
 /**
  * Small promise wrapper around node:https so we don't depend on global fetch.
  * Returns { ok, status, data }.
@@ -445,6 +494,11 @@ class GoDaddyManager extends SyAPP.Func() {
     // installed via nvm/volta). process.execPath is always the truth.
     const nodeBin = this._leShellQuote(process.execPath)
     
+    // A wildcard gets its own lineage (_wildcard.<domain>) covering the apex
+    // and *.<domain>, so it never replaces the normal apex certificate.
+    const isWildcard = domain.startsWith('*.')
+    const base       = isWildcard ? domain.slice(2) : domain
+    const certName   = isWildcard ? '_wildcard.' + base : domain
     const cmd =
       'sudo -n ' + this._leShellQuote(certbot) + ' certonly' +
       ' --manual --preferred-challenges dns' +
@@ -453,11 +507,15 @@ class GoDaddyManager extends SyAPP.Func() {
       ' --disable-hook-validation' +
       ' --non-interactive --agree-tos --force-renewal' +
       ' -m ' + this._leShellQuote(email) +
-      ' -d ' + this._leShellQuote(domain)
+      (isWildcard
+        ? ' --cert-name ' + this._leShellQuote(certName) +
+          ' -d ' + this._leShellQuote(base) +
+          ' -d ' + this._leShellQuote(domain)
+        : ' -d ' + this._leShellQuote(domain))
 
     try {
       const out = execSync(cmd, { encoding: 'utf-8', timeout: 10 * 60 * 1000, stdio: 'pipe' })
-      return { ok: true, output: out, certPath: this._leCertPath(domain), keyPath: this._leKeyPath(domain) }
+      return { ok: true, output: out, certPath: this._leCertPath(certName), keyPath: this._leKeyPath(certName) }
     } catch (e) {
       const msg = ((e.stdout || '') + '\n' + (e.stderr || '') + '\n' + (e.message || '')).slice(0, 800)
       throw new Error('certbot failed: ' + msg)
@@ -621,6 +679,7 @@ class GoDaddyManager extends SyAPP.Func() {
     if (page === 'records')     return this._renderRecords(id)
     if (page === 'record-form') return this._renderRecordForm(id)
     if (page === 'certs')       return this._renderCerts(id)
+    if (page === 'wildcard')    return this._renderWildcard(id)
     return this._renderMain(id)
   }
 
@@ -851,6 +910,108 @@ class GoDaddyManager extends SyAPP.Func() {
       }
     }
 
+    // -- Wildcard page --
+    if (p.gd_wc_open !== undefined) {
+      this.Storages.Set(id, 'gd_domain', p.gd_wc_open)
+      delete p.gd_wc_open
+      this.Storages.Delete(id, 'field_gd_wc_name')
+      this.Storages.Delete(id, 'field_gd_wc_target')
+      this._go(id, 'wildcard')
+    }
+
+    // -- Wildcard: certificate + "*" A record (done once per domain) --
+    if (p.gd_wc_enable) {
+      const domain = p.gd_wc_enable
+      delete p.gd_wc_enable
+      const wild  = '*.' + domain
+      const curSt = this._leStatus(id, wild)
+      if (curSt && curSt.status === 'generating') {
+        this.Alert(id, `⏳ Already generating for ${wild}`, { duration: 2000 })
+      } else if (!this._leEmail(id)) {
+        this.Alert(id, '❌ Set the LE email first (open the Certs page)', { duration: 4000 })
+      } else {
+        this._setStatus(id, wild, { status: 'generating', startedAt: Date.now() })
+        const self = this
+        setImmediate(async () => {
+          try {
+            await self._leGenerateCert(id, wild)
+            let dnsMsg = null
+            try {
+              dnsMsg = await self._leSetupARecords(id, wild)
+            } catch (dnsErr) {
+              dnsMsg = 'DNS A records failed: ' + dnsErr.message
+            }
+            self.Storages.Delete(id, 'gd_records_cache_' + domain)
+            self._setStatus(id, wild, { status: 'ok', finishedAt: Date.now(), dns: dnsMsg })
+          } catch (e) {
+            self._setStatus(id, wild, { status: 'error', finishedAt: Date.now(), error: e.message })
+          }
+          setTimeout(() => {
+            try { self._syappInstance.LoadScreen(self.Name, {}).catch(() => {}) } catch (_) {}
+          }, 300)
+        })
+        this.Alert(id, `⏳ Generating certificate for ${wild}...`, { duration: 3000 })
+      }
+    }
+
+    // -- Wildcard: set only the DNS record (no new certificate) --
+    if (p.gd_wc_dns) {
+      const domain = p.gd_wc_dns
+      delete p.gd_wc_dns
+      try {
+        const msg = await this._leSetupARecords(id, '*.' + domain)
+        this.Storages.Delete(id, 'gd_records_cache_' + domain)
+        this.Alert(id, `✅ ${msg}`, { duration: 3000 })
+      } catch (e) {
+        this.Alert(id, `❌ ${e.message}`, { duration: 5000 })
+      }
+    }
+
+    if (p.gd_wc_delete) {
+      const domain = p.gd_wc_delete
+      delete p.gd_wc_delete
+      await this._leDeleteCert(id, '_wildcard.' + domain)
+      this.Storages.Delete(id, 'le_status_*.' + domain)
+      this.Alert(id, `🗑 Wildcard certificate removed for ${domain}`, { duration: 3000 })
+    }
+
+    // -- Wildcard: add / check / remove one subdomain (local only) --
+    if (p.gd_wc_add || p.gd_wc_check || p.gd_wc_remove) {
+      const action = p.gd_wc_add ? 'add' : p.gd_wc_check ? 'check' : 'remove'
+      delete p.gd_wc_add
+      delete p.gd_wc_check
+      delete p.gd_wc_remove
+      const domain = this._domain(id)
+      let label = String(this.Storages.Get(id, 'field_gd_wc_name') || '').trim().toLowerCase()
+      if (label.endsWith('.' + domain)) label = label.slice(0, -(domain.length + 1))
+      const host = `${label}.${domain}`
+
+      if (!label) {
+        this.Alert(id, '❌ Type a subdomain first', { duration: 3000 })
+      } else if (action === 'add') {
+        const target = String(this.Storages.Get(id, 'field_gd_wc_target') || '').trim()
+        const res = addSubdomain(domain, label, target)
+        if (res.ok) {
+          const recent = this.Storages.Get(id, 'gd_wc_recent_' + domain) || []
+          this.Storages.Set(id, 'gd_wc_recent_' + domain, [label, ...recent.filter(x => x !== label)].slice(0, 10))
+          this.Storages.Delete(id, 'field_gd_wc_name')
+          this.Storages.Delete(id, 'field_gd_wc_target')
+          this.Alert(id, `✅ ${res.record.host} added`, { duration: 3000 })
+        } else {
+          this.Alert(id, `❌ ${host}: ${res.error}`, { duration: 4000 })
+        }
+      } else if (action === 'check') {
+        const rec = getSubdomain(host)
+        this.Alert(id, rec ? `📌 ${host} is taken${rec.target ? ' → ' + rec.target : ''}` : `○ ${host} is not registered`, { duration: 4000 })
+      } else {
+        const removed = removeSubdomain(domain, label)
+        if (removed) {
+          const recent = this.Storages.Get(id, 'gd_wc_recent_' + domain) || []
+          this.Storages.Set(id, 'gd_wc_recent_' + domain, recent.filter(x => x !== label))
+        }
+        this.Alert(id, removed ? `🗑 ${host} removed` : `❌ ${host} not found`, { duration: 3000 })
+      }
+    }
     // -- Let's Encrypt: delete a domain's certificate --
     if (p.gd_le_delete) {
       const domain = p.gd_le_delete
@@ -1046,6 +1207,10 @@ class GoDaddyManager extends SyAPP.Func() {
           {
             name: '＋ Sub',
             props: { gd_sub_open: d.domain }
+          },
+          {
+            name: this._leHasCert('_wildcard.' + d.domain) ? '✱ Wildcard ✓' : '✱ Wildcard',
+            props: { gd_wc_open: d.domain }
           }
         ])
 
@@ -1159,6 +1324,51 @@ class GoDaddyManager extends SyAPP.Func() {
     })
   }
 
+  _renderWildcard(id) {
+    const domain = this._domain(id)
+    if (!domain) {
+      this.Text(id, '⚠️ Missing domain.')
+      this.Buttons(id, [{ name: '← Back', props: { gd_nav: 'domains' } }])
+      return
+    }
+    const hasCert = this._leHasCert('_wildcard.' + domain)
+    const st      = this._leStatus(id, '*.' + domain)
+
+    let status = hasCert ? '🔒 Certified' : '○ Not enabled'
+    if (st && st.status === 'generating') status = '⏳ Generating...'
+    else if (st && st.status === 'error') status = `❌ ${String(st.error || '').replace(/\s+/g, ' ').slice(0, 200)}`
+
+    this.Text(id, `✱ Wildcard: *.${domain}`)
+    this.Text(id, status)
+    if (st && st.dns) this.Text(id, `DNS: ${st.dns}`)
+
+    this.Buttons(id, [
+      { name: hasCert ? '🔄 Regenerate Wildcard' : '🔒 Enable Wildcard', props: { gd_wc_enable: domain } },
+      { name: '📡 Set * DNS only', props: { gd_wc_dns: domain } },
+      ...(hasCert ? [{ name: '🗑 Delete Wildcard Cert', props: { gd_wc_delete: domain } }] : []),
+      { name: '← Domains', props: { gd_nav: 'domains' } }
+    ])
+
+    this.Text(id, ' ')
+    this.Field(id, 'gd_wc_name', {
+      label: `New subdomain (.${domain})`,
+      initialValue: this.Storages.Get(id, 'field_gd_wc_name') || '',
+      maxWidth: 40
+    })
+    this.Field(id, 'gd_wc_target', {
+      label: 'Target (site/user id, optional)',
+      initialValue: this.Storages.Get(id, 'field_gd_wc_target') || '',
+      maxWidth: 40
+    })
+    this.Buttons(id, [
+      { name: '＋ Add',    props: { gd_wc_add: 1 } },
+      { name: '🔍 Check',  props: { gd_wc_check: 1 } },
+      { name: '🗑 Remove', props: { gd_wc_remove: 1 } }
+    ])
+
+    const recent = this.Storages.Get(id, 'gd_wc_recent_' + domain) || []
+    if (recent.length) this.Text(id, 'Recently added:\n' + recent.map(l => `  ${l}.${domain}`).join('\n'))
+  }
   _renderRecordForm(id) {
     const form    = this._form(id)
     const isEdit  = !!this._recordId(id)
@@ -1299,5 +1509,10 @@ class GoDaddyManager extends SyAPP.Func() {
     }
   }
 }
+
+// Use these from the web builder: GoDaddyManager.getSubdomain(req.headers.host)
+GoDaddyManager.addSubdomain    = addSubdomain
+GoDaddyManager.getSubdomain    = getSubdomain
+GoDaddyManager.removeSubdomain = removeSubdomain
 
 export default GoDaddyManager
